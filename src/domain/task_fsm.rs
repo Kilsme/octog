@@ -17,6 +17,10 @@
 //! - `NeedsHumanCheck` is not terminal but has no direct edge to `Running`: when a human
 //!   decides to resume, the Task must first return to `Queued` and redo resource acquisition
 //!   and workspace validation (§8.3).
+//! - `WaitingChildren` is a parked state (RFC 0006 §2.1): it releases the parent's locks on
+//!   entry and leaves only through the coalesced wake (`Queued`), the cancel cascade
+//!   (`Cancelled`) or a wait timeout / reconciliation anomaly (`NeedsHumanCheck`). It never
+//!   completes directly and has no human-resume edge of its own.
 
 use crate::contracts::errors::TaskError;
 use crate::contracts::models::TaskStatus;
@@ -24,7 +28,7 @@ use crate::contracts::models::TaskStatus;
 /// Every transition allowed by spec §8.2.
 ///
 /// Must stay consistent with [`is_allowed`]; the tests compare the two entry by entry.
-pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
+pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 18] = [
     (TaskStatus::Created, TaskStatus::Queued),
     (TaskStatus::Created, TaskStatus::Cancelled),
     (TaskStatus::Queued, TaskStatus::Running),
@@ -34,6 +38,10 @@ pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
     (TaskStatus::Running, TaskStatus::Failed),
     (TaskStatus::Running, TaskStatus::Cancelled),
     (TaskStatus::Running, TaskStatus::NeedsHumanCheck),
+    (TaskStatus::Running, TaskStatus::WaitingChildren),
+    (TaskStatus::WaitingChildren, TaskStatus::Queued),
+    (TaskStatus::WaitingChildren, TaskStatus::Cancelled),
+    (TaskStatus::WaitingChildren, TaskStatus::NeedsHumanCheck),
     (TaskStatus::WaitingApproval, TaskStatus::Queued),
     (TaskStatus::WaitingApproval, TaskStatus::NeedsHumanCheck),
     (TaskStatus::WaitingApproval, TaskStatus::Cancelled),
@@ -48,6 +56,7 @@ pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
 pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     use TaskStatus::{
         Cancelled, Completed, Created, Failed, NeedsHumanCheck, Queued, Running, WaitingApproval,
+        WaitingChildren,
     };
 
     matches!(
@@ -61,6 +70,10 @@ pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
             | (Running, Failed)
             | (Running, Cancelled)
             | (Running, NeedsHumanCheck)
+            | (Running, WaitingChildren)
+            | (WaitingChildren, Queued)
+            | (WaitingChildren, Cancelled)
+            | (WaitingChildren, NeedsHumanCheck)
             | (WaitingApproval, Queued)
             | (WaitingApproval, NeedsHumanCheck)
             | (WaitingApproval, Cancelled)

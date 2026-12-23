@@ -25,7 +25,7 @@ fn unavailable(error: impl std::fmt::Display) -> StorageError {
     }
 }
 
-fn map_row(error: sqlx::Error) -> StorageError {
+pub(super) fn map_row(error: sqlx::Error) -> StorageError {
     match error {
         sqlx::Error::RowNotFound => StorageError::NotFound {
             entity: "row".to_string(),
@@ -73,7 +73,7 @@ async fn next_event_seq(
     .map_err(map_row)
 }
 
-async fn write_event(
+pub(super) async fn write_event(
     tx: &mut sqlx::SqliteConnection,
     task_id: &TaskId,
     kind: &str,
@@ -96,7 +96,7 @@ async fn write_event(
     Ok(seq)
 }
 
-async fn write_outbox(
+pub(super) async fn write_outbox(
     tx: &mut sqlx::SqliteConnection,
     event_id: Option<&str>,
     topic: Option<&str>,
@@ -1055,7 +1055,9 @@ impl StartupReconciliation for SqliteStartupReconciliation {
         .rows_affected() as usize;
 
         let tasks = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, status FROM tasks WHERE status IN ('running', 'waiting_approval') ORDER BY id",
+            "SELECT id, status FROM tasks
+             WHERE status IN ('running', 'waiting_approval', 'waiting_children')
+             ORDER BY id",
         )
         .fetch_all(&mut *tx)
         .await
@@ -1071,7 +1073,9 @@ impl StartupReconciliation for SqliteStartupReconciliation {
             .fetch_one(&mut *tx)
             .await
             .map_err(map_row)?;
-            let target = if uncertain == 1 || row.1 == "waiting_approval" {
+            // A parent parked in WaitingChildren cannot be woken after a restart: its in-memory
+            // worker handles are gone, so the park is a reconciliation anomaly (RFC §2.1).
+            let target = if uncertain == 1 || row.1 != "running" {
                 tasks_suspended += 1;
                 "needs_human_check"
             } else {
@@ -1085,6 +1089,62 @@ impl StartupReconciliation for SqliteStartupReconciliation {
                 .await
                 .map_err(map_row)?;
             write_event(&mut tx, &task_id, "reconciled", "{}", 0).await?;
+        }
+
+        // Children of a parked parent that never started are not replayed either: they move to
+        // NeedsHumanCheck and the parent's inbox gets a notice (RFC §2.2, C-07).
+        let orphan_children = sqlx::query_as::<_, (String, String)>(
+            "SELECT s.task_id, s.parent_task_id FROM subtasks s
+             JOIN tasks c ON c.id = s.task_id
+             JOIN tasks p ON p.id = s.parent_task_id
+             WHERE c.status = 'queued' AND p.status = 'needs_human_check'
+             ORDER BY s.task_id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        for (child_id, parent_id) in orphan_children {
+            let child = TaskId::new(child_id);
+            let parent = TaskId::new(parent_id);
+            sqlx::query(
+                "UPDATE tasks SET status = 'needs_human_check' WHERE id = ? AND status = 'queued'",
+            )
+            .bind(child.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            write_event(
+                &mut tx,
+                &child,
+                "reconciled",
+                r#"{"reason":"parent_parked_at_restart"}"#,
+                0,
+            )
+            .await?;
+            let seq = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO orchestration_seq (parent_task_id, last_seq) VALUES (?, 1)
+                 ON CONFLICT(parent_task_id) DO UPDATE SET last_seq = last_seq + 1
+                 RETURNING last_seq",
+            )
+            .bind(parent.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            let notice_key = format!("reconciled-{child}");
+            let inserted = sqlx::query(
+                "INSERT INTO agent_inbox
+                 (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
+                 VALUES (?, ?, ?, 'notice', ?, 0)
+                 ON CONFLICT(parent_task_id, key) DO NOTHING",
+            )
+            .bind(parent.as_str())
+            .bind(&notice_key)
+            .bind(child.as_str())
+            .bind(seq)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            let _ = inserted;
         }
 
         let orphan_locks = sqlx::query(

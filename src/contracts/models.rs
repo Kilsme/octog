@@ -97,6 +97,8 @@ pub enum TaskStatus {
     Running,
     /// Waiting for human approval (holds no resource locks while waiting).
     WaitingApproval,
+    /// Parked while non-terminal child Tasks run (holds no resource locks while waiting).
+    WaitingChildren,
     /// Finished successfully (terminal).
     Completed,
     /// Finished with a failure (terminal).
@@ -109,11 +111,12 @@ pub enum TaskStatus {
 
 impl TaskStatus {
     /// Every status, for exhaustive traversal by the state machine and tests.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Created,
         Self::Queued,
         Self::Running,
         Self::WaitingApproval,
+        Self::WaitingChildren,
         Self::Completed,
         Self::Failed,
         Self::Cancelled,
@@ -127,6 +130,7 @@ impl TaskStatus {
             Self::Queued => "queued",
             Self::Running => "running",
             Self::WaitingApproval => "waiting_approval",
+            Self::WaitingChildren => "waiting_children",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -137,6 +141,12 @@ impl TaskStatus {
     /// Whether this is a terminal status. Terminal statuses have no outgoing edges.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// Whether this status waits without holding resource locks (`WaitingApproval`,
+    /// `WaitingChildren`).
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self, Self::WaitingApproval | Self::WaitingChildren)
     }
 
     /// Whether this is the suspended state that waits for a human decision.

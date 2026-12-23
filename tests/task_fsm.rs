@@ -172,3 +172,64 @@ fn happy_path_reaches_completed() {
     assert_eq!(fsm.status(), TaskStatus::Completed);
     assert!(fsm.status().is_terminal());
 }
+
+/// `WaitingChildren` (RFC 0006 §2.1) is parked, not terminal: the brain turn ended with
+/// non-terminal descendants, so the Task holds no locks while it waits.
+#[test]
+fn waiting_children_is_parked_not_terminal() {
+    let status = TaskStatus::WaitingChildren;
+    assert!(!status.is_terminal());
+    assert!(!status.is_suspended());
+    assert_eq!(status.as_str(), "waiting_children");
+    assert_eq!(TaskStatus::parse("waiting_children"), Some(status));
+}
+
+/// P23-C C-04: exactly `Queued` / `Cancelled` / `NeedsHumanCheck` leave `WaitingChildren`.
+///
+/// `Queued` is the coalesced wake, `Cancelled` the parent cancel cascade and `NeedsHumanCheck`
+/// the wait timeout or reconciliation anomaly. There is no `WaitingChildren -> Completed` edge.
+#[test]
+fn waiting_children_has_exactly_three_legal_exits() {
+    let mut legal = TaskStatus::ALL
+        .into_iter()
+        .filter(|to| is_allowed(TaskStatus::WaitingChildren, *to))
+        .collect::<Vec<_>>();
+    legal.sort_by_key(|status| status.as_str());
+
+    let mut expected = vec![
+        TaskStatus::Queued,
+        TaskStatus::Cancelled,
+        TaskStatus::NeedsHumanCheck,
+    ];
+    expected.sort_by_key(|status| status.as_str());
+
+    assert_eq!(
+        legal, expected,
+        "the exits of WaitingChildren are fixed by RFC 0006 §2.1"
+    );
+    assert!(
+        !is_allowed(TaskStatus::WaitingChildren, TaskStatus::Completed),
+        "a parent never completes directly from WaitingChildren"
+    );
+
+    let mut fsm = TaskStateMachine::from_status(TaskStatus::WaitingChildren);
+    assert_eq!(fsm.allowed_next().len(), 3);
+    assert!(matches!(
+        fsm.transition(TaskStatus::Running),
+        Err(TaskError::IllegalTransition { .. })
+    ));
+    assert_eq!(fsm.status(), TaskStatus::WaitingChildren);
+}
+
+/// Only `Running` enters `WaitingChildren`: the brain turn must have started before it can end
+/// with non-terminal descendants.
+#[test]
+fn only_running_enters_waiting_children() {
+    for from in TaskStatus::ALL {
+        assert_eq!(
+            is_allowed(from, TaskStatus::WaitingChildren),
+            from == TaskStatus::Running,
+            "{from} -> WaitingChildren legality is fixed by RFC 0006 §2.1"
+        );
+    }
+}

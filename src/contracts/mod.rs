@@ -18,6 +18,7 @@ pub mod memory;
 pub mod models;
 pub mod monitoring;
 pub mod notices;
+pub mod orchestration;
 pub mod permissions;
 pub mod ports;
 pub mod sandbox;

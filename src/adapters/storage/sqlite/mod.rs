@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod memory_fts;
 pub mod notices;
 pub mod operation_reviews;
+pub mod orchestration;
 pub mod pool;
 pub mod recovery;
 pub mod resource_locks;
