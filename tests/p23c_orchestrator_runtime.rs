@@ -1,0 +1,464 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! P23-C runtime orchestrator tests (Issue #11 C-03, C-05, C-06, C-12).
+//!
+//! The `sys_*` tools are driven through `ToolExecutor::execute` under a real
+//! `ToolExecutionScope`, exactly as the governed executor calls them in production.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use octog::adapters::storage::sqlite::orchestration::{
+    SqliteAgentInbox, SqliteParentWaitRepository, SqliteSubTaskRepository,
+};
+use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use octog::contracts::agent_spec::{
+    AgentSpec, Executor, ExecutorConfig, Guardrails, OsEnv, PolicyDeclaration, SPEC_VERSION, Tools,
+};
+use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
+use octog::contracts::orchestration::AgentResolver;
+use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
+use octog::kernel::policy_scope::ToolExecutionScope;
+use octog::kernel::policy_scope::with_tool_scope;
+use octog::runtime::orchestration::{SubTaskOrchestrator, tool_names};
+use tokio_util::sync::CancellationToken;
+
+struct Peers(BTreeMap<String, AgentSpec>);
+
+impl AgentResolver for Peers {
+    fn resolve(&self, agent: &str) -> Option<AgentSpec> {
+        self.0.get(agent).cloned()
+    }
+}
+
+fn peer(name: &str, spawn: bool, harness: &str) -> AgentSpec {
+    AgentSpec {
+        spec_version: SPEC_VERSION,
+        name: name.to_string(),
+        description: String::new(),
+        spawn,
+        executor: Executor {
+            kind: "acp".to_string(),
+            model: None,
+            context_window: None,
+            config: ExecutorConfig {
+                harness: harness.to_string(),
+            },
+        },
+        prompt: String::new(),
+        asynchronous: true,
+        cancellable: true,
+        timers: false,
+        os_env: OsEnv {
+            cwd: ".".to_string(),
+        },
+        tools: Tools::default(),
+        guardrails: Guardrails {
+            ask_timeout: None,
+            policies: (BTreeMap::new())
+                .into_iter()
+                .collect::<BTreeMap<octog::contracts::agent_spec::PolicyName, PolicyDeclaration>>(),
+        },
+    }
+}
+
+struct Harness {
+    _temp: tempfile::TempDir,
+    pool: sqlx::SqlitePool,
+    tasks: Arc<SqliteTaskLedger>,
+    orchestrator: Arc<
+        SubTaskOrchestrator<
+            SqliteSubTaskRepository,
+            SqliteAgentInbox,
+            SqliteParentWaitRepository,
+            SqliteTaskLedger,
+        >,
+    >,
+}
+
+type SqliteTaskLedger = octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
+
+async fn harness(quota: u32) -> Harness {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let pool = open(&temp.path().join("octog.db")).await.expect("pool");
+    migration_delta_after_second_run(&pool)
+        .await
+        .expect("migrate");
+    let tasks = Arc::new(SqliteTaskLedger::new(pool.clone()));
+    let agents = Arc::new(Peers(BTreeMap::from([
+        ("reviewer".to_string(), peer("reviewer", true, "acp:claude")),
+        ("nospawn".to_string(), peer("nospawn", false, "acp:pi")),
+    ])));
+    let clock: octog::runtime::orchestration::Clock = Arc::new(|| 1_000);
+    let orchestrator = Arc::new(
+        SubTaskOrchestrator::new(
+            Arc::new(SqliteSubTaskRepository::new(pool.clone())),
+            Arc::new(SqliteAgentInbox::new(pool.clone())),
+            Arc::new(SqliteParentWaitRepository::new(pool.clone())),
+            tasks.clone(),
+            agents,
+            clock,
+        )
+        .with_quota_limit(quota),
+    );
+    Harness {
+        _temp: temp,
+        pool: pool.clone(),
+        tasks,
+        orchestrator,
+    }
+}
+
+async fn seed(h: &Harness, id: &str, status: TaskStatus, attempt: &str) {
+    h.tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new(id),
+            status,
+            created_at_millis: 0,
+        })
+        .await
+        .expect("seed task");
+    let session = format!("session-{attempt}");
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES (?, 0)")
+        .bind(&session)
+        .execute(&h.pool)
+        .await
+        .expect("session");
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+         VALUES (?, ?, ?, 'test', 0)",
+    )
+    .bind(attempt)
+    .bind(id)
+    .bind(&session)
+    .execute(&h.pool)
+    .await
+    .expect("attempt");
+}
+
+fn scope(task: &str, attempt: &str) -> Arc<ToolExecutionScope> {
+    Arc::new(ToolExecutionScope::new(
+        TaskId::new(task),
+        AttemptId::new(attempt),
+        SessionId::new("s"),
+        Track::Task,
+        ".".to_string(),
+        "snap".to_string(),
+        None,
+        CancellationToken::new(),
+    ))
+}
+
+async fn call(
+    h: &Harness,
+    task: &str,
+    attempt: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> octog::contracts::ports::ToolCallOutcome {
+    let scope = scope(task, attempt);
+    with_tool_scope(
+        scope,
+        h.orchestrator.execute(&ToolCallRequest {
+            call_id: "call".to_string(),
+            normalized_name: tool.to_string(),
+            arguments_json: arguments.to_string(),
+        }),
+    )
+    .await
+    .expect("tool outcome")
+}
+
+async fn status(h: &Harness, id: &str) -> TaskStatus {
+    h.tasks.get(&TaskId::new(id)).await.unwrap().status
+}
+
+/// C-03: `sys_session_send` charges the parent Attempt quota; the 7th send is denied with
+/// zero side effects and a child is never created for it.
+#[tokio::test]
+async fn c03_session_send_enforces_the_quota_through_the_tool_path() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    for index in 1..=6 {
+        let outcome = call(
+            &h,
+            "parent",
+            "att",
+            tool_names::SESSION_SEND,
+            serde_json::json!({ "agent": "reviewer", "title": format!("t{index}"), "message": "go" }),
+        )
+        .await;
+        assert!(
+            outcome.ok,
+            "send {index} must succeed: {}",
+            outcome.output_json
+        );
+    }
+    let seventh = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "reviewer", "title": "t7", "message": "go" }),
+    )
+    .await;
+    assert!(!seventh.ok);
+    assert!(
+        seventh.output_json.contains("quota exhausted"),
+        "the refusal must name the quota, got {}",
+        seventh.output_json
+    );
+    let children: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(children, 6, "the refused send must create no child");
+}
+
+/// C-23 / boundary: an undeclared agent and a peer without `spawn` are denied before any
+/// persistence; the quota is not consumed.
+#[tokio::test]
+async fn unknown_and_non_spawnable_agents_are_denied_without_side_effects() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    for agent in ["ghost", "nospawn"] {
+        let outcome = call(
+            &h,
+            "parent",
+            "att",
+            tool_names::SESSION_SEND,
+            serde_json::json!({ "agent": agent, "title": "t", "message": "go" }),
+        )
+        .await;
+        assert!(!outcome.ok, "{agent} must be denied");
+    }
+    let children: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(children, 0);
+    let used: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(used), 0) FROM dispatch_quota")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(used, 0, "a denied send must not consume quota");
+}
+
+/// C-05: a child failure wakes the parked parent; a second outcome of the same batch is
+/// deduplicated by the inbox key and produces no second wake.
+#[tokio::test]
+async fn c05_child_failure_wakes_the_parked_parent_once() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "reviewer", "title": "one", "message": "go" }),
+    )
+    .await;
+    let child = "parent-one";
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "att"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+
+    sqlx::query("UPDATE tasks SET status = 'failed' WHERE id = ?")
+        .bind(child)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        h.orchestrator
+            .on_child_terminal(&TaskId::new(child), TaskStatus::Failed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    // Redelivery of the same completion: one inbox effect, no second wake.
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&TaskId::new(child), TaskStatus::Failed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+    let entries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_inbox")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(entries, 1);
+}
+
+/// C-05: a partial completion keeps the parent parked (inbox only); the last completion wakes.
+#[tokio::test]
+async fn c05_partial_completion_stays_parked_and_the_last_one_wakes() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    for title in ["a", "b"] {
+        call(
+            &h,
+            "parent",
+            "att",
+            tool_names::SESSION_SEND,
+            serde_json::json!({ "agent": "reviewer", "title": title, "message": "go" }),
+        )
+        .await;
+    }
+    h.orchestrator
+        .park_parent(&identity("parent", "att"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status = 'completed' WHERE id = 'parent-a'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&TaskId::new("parent-a"), TaskStatus::Completed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    sqlx::query("UPDATE tasks SET status = 'completed' WHERE id = 'parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        h.orchestrator
+            .on_child_terminal(&TaskId::new("parent-b"), TaskStatus::Completed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+}
+
+/// C-05: a child `NeedsHumanCheck` is not terminal: inbox only, no wake.
+#[tokio::test]
+async fn c05_child_needs_human_check_does_not_wake_the_parent() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "reviewer", "title": "one", "message": "go" }),
+    )
+    .await;
+    h.orchestrator
+        .park_parent(&identity("parent", "att"))
+        .await
+        .unwrap();
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&TaskId::new("parent-one"), TaskStatus::NeedsHumanCheck)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+}
+
+/// C-12: `sys_read_inbox` returns the unread entries once and consumes them; a second read
+/// is empty and no entry is re-enqueued.
+#[tokio::test]
+async fn c12_read_inbox_consumes_entries_once() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "reviewer", "title": "one", "message": "go" }),
+    )
+    .await;
+    sqlx::query("UPDATE tasks SET status = 'completed' WHERE id = 'parent-one'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.orchestrator
+        .on_child_terminal(&TaskId::new("parent-one"), TaskStatus::Completed)
+        .await
+        .unwrap();
+    let first = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::READ_INBOX,
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(first.ok);
+    let parsed: serde_json::Value = serde_json::from_str(&first.output_json).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 1);
+    assert_eq!(parsed[0]["kind"], "completed");
+    let second = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::READ_INBOX,
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(second.ok);
+    assert_eq!(second.output_json, "[]");
+    // Re-delivering the same completion after consumption does not re-enqueue it.
+    h.orchestrator
+        .on_child_terminal(&TaskId::new("parent-one"), TaskStatus::Completed)
+        .await
+        .unwrap();
+    let third = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::READ_INBOX,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(third.output_json, "[]");
+}
+
+/// C-06: a call without a tool scope fails closed; the quota is untouched.
+#[tokio::test]
+async fn calls_without_a_durable_scope_fail_closed() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    let refused = h
+        .orchestrator
+        .execute(&ToolCallRequest {
+            call_id: "c".to_string(),
+            normalized_name: tool_names::SESSION_SEND.to_string(),
+            arguments_json: r#"{"agent":"reviewer","title":"t","message":"go"}"#.to_string(),
+        })
+        .await;
+    assert!(refused.is_err(), "no scope must mean no execution");
+}
+
+fn identity(task: &str, attempt: &str) -> octog::runtime::orchestration::ToolExecutionIdentity {
+    octog::runtime::orchestration::ToolExecutionIdentity {
+        task_id: TaskId::new(task),
+        attempt_id: AttemptId::new(attempt),
+        root_task_id: TaskId::new(task),
+        snapshot_hash: "snap".to_string(),
+    }
+}
+
+/// C-05: with no non-terminal children, `park_parent` does not park.
+#[tokio::test]
+async fn park_parent_without_pending_children_is_a_no_op() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "att").await;
+    assert!(
+        !h.orchestrator
+            .park_parent(&identity("parent", "att"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Running);
+}

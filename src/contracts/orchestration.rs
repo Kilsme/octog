@@ -10,6 +10,7 @@
 
 use async_trait::async_trait;
 
+use crate::contracts::agent_spec::AgentSpec;
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::{AttemptId, OperationId, TaskId};
 
@@ -230,7 +231,8 @@ pub struct InboxEntry {
 }
 
 /// Kind of an inbox entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InboxKind {
     /// Child completed.
     Completed,
@@ -488,6 +490,12 @@ pub trait StandingAuthorizationStore: Send + Sync {
         write_class: bool,
         now_millis: u64,
     ) -> Result<AuthorizationDecision, StorageError>;
+}
+
+/// Resolves an agent name to the spec a child runs as (RFC 0006 §2.1).
+pub trait AgentResolver: Send + Sync {
+    /// The spec of `agent`, or `None` when no such peer is declared.
+    fn resolve(&self, agent: &str) -> Option<AgentSpec>;
 }
 
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).

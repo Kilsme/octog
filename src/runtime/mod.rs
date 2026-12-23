@@ -18,6 +18,7 @@ pub mod notification_policy;
 pub mod observability;
 pub mod operation_retention_host;
 pub mod operation_review_host;
+pub mod orchestration;
 pub mod orchestrator;
 pub mod outbox_publisher;
 pub mod resource_lock;
