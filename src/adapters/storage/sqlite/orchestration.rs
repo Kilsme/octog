@@ -165,7 +165,51 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .map_err(map_row)?;
 
         if let Some(row) = existing {
-            tx.rollback().await.map_err(unavailable)?;
+            // Re-entering an existing slot is still one dispatch of the parent Attempt
+            // (RFC §2.2: the quota counts dispatches, not distinct children), so it is
+            // charged like a creation. The `agent` attribute of the slot is not rewritten:
+            // the slot is addressed by `(parent, title)`.
+            sqlx::query(
+                "INSERT INTO dispatch_quota (parent_task_id, parent_attempt_id, used) VALUES (?, ?, 1)
+                 ON CONFLICT(parent_task_id, parent_attempt_id)
+                 DO UPDATE SET used = used + 1",
+            )
+            .bind(lineage.parent_task_id.as_str())
+            .bind(lineage.parent_attempt_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            let seq = next_seq(&mut tx, &lineage.parent_task_id).await?;
+            let payload = serde_json::json!({
+                "child_task_id": row.0,
+                "title": lineage.title,
+                "agent": lineage.agent,
+                "purpose": lineage.purpose.as_str(),
+                "seq": seq,
+                "reattempt": true,
+            })
+            .to_string();
+            write_event(
+                &mut tx,
+                &lineage.parent_task_id,
+                "child_created",
+                &payload,
+                now,
+            )
+            .await?;
+            write_outbox(
+                &mut tx,
+                Some(&format!(
+                    "child-reattempt-{}-{}",
+                    lineage.parent_task_id.as_str(),
+                    seq
+                )),
+                Some("task.orchestration"),
+                &payload,
+                now,
+            )
+            .await?;
+            tx.commit().await.map_err(unavailable)?;
             return Ok(CreateChildOutcome::Existing(parse_lineage_row(row)));
         }
 

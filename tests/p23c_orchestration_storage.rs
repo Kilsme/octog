@@ -311,6 +311,63 @@ async fn c03_concurrent_senders_cannot_exceed_the_limit_and_quota_survives_resta
     assert!(seventh.is_err(), "the quota must survive a restart");
 }
 
+/// C-03: re-entering an existing slot is one dispatch and is charged like a creation.
+#[tokio::test]
+async fn c03_reentering_a_slot_is_charged_to_the_parent_attempt() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    for index in 1..=3 {
+        repo.create_child(CreateChildRequest {
+            lineage: lineage(
+                &format!("child-{index}"),
+                "parent",
+                "att",
+                &format!("t{index}"),
+                "a",
+            ),
+            quota_limit: 6,
+            timestamp_millis: index,
+        })
+        .await
+        .expect("create");
+    }
+    // Three re-entries of existing slots consume the remaining three dispatches.
+    for index in 1..=3 {
+        let outcome = repo
+            .create_child(CreateChildRequest {
+                lineage: lineage("unused", "parent", "att", &format!("t{index}"), "a"),
+                quota_limit: 6,
+                timestamp_millis: 10 + index,
+            })
+            .await
+            .expect("re-entry is allowed while quota remains");
+        assert!(matches!(outcome, CreateChildOutcome::Existing(_)));
+    }
+    assert_eq!(
+        repo.quota_used(&TaskId::new("parent"), &AttemptId::new("att"))
+            .await
+            .unwrap(),
+        6
+    );
+    let seventh = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("unused", "parent", "att", "t1", "a"),
+            quota_limit: 6,
+            timestamp_millis: 20,
+        })
+        .await;
+    assert!(
+        seventh.is_err(),
+        "the exhausted quota also refuses re-entry"
+    );
+    // No phantom child was created by the refused re-entries.
+    assert_eq!(
+        repo.children(&TaskId::new("parent")).await.unwrap().len(),
+        3
+    );
+}
+
 /// C-06 / C-21: parking releases the locks; wake is coalesced per parent Attempt.
 #[tokio::test]
 async fn c06_park_releases_locks_and_wake_is_coalesced() {
