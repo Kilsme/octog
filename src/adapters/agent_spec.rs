@@ -19,7 +19,14 @@ use std::path::{Path, PathBuf};
 
 use crate::adapters::skills::paths::is_link_metadata;
 use crate::contracts::agent_spec::{AgentSpec, AgentSpecError, DocumentNode};
+use crate::contracts::orchestration::AgentResolver;
 use crate::kernel::agent_spec_validation::{self, AgentKind};
+
+impl AgentResolver for AgentDirectory {
+    fn resolve(&self, agent: &str) -> Option<AgentSpec> {
+        self.peers.get(agent).cloned()
+    }
+}
 
 /// A compiled agent directory: the root spec and every `agents/<name>/config.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq)]

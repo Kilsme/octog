@@ -20,9 +20,9 @@ use crate::contracts::errors::StorageError;
 use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AuthorizationDecision, AuthorizationOutcome, AuthorizationRefusal, CreateChildOutcome,
-    CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal, DispatchReservation,
-    InboxDelivery, InboxEntry, InboxKind, ParentWait, ParentWaitRepository, ParkOutcome,
-    ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
+    CreateChildRefusal, CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal,
+    DispatchReservation, InboxDelivery, InboxEntry, InboxKind, ParentWait, ParentWaitRepository,
+    ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
     StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, TimeoutOutcome,
     WakeOutcome,
 };
@@ -70,20 +70,43 @@ fn require_purpose(value: &str) -> Result<Purpose, StorageError> {
     })
 }
 
-fn parse_lineage_row(
-    row: (String, String, String, String, String, String, String),
-) -> SubTaskLineage {
-    let (task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose) = row;
-    SubTaskLineage {
+/// `(task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose,
+/// snapshot_hash, prompt)` as read from `subtasks`.
+type LineageRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn parse_lineage_row(row: LineageRow) -> Result<SubTaskLineage, StorageError> {
+    let (
+        task_id,
+        parent_task_id,
+        parent_attempt_id,
+        root_task_id,
+        title,
+        agent,
+        purpose,
+        snapshot_hash,
+        prompt,
+    ) = row;
+    Ok(SubTaskLineage {
         task_id: TaskId::new(task_id),
         parent_task_id: TaskId::new(parent_task_id),
         parent_attempt_id: AttemptId::new(parent_attempt_id),
         root_task_id: TaskId::new(root_task_id),
         title,
         agent,
-        purpose: Purpose::parse(&purpose).unwrap_or(Purpose::Implement),
-        snapshot_hash: String::new(),
-    }
+        purpose: require_purpose(&purpose)?,
+        snapshot_hash,
+        prompt,
+    })
 }
 
 /// SQLite lineage, dispatch and quota adapter.
@@ -104,12 +127,14 @@ impl SubTaskRepository for SqliteSubTaskRepository {
     async fn create_child(
         &self,
         request: CreateChildRequest,
-    ) -> Result<CreateChildOutcome, StorageError> {
+    ) -> Result<CreateChildOutcome, CreateChildRefusal> {
         let lineage = request.lineage;
         if lineage.title.trim().is_empty() || lineage.agent.trim().is_empty() {
-            return Err(StorageError::PreconditionFailed {
-                reason: "child title and agent must not be empty".to_string(),
-            });
+            return Err(CreateChildRefusal::Storage(
+                StorageError::PreconditionFailed {
+                    reason: "child title and agent must not be empty".to_string(),
+                },
+            ));
         }
         let mut tx = begin_immediate(&self.pool).await?;
         let now = millis(request.timestamp_millis, "timestamp_millis")?;
@@ -123,9 +148,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .map_err(map_row)?;
         if parent_running != 1 {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::PreconditionFailed {
-                reason: format!("parent {} is not Running", lineage.parent_task_id),
-            });
+            return Err(CreateChildRefusal::ParentNotRunning);
         }
 
         // Quota is per parent Attempt and survives restart. It is read and decremented in
@@ -143,19 +166,14 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         let limit = i64::from(request.quota_limit);
         if used >= limit {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::PreconditionFailed {
-                reason: format!(
-                    "dispatch quota exhausted for parent attempt {} ({used}/{limit})",
-                    lineage.parent_attempt_id
-                ),
+            return Err(CreateChildRefusal::QuotaExhausted {
+                used: u32::try_from(used).unwrap_or(u32::MAX),
+                limit: request.quota_limit,
             });
         }
 
-        let existing = sqlx::query_as::<
-            _,
-            (String, String, String, String, String, String, String),
-        >(
-            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose
+        let existing = sqlx::query_as::<_, LineageRow>(
+            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose, snapshot_hash, prompt
              FROM subtasks WHERE parent_task_id = ? AND title = ?",
         )
         .bind(lineage.parent_task_id.as_str())
@@ -165,6 +183,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .map_err(map_row)?;
 
         if let Some(row) = existing {
+            let existing = parse_lineage_row(row)?;
             // Re-entering an existing slot is still one dispatch of the parent Attempt
             // (RFC §2.2: the quota counts dispatches, not distinct children), so it is
             // charged like a creation. The `agent` attribute of the slot is not rewritten:
@@ -181,7 +200,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             .map_err(map_row)?;
             let seq = next_seq(&mut tx, &lineage.parent_task_id).await?;
             let payload = serde_json::json!({
-                "child_task_id": row.0,
+                "child_task_id": existing.task_id.as_str(),
                 "title": lineage.title,
                 "agent": lineage.agent,
                 "purpose": lineage.purpose.as_str(),
@@ -210,7 +229,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             )
             .await?;
             tx.commit().await.map_err(unavailable)?;
-            return Ok(CreateChildOutcome::Existing(parse_lineage_row(row)));
+            return Ok(CreateChildOutcome::Existing(existing));
         }
 
         let inserted = sqlx::query(
@@ -222,14 +241,13 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .execute(&mut *tx)
         .await;
         if let Err(error) = inserted {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(map_row(error));
+            return Err(map_row(error).into());
         }
         let inserted = sqlx::query(
             "INSERT INTO subtasks
              (task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose,
-              snapshot_hash, created_at_millis)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              snapshot_hash, prompt, created_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(lineage.task_id.as_str())
         .bind(lineage.parent_task_id.as_str())
@@ -239,12 +257,12 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .bind(&lineage.agent)
         .bind(lineage.purpose.as_str())
         .bind(&lineage.snapshot_hash)
+        .bind(&lineage.prompt)
         .bind(now)
         .execute(&mut *tx)
         .await;
         if let Err(error) = inserted {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(map_row(error));
+            return Err(map_row(error).into());
         }
         sqlx::query(
             "INSERT INTO dispatch_quota (parent_task_id, parent_attempt_id, used) VALUES (?, ?, 1)
@@ -289,27 +307,27 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         &self,
         child_task_id: &TaskId,
     ) -> Result<Option<SubTaskLineage>, StorageError> {
-        let row = sqlx::query_as::<_, (String, String, String, String, String, String, String)>(
-            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose
+        let row = sqlx::query_as::<_, LineageRow>(
+            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose, snapshot_hash, prompt
              FROM subtasks WHERE task_id = ?",
         )
         .bind(child_task_id.as_str())
         .fetch_optional(&self.pool)
         .await
         .map_err(map_row)?;
-        Ok(row.map(parse_lineage_row))
+        row.map(parse_lineage_row).transpose()
     }
 
     async fn children(&self, parent_task_id: &TaskId) -> Result<Vec<SubTaskLineage>, StorageError> {
-        let rows = sqlx::query_as::<_, (String, String, String, String, String, String, String)>(
-            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose
+        let rows = sqlx::query_as::<_, LineageRow>(
+            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose, snapshot_hash, prompt
              FROM subtasks WHERE parent_task_id = ? ORDER BY created_at_millis, task_id",
         )
         .bind(parent_task_id.as_str())
         .fetch_all(&self.pool)
         .await
         .map_err(map_row)?;
-        Ok(rows.into_iter().map(parse_lineage_row).collect())
+        rows.into_iter().map(parse_lineage_row).collect()
     }
 
     async fn quota_used(

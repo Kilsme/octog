@@ -10,12 +10,11 @@ use octog::adapters::storage::sqlite::orchestration::{
     SqliteAgentInbox, SqliteParentWaitRepository, SqliteSubTaskRepository,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
-use octog::contracts::errors::StorageError;
 use octog::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use octog::contracts::orchestration::{
-    AgentInbox, CreateChildOutcome, CreateChildRequest, DeliveryOutcome, DispatchRecord,
-    DispatchRefusal, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository, ParkOutcome,
-    Purpose, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
+    AgentInbox, CreateChildOutcome, CreateChildRefusal, CreateChildRequest, DeliveryOutcome,
+    DispatchRecord, DispatchRefusal, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository,
+    ParkOutcome, Purpose, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
 use octog::contracts::ports::{CreateTaskRequest, StartupReconciliation, TaskRepository};
 use sqlx::SqlitePool;
@@ -82,7 +81,34 @@ fn lineage(child: &str, parent: &str, attempt: &str, title: &str, agent: &str) -
         agent: agent.to_string(),
         purpose: Purpose::Implement,
         snapshot_hash: "hash".to_string(),
+        prompt: format!("do {title}"),
     }
+}
+
+/// C-01: the stored lineage round-trips the snapshot hash and the prompt the child runs on.
+#[tokio::test]
+async fn c01_lineage_round_trips_snapshot_and_prompt() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    repo.create_child(CreateChildRequest {
+        lineage: lineage("child", "parent", "att", "review-auth", "acp:pi"),
+        quota_limit: 6,
+        timestamp_millis: 1,
+    })
+    .await
+    .expect("create");
+    let stored = repo
+        .lineage(&TaskId::new("child"))
+        .await
+        .unwrap()
+        .expect("lineage row");
+    assert_eq!(stored.snapshot_hash, "hash");
+    assert_eq!(stored.prompt, "do review-auth");
+    assert_eq!(
+        repo.children(&TaskId::new("parent")).await.unwrap()[0].prompt,
+        "do review-auth"
+    );
 }
 
 async fn running_parent(pool: &SqlitePool, parent: &str, attempt: &str) {
@@ -212,8 +238,11 @@ async fn c03_quota_counts_per_parent_attempt_and_resets_on_new_attempt() {
         })
         .await;
     assert!(
-        matches!(seventh, Err(StorageError::PreconditionFailed { .. })),
-        "the 7th dispatch must be rejected, got {seventh:?}"
+        matches!(
+            seventh,
+            Err(CreateChildRefusal::QuotaExhausted { used: 6, limit: 6 })
+        ),
+        "the 7th dispatch must be a typed quota refusal, got {seventh:?}"
     );
     assert_eq!(
         repo.quota_used(&TaskId::new("parent"), &AttemptId::new("att-1"))

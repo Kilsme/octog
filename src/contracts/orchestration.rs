@@ -10,6 +10,7 @@
 
 use async_trait::async_trait;
 
+use crate::contracts::agent_spec::AgentSpec;
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::{AttemptId, OperationId, TaskId};
 
@@ -75,6 +76,8 @@ pub struct SubTaskLineage {
     pub purpose: Purpose,
     /// Snapshot digest the child was dispatched against.
     pub snapshot_hash: String,
+    /// Message (prompt) handed to the child by `sys_session_send`.
+    pub prompt: String,
 }
 
 /// Outcome of creating a child Task.
@@ -129,6 +132,26 @@ pub struct DispatchReservation {
     pub quota_limit: u32,
 }
 
+/// Why a child creation was refused by the orchestration rules (as opposed to a storage
+/// fault). Typed so callers never match on message text.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CreateChildRefusal {
+    /// The parent Attempt exhausted its dispatch quota.
+    #[error("dispatch quota exhausted: {used}/{limit} used")]
+    QuotaExhausted {
+        /// Dispatches already used.
+        used: u32,
+        /// Limit of the parent Attempt.
+        limit: u32,
+    },
+    /// The parent Task is not `Running`.
+    #[error("parent task is not Running")]
+    ParentNotRunning,
+    /// Persistence failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
 /// Why a dispatch was refused.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DispatchRefusal {
@@ -166,7 +189,7 @@ pub trait SubTaskRepository: Send + Sync {
     async fn create_child(
         &self,
         request: CreateChildRequest,
-    ) -> Result<CreateChildOutcome, StorageError>;
+    ) -> Result<CreateChildOutcome, CreateChildRefusal>;
 
     /// Reads the lineage of one child Task.
     async fn lineage(&self, child_task_id: &TaskId)
@@ -230,7 +253,8 @@ pub struct InboxEntry {
 }
 
 /// Kind of an inbox entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InboxKind {
     /// Child completed.
     Completed,
@@ -488,6 +512,12 @@ pub trait StandingAuthorizationStore: Send + Sync {
         write_class: bool,
         now_millis: u64,
     ) -> Result<AuthorizationDecision, StorageError>;
+}
+
+/// Resolves an agent name to the spec a child runs as (RFC 0006 §2.1).
+pub trait AgentResolver: Send + Sync {
+    /// The spec of `agent`, or `None` when no such peer is declared.
+    fn resolve(&self, agent: &str) -> Option<AgentSpec>;
 }
 
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).
