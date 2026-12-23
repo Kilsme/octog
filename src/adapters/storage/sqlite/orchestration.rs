@@ -1,0 +1,1236 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQLite child-Task orchestration (RFC 0006 §2.1–2.4).
+//!
+//! Every write path is one `BEGIN IMMEDIATE` transaction. Per-parent causal order (RFC §3.3)
+//! is a monotonic sequence taken inside the transaction that writes, so a reader that observes
+//! `seq` N has observed every orchestration write of that parent up to N.
+
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use super::begin_immediate;
+use super::ledger::{map_row, write_event, write_outbox};
+use crate::contracts::errors::StorageError;
+use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
+use crate::contracts::orchestration::{
+    AuthorizationDecision, AuthorizationOutcome, AuthorizationRefusal, CreateChildOutcome,
+    CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal, DispatchReservation,
+    InboxDelivery, InboxEntry, InboxKind, ParentWait, ParentWaitRepository, ParkOutcome,
+    ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
+    StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, TimeoutOutcome,
+    WakeOutcome,
+};
+
+fn unavailable(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Unavailable {
+        reason: error.to_string(),
+    }
+}
+
+fn millis(value: u64, field: &str) -> Result<i64, StorageError> {
+    i64::try_from(value).map_err(|_| StorageError::PreconditionFailed {
+        reason: format!("{field} exceeds the SQLite integer range"),
+    })
+}
+
+/// Takes the next per-parent causal sequence value inside the caller's transaction.
+async fn next_seq(
+    tx: &mut sqlx::SqliteConnection,
+    parent_task_id: &TaskId,
+) -> Result<u64, StorageError> {
+    sqlx::query(
+        "INSERT INTO orchestration_seq (parent_task_id, last_seq) VALUES (?, 1)
+         ON CONFLICT(parent_task_id) DO UPDATE SET last_seq = last_seq + 1",
+    )
+    .bind(parent_task_id.as_str())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_row)?;
+    let seq = sqlx::query_scalar::<_, i64>(
+        "SELECT last_seq FROM orchestration_seq WHERE parent_task_id = ?",
+    )
+    .bind(parent_task_id.as_str())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_row)?;
+    u64::try_from(seq).map_err(|_| StorageError::Corrupt {
+        reason: "orchestration sequence is negative".to_string(),
+    })
+}
+
+fn require_purpose(value: &str) -> Result<Purpose, StorageError> {
+    Purpose::parse(value).ok_or_else(|| StorageError::PreconditionFailed {
+        reason: format!("unknown purpose `{value}`"),
+    })
+}
+
+fn parse_lineage_row(
+    row: (String, String, String, String, String, String, String),
+) -> SubTaskLineage {
+    let (task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose) = row;
+    SubTaskLineage {
+        task_id: TaskId::new(task_id),
+        parent_task_id: TaskId::new(parent_task_id),
+        parent_attempt_id: AttemptId::new(parent_attempt_id),
+        root_task_id: TaskId::new(root_task_id),
+        title,
+        agent,
+        purpose: Purpose::parse(&purpose).unwrap_or(Purpose::Implement),
+        snapshot_hash: String::new(),
+    }
+}
+
+/// SQLite lineage, dispatch and quota adapter.
+#[derive(Debug, Clone)]
+pub struct SqliteSubTaskRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteSubTaskRepository {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl SubTaskRepository for SqliteSubTaskRepository {
+    async fn create_child(
+        &self,
+        request: CreateChildRequest,
+    ) -> Result<CreateChildOutcome, StorageError> {
+        let lineage = request.lineage;
+        if lineage.title.trim().is_empty() || lineage.agent.trim().is_empty() {
+            return Err(StorageError::PreconditionFailed {
+                reason: "child title and agent must not be empty".to_string(),
+            });
+        }
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(request.timestamp_millis, "timestamp_millis")?;
+
+        let parent_running = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND status = 'running')",
+        )
+        .bind(lineage.parent_task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if parent_running != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("parent {} is not Running", lineage.parent_task_id),
+            });
+        }
+
+        // Quota is per parent Attempt and survives restart. It is read and decremented in
+        // the same transaction as the child creation, so two concurrent senders cannot both
+        // take the last slot.
+        let used = sqlx::query_scalar::<_, i64>(
+            "SELECT used FROM dispatch_quota WHERE parent_task_id = ? AND parent_attempt_id = ?",
+        )
+        .bind(lineage.parent_task_id.as_str())
+        .bind(lineage.parent_attempt_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .unwrap_or(0);
+        let limit = i64::from(request.quota_limit);
+        if used >= limit {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "dispatch quota exhausted for parent attempt {} ({used}/{limit})",
+                    lineage.parent_attempt_id
+                ),
+            });
+        }
+
+        let existing = sqlx::query_as::<
+            _,
+            (String, String, String, String, String, String, String),
+        >(
+            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose
+             FROM subtasks WHERE parent_task_id = ? AND title = ?",
+        )
+        .bind(lineage.parent_task_id.as_str())
+        .bind(&lineage.title)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+
+        if let Some(row) = existing {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(CreateChildOutcome::Existing(parse_lineage_row(row)));
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO tasks (id, status, updated_at, created_at) VALUES (?, 'queued', ?, ?)",
+        )
+        .bind(lineage.task_id.as_str())
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(map_row(error));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO subtasks
+             (task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose,
+              snapshot_hash, created_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(lineage.task_id.as_str())
+        .bind(lineage.parent_task_id.as_str())
+        .bind(lineage.parent_attempt_id.as_str())
+        .bind(lineage.root_task_id.as_str())
+        .bind(&lineage.title)
+        .bind(&lineage.agent)
+        .bind(lineage.purpose.as_str())
+        .bind(&lineage.snapshot_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(map_row(error));
+        }
+        sqlx::query(
+            "INSERT INTO dispatch_quota (parent_task_id, parent_attempt_id, used) VALUES (?, ?, 1)
+             ON CONFLICT(parent_task_id, parent_attempt_id)
+             DO UPDATE SET used = used + 1",
+        )
+        .bind(lineage.parent_task_id.as_str())
+        .bind(lineage.parent_attempt_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let seq = next_seq(&mut tx, &lineage.parent_task_id).await?;
+        let payload = serde_json::json!({
+            "child_task_id": lineage.task_id.as_str(),
+            "title": lineage.title,
+            "agent": lineage.agent,
+            "purpose": lineage.purpose.as_str(),
+            "seq": seq,
+        })
+        .to_string();
+        write_event(
+            &mut tx,
+            &lineage.parent_task_id,
+            "child_created",
+            &payload,
+            now,
+        )
+        .await?;
+        write_outbox(
+            &mut tx,
+            Some(&format!("child-created-{}", lineage.task_id.as_str())),
+            Some("task.orchestration"),
+            &payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(CreateChildOutcome::Created(lineage))
+    }
+
+    async fn lineage(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<Option<SubTaskLineage>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, String, String, String, String, String)>(
+            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose
+             FROM subtasks WHERE task_id = ?",
+        )
+        .bind(child_task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(row.map(parse_lineage_row))
+    }
+
+    async fn children(&self, parent_task_id: &TaskId) -> Result<Vec<SubTaskLineage>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, String, String)>(
+            "SELECT task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose
+             FROM subtasks WHERE parent_task_id = ? ORDER BY created_at_millis, task_id",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(rows.into_iter().map(parse_lineage_row).collect())
+    }
+
+    async fn quota_used(
+        &self,
+        parent_task_id: &TaskId,
+        parent_attempt_id: &AttemptId,
+    ) -> Result<u32, StorageError> {
+        let used = sqlx::query_scalar::<_, i64>(
+            "SELECT used FROM dispatch_quota WHERE parent_task_id = ? AND parent_attempt_id = ?",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?
+        .unwrap_or(0);
+        u32::try_from(used).map_err(|_| StorageError::Corrupt {
+            reason: "dispatch quota is negative".to_string(),
+        })
+    }
+
+    async fn reserve_dispatch(
+        &self,
+        dispatch: DispatchRecord,
+        session_id: String,
+        engine_id: String,
+        quota_limit: u32,
+        timestamp_millis: u64,
+    ) -> Result<DispatchReservation, DispatchRefusal> {
+        let mut tx = begin_immediate(&self.pool)
+            .await
+            .map_err(DispatchRefusal::Storage)?;
+        let now = millis(timestamp_millis, "timestamp_millis").map_err(DispatchRefusal::Storage)?;
+
+        let parent_running = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND status = 'running')",
+        )
+        .bind(dispatch.parent_task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
+        if parent_running != 1 {
+            tx.rollback()
+                .await
+                .map_err(unavailable)
+                .map_err(DispatchRefusal::Storage)?;
+            return Err(DispatchRefusal::ParentNotRunning);
+        }
+
+        // Two-plane rule (RFC §2.2): a previous Attempt of the child that is not ended yet
+        // means the child is Busy; the dispatch is refused immediately, never queued.
+        let live_attempt = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE task_id = ? AND ended_at IS NULL)",
+        )
+        .bind(dispatch.child_task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
+        if live_attempt == 1 {
+            tx.rollback()
+                .await
+                .map_err(unavailable)
+                .map_err(DispatchRefusal::Storage)?;
+            return Err(DispatchRefusal::Busy {
+                child_task_id: dispatch.child_task_id,
+            });
+        }
+
+        let used = sqlx::query_scalar::<_, i64>(
+            "SELECT used FROM dispatch_quota WHERE parent_task_id = ? AND parent_attempt_id = ?",
+        )
+        .bind(dispatch.parent_task_id.as_str())
+        .bind(dispatch.parent_attempt_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| DispatchRefusal::Storage(map_row(error)))?
+        .unwrap_or(0);
+
+        let inserted = sqlx::query(
+            "INSERT INTO operations
+             (id, task_id, attempt_id, status, args_hash, tool_name, session_id, claimed_at, created_at)
+             VALUES (?, ?, ?, 'Executing', ?, 'sys_session_send', ?, ?, ?)",
+        )
+        .bind(dispatch.operation_id.as_str())
+        .bind(dispatch.parent_task_id.as_str())
+        .bind(dispatch.parent_attempt_id.as_str())
+        .bind(dispatch.child_task_id.as_str())
+        .bind(&session_id)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback()
+                .await
+                .map_err(unavailable)
+                .map_err(DispatchRefusal::Storage)?;
+            return Err(DispatchRefusal::Storage(map_row(error)));
+        }
+
+        let fencing_token = i64::try_from(dispatch.fencing_token).map_err(|_| {
+            DispatchRefusal::Storage(StorageError::PreconditionFailed {
+                reason: "fencing token exceeds the SQLite integer range".to_string(),
+            })
+        })?;
+        let seq = next_seq(&mut tx, &dispatch.parent_task_id)
+            .await
+            .map_err(DispatchRefusal::Storage)?;
+        let inserted = sqlx::query(
+            "INSERT INTO dispatches
+             (operation_id, parent_task_id, parent_attempt_id, child_task_id, session_id,
+              engine_id, fencing_token, seq, created_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(dispatch.operation_id.as_str())
+        .bind(dispatch.parent_task_id.as_str())
+        .bind(dispatch.parent_attempt_id.as_str())
+        .bind(dispatch.child_task_id.as_str())
+        .bind(&session_id)
+        .bind(&engine_id)
+        .bind(fencing_token)
+        .bind(seq as i64)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback()
+                .await
+                .map_err(unavailable)
+                .map_err(DispatchRefusal::Storage)?;
+            return Err(DispatchRefusal::Storage(map_row(error)));
+        }
+        let payload = serde_json::json!({
+            "operation_id": dispatch.operation_id.as_str(),
+            "child_task_id": dispatch.child_task_id.as_str(),
+            "session_id": session_id,
+            "engine_id": engine_id,
+            "fencing_token": dispatch.fencing_token,
+            "seq": seq,
+        })
+        .to_string();
+        write_event(
+            &mut tx,
+            &dispatch.parent_task_id,
+            "dispatch_executing",
+            &payload,
+            now,
+        )
+        .await
+        .map_err(DispatchRefusal::Storage)?;
+        write_outbox(
+            &mut tx,
+            Some(&format!(
+                "dispatch-executing-{}",
+                dispatch.operation_id.as_str()
+            )),
+            Some("task.orchestration"),
+            &payload,
+            now,
+        )
+        .await
+        .map_err(DispatchRefusal::Storage)?;
+        tx.commit()
+            .await
+            .map_err(unavailable)
+            .map_err(DispatchRefusal::Storage)?;
+
+        Ok(DispatchReservation {
+            dispatch: DispatchRecord { seq, ..dispatch },
+            quota_used: u32::try_from(used).unwrap_or(u32::MAX),
+            quota_limit,
+        })
+    }
+
+    async fn latest_dispatch(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<Option<DispatchRecord>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, String, String, String, String, i64, i64)>(
+            "SELECT operation_id, parent_task_id, parent_attempt_id, child_task_id,
+                    session_id, engine_id, fencing_token, seq
+             FROM dispatches WHERE child_task_id = ?
+             ORDER BY fencing_token DESC LIMIT 1",
+        )
+        .bind(child_task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        row.map(dispatch_row).transpose()
+    }
+
+    async fn dispatches(
+        &self,
+        parent_task_id: &TaskId,
+    ) -> Result<Vec<DispatchRecord>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String, String, i64, i64)>(
+            "SELECT operation_id, parent_task_id, parent_attempt_id, child_task_id,
+                    session_id, engine_id, fencing_token, seq
+             FROM dispatches WHERE parent_task_id = ? ORDER BY seq ASC",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(dispatch_row).collect()
+    }
+
+    async fn dispatch_by_operation(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<DispatchRecord>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, String, String, String, String, i64, i64)>(
+            "SELECT operation_id, parent_task_id, parent_attempt_id, child_task_id,
+                    session_id, engine_id, fencing_token, seq
+             FROM dispatches WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        row.map(dispatch_row).transpose()
+    }
+}
+
+fn dispatch_row(
+    row: (String, String, String, String, String, String, i64, i64),
+) -> Result<DispatchRecord, StorageError> {
+    let (
+        operation_id,
+        parent_task_id,
+        parent_attempt_id,
+        child_task_id,
+        session_id,
+        engine_id,
+        fencing_token,
+        seq,
+    ) = row;
+    Ok(DispatchRecord {
+        operation_id: OperationId::new(operation_id),
+        parent_task_id: TaskId::new(parent_task_id),
+        parent_attempt_id: AttemptId::new(parent_attempt_id),
+        child_task_id: TaskId::new(child_task_id),
+        session_id,
+        engine_id,
+        fencing_token: u64::try_from(fencing_token).map_err(|_| StorageError::Corrupt {
+            reason: "fencing token is negative".to_string(),
+        })?,
+        seq: u64::try_from(seq).map_err(|_| StorageError::Corrupt {
+            reason: "dispatch sequence is negative".to_string(),
+        })?,
+    })
+}
+
+/// SQLite inbox adapter.
+#[derive(Debug, Clone)]
+pub struct SqliteAgentInbox {
+    pool: SqlitePool,
+}
+
+impl SqliteAgentInbox {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+fn inbox_row(
+    row: (String, String, String, String, i64, Option<i64>),
+) -> Result<InboxEntry, StorageError> {
+    let (parent_task_id, key, child_task_id, kind, seq, consumed_at) = row;
+    Ok(InboxEntry {
+        parent_task_id: TaskId::new(parent_task_id),
+        key,
+        child_task_id: TaskId::new(child_task_id),
+        kind: InboxKind::parse(&kind).ok_or_else(|| StorageError::Corrupt {
+            reason: format!("unknown inbox kind `{kind}`"),
+        })?,
+        seq: u64::try_from(seq).map_err(|_| StorageError::Corrupt {
+            reason: "inbox sequence is negative".to_string(),
+        })?,
+        consumed_at_millis: consumed_at.map(|value| value as u64),
+    })
+}
+
+#[async_trait]
+impl crate::contracts::orchestration::AgentInbox for SqliteAgentInbox {
+    async fn deliver(&self, delivery: InboxDelivery) -> Result<DeliveryOutcome, StorageError> {
+        if delivery.key.trim().is_empty() {
+            return Err(StorageError::PreconditionFailed {
+                reason: "inbox key must not be empty".to_string(),
+            });
+        }
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(delivery.timestamp_millis, "timestamp_millis")?;
+        let seq = next_seq(&mut tx, &delivery.parent_task_id).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO agent_inbox
+             (parent_task_id, key, child_task_id, kind, seq, created_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(parent_task_id, key) DO NOTHING",
+        )
+        .bind(delivery.parent_task_id.as_str())
+        .bind(&delivery.key)
+        .bind(delivery.child_task_id.as_str())
+        .bind(delivery.kind.as_str())
+        .bind(seq as i64)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if inserted.rows_affected() != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(DeliveryOutcome::Duplicate);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(DeliveryOutcome::Delivered)
+    }
+
+    async fn unread(&self, parent_task_id: &TaskId) -> Result<Vec<InboxEntry>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, String, String, i64, Option<i64>)>(
+            "SELECT parent_task_id, key, child_task_id, kind, seq, consumed_at_millis
+             FROM agent_inbox
+             WHERE parent_task_id = ? AND consumed_at_millis IS NULL
+             ORDER BY seq ASC",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(inbox_row).collect()
+    }
+
+    async fn consume(
+        &self,
+        parent_task_id: &TaskId,
+        keys: &[String],
+        consumed_at_millis: u64,
+    ) -> Result<usize, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(consumed_at_millis, "consumed_at_millis")?;
+        let mut consumed = 0;
+        for key in keys {
+            let updated = sqlx::query(
+                "UPDATE agent_inbox SET consumed_at_millis = ?
+                 WHERE parent_task_id = ? AND key = ? AND consumed_at_millis IS NULL",
+            )
+            .bind(now)
+            .bind(parent_task_id.as_str())
+            .bind(key)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?
+            .rows_affected();
+            consumed += updated as usize;
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(consumed)
+    }
+}
+
+/// SQLite parent parking / wake / timeout adapter.
+#[derive(Debug, Clone)]
+pub struct SqliteParentWaitRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteParentWaitRepository {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    fn wait_row(row: (String, String, i64)) -> Result<ParentWait, StorageError> {
+        let (parent_task_id, parent_attempt_id, deadline) = row;
+        Ok(ParentWait {
+            parent_task_id: TaskId::new(parent_task_id),
+            parent_attempt_id: AttemptId::new(parent_attempt_id),
+            deadline_millis: u64::try_from(deadline).map_err(|_| StorageError::Corrupt {
+                reason: "parent wait deadline is negative".to_string(),
+            })?,
+        })
+    }
+}
+
+#[async_trait]
+impl ParentWaitRepository for SqliteParentWaitRepository {
+    async fn park(
+        &self,
+        wait: ParentWait,
+        timestamp_millis: u64,
+    ) -> Result<ParkOutcome, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        let moved = sqlx::query(
+            "UPDATE tasks SET status = 'waiting_children', updated_at = ?
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(now)
+        .bind(wait.parent_task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if moved != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(ParkOutcome::NotRunning);
+        }
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+            .bind(wait.parent_task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+        sqlx::query(
+            "INSERT INTO parent_waits
+             (parent_task_id, parent_attempt_id, deadline_millis, woken_seq, created_at_millis)
+             VALUES (?, ?, ?, NULL, ?)
+             ON CONFLICT(parent_task_id) DO UPDATE SET
+                parent_attempt_id = excluded.parent_attempt_id,
+                deadline_millis = excluded.deadline_millis,
+                woken_seq = NULL",
+        )
+        .bind(wait.parent_task_id.as_str())
+        .bind(wait.parent_attempt_id.as_str())
+        .bind(millis(wait.deadline_millis, "deadline_millis")?)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let payload = serde_json::json!({
+            "parent_attempt_id": wait.parent_attempt_id.as_str(),
+            "deadline_millis": wait.deadline_millis,
+        })
+        .to_string();
+        write_event(
+            &mut tx,
+            &wait.parent_task_id,
+            "parent_parked",
+            &payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(ParkOutcome::Parked)
+    }
+
+    async fn wait(&self, parent_task_id: &TaskId) -> Result<Option<ParentWait>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT parent_task_id, parent_attempt_id, deadline_millis
+             FROM parent_waits WHERE parent_task_id = ?",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        row.map(Self::wait_row).transpose()
+    }
+
+    async fn wake(
+        &self,
+        parent_task_id: &TaskId,
+        parent_attempt_id: &AttemptId,
+        now_millis: u64,
+    ) -> Result<WakeOutcome, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(now_millis, "now_millis")?;
+        // Compare-and-set inside the transaction: the second writer of the same batch sees
+        // the first one's result instead of racing it.
+        let already = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM parent_wakes
+             WHERE parent_task_id = ? AND parent_attempt_id = ?)",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if already == 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(WakeOutcome::AlreadyWoken);
+        }
+        let moved = sqlx::query(
+            "UPDATE tasks SET status = 'queued', updated_at = ?
+             WHERE id = ? AND status = 'waiting_children'",
+        )
+        .bind(now)
+        .bind(parent_task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if moved != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(WakeOutcome::NotParked);
+        }
+        sqlx::query(
+            "INSERT INTO parent_wakes (parent_task_id, parent_attempt_id, woken_at_millis)
+             VALUES (?, ?, ?)",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let payload = serde_json::json!({
+            "parent_attempt_id": parent_attempt_id.as_str(),
+        })
+        .to_string();
+        write_event(&mut tx, parent_task_id, "parent_woken", &payload, now).await?;
+        write_outbox(
+            &mut tx,
+            Some(&format!(
+                "parent-woken-{}-{}",
+                parent_task_id.as_str(),
+                parent_attempt_id.as_str()
+            )),
+            Some("task.orchestration"),
+            &payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(WakeOutcome::Woken)
+    }
+
+    async fn expired(&self, now_millis: u64) -> Result<Vec<ParentWait>, StorageError> {
+        let now = millis(now_millis, "now_millis")?;
+        let rows = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT parent_task_id, parent_attempt_id, deadline_millis
+             FROM parent_waits
+             WHERE deadline_millis <= ? AND woken_seq IS NULL",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(Self::wait_row).collect()
+    }
+
+    async fn time_out(
+        &self,
+        parent_task_id: &TaskId,
+        now_millis: u64,
+    ) -> Result<TimeoutOutcome, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(now_millis, "now_millis")?;
+        // Compare-and-set on `status` inside the transaction: the parent's status and the
+        // persisted deadline are re-read here, so a wake or a child transition that committed
+        // first is observed instead of raced (RFC §3.3).
+        let parked = sqlx::query_as::<_, (i64, String)>(
+            "SELECT w.deadline_millis, t.status FROM parent_waits w
+             JOIN tasks t ON t.id = w.parent_task_id WHERE w.parent_task_id = ?",
+        )
+        .bind(parent_task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some((deadline, status)) = parked else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(TimeoutOutcome::NotParked);
+        };
+        if status != TaskStatus::WaitingChildren.as_str() {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(TimeoutOutcome::NotParked);
+        }
+        if u64::try_from(deadline).unwrap_or(u64::MAX) > now_millis {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(TimeoutOutcome::Pending);
+        }
+        let moved = sqlx::query(
+            "UPDATE tasks SET status = 'needs_human_check', updated_at = ?
+             WHERE id = ? AND status = 'waiting_children'",
+        )
+        .bind(now)
+        .bind(parent_task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if moved != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(TimeoutOutcome::NotParked);
+        }
+        // Timeout wins for the parent only: it produces no wake for this batch.
+        sqlx::query(
+            "INSERT INTO parent_wakes (parent_task_id, parent_attempt_id, woken_at_millis)
+             SELECT parent_task_id, parent_attempt_id, ? FROM parent_waits
+             WHERE parent_task_id = ?
+             ON CONFLICT(parent_task_id, parent_attempt_id) DO NOTHING",
+        )
+        .bind(now)
+        .bind(parent_task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let payload = serde_json::json!({
+            "reason": "wait_timeout",
+            "deadline_millis": deadline,
+        })
+        .to_string();
+        write_event(
+            &mut tx,
+            parent_task_id,
+            "parent_wait_timed_out",
+            &payload,
+            now,
+        )
+        .await?;
+        write_outbox(
+            &mut tx,
+            Some(&format!(
+                "parent-wait-timed-out-{}",
+                parent_task_id.as_str()
+            )),
+            Some("task.orchestration"),
+            &payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TimeoutOutcome::TimedOut)
+    }
+
+    async fn parked_at_restart(&self) -> Result<Vec<ParentWait>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT w.parent_task_id, w.parent_attempt_id, w.deadline_millis
+             FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
+             WHERE t.status = 'waiting_children' ORDER BY w.parent_task_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(Self::wait_row).collect()
+    }
+}
+
+/// SQLite standing-authorization adapter.
+#[derive(Debug, Clone)]
+pub struct SqliteStandingAuthorizationStore {
+    pool: SqlitePool,
+}
+
+impl SqliteStandingAuthorizationStore {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl StandingAuthorizationStore for SqliteStandingAuthorizationStore {
+    async fn bind(
+        &self,
+        bundle: StandingAuthorization,
+    ) -> Result<AuthorizationOutcome, AuthorizationRefusal> {
+        let mut tx = begin_immediate(&self.pool)
+            .await
+            .map_err(AuthorizationRefusal::Storage)?;
+        let now_expiry = millis(bundle.expires_at_millis, "expires_at_millis")
+            .map_err(AuthorizationRefusal::Storage)?;
+        let current = sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT principal, harness_id, tool_set, expires_at_millis
+             FROM standing_authorizations WHERE task_id = ? AND attempt_id = ? AND revoked_at_millis IS NULL",
+        )
+        .bind(bundle.task_id.as_str())
+        .bind(bundle.attempt_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| AuthorizationRefusal::Storage(map_row(error)))?;
+        if let Some((principal, harness_id, tool_set, expires_at)) = current {
+            if principal != bundle.principal || harness_id != bundle.harness_id {
+                tx.rollback()
+                    .await
+                    .map_err(unavailable)
+                    .map_err(AuthorizationRefusal::Storage)?;
+                return Err(AuthorizationRefusal::Mismatch);
+            }
+            let stored: Vec<String> = serde_json::from_str(&tool_set).map_err(|_| {
+                AuthorizationRefusal::Storage(StorageError::Corrupt {
+                    reason: "stored tool set is not a JSON array".to_string(),
+                })
+            })?;
+            let requested: Vec<String> = serde_json::from_str(&bundle.tool_set).map_err(|_| {
+                AuthorizationRefusal::Storage(StorageError::PreconditionFailed {
+                    reason: "bundle tool set is not a JSON array".to_string(),
+                })
+            })?;
+            // Bundles only tighten: a wider tool set, a non-read-only purpose coming from a
+            // read-only grant, or a longer TTL is refused.
+            if !requested.iter().all(|tool| stored.contains(tool)) {
+                tx.rollback()
+                    .await
+                    .map_err(unavailable)
+                    .map_err(AuthorizationRefusal::Storage)?;
+                return Err(AuthorizationRefusal::Widens { field: "tool_set" });
+            }
+            if now_expiry > expires_at {
+                tx.rollback()
+                    .await
+                    .map_err(unavailable)
+                    .map_err(AuthorizationRefusal::Storage)?;
+                return Err(AuthorizationRefusal::Widens { field: "ttl" });
+            }
+            sqlx::query(
+                "UPDATE standing_authorizations
+                 SET tool_set = ?, purpose = ?, expires_at_millis = ?
+                 WHERE task_id = ? AND attempt_id = ? AND principal = ?",
+            )
+            .bind(&bundle.tool_set)
+            .bind(bundle.purpose.as_str())
+            .bind(now_expiry)
+            .bind(bundle.task_id.as_str())
+            .bind(bundle.attempt_id.as_str())
+            .bind(&bundle.principal)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| AuthorizationRefusal::Storage(map_row(error)))?;
+            tx.commit()
+                .await
+                .map_err(unavailable)
+                .map_err(AuthorizationRefusal::Storage)?;
+            return Ok(AuthorizationOutcome::Bound);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO standing_authorizations
+             (task_id, attempt_id, principal, harness_id, purpose, tool_set, expires_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(bundle.task_id.as_str())
+        .bind(bundle.attempt_id.as_str())
+        .bind(&bundle.principal)
+        .bind(&bundle.harness_id)
+        .bind(bundle.purpose.as_str())
+        .bind(&bundle.tool_set)
+        .bind(now_expiry)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback()
+                .await
+                .map_err(unavailable)
+                .map_err(AuthorizationRefusal::Storage)?;
+            return Err(AuthorizationRefusal::Storage(map_row(error)));
+        }
+        tx.commit()
+            .await
+            .map_err(unavailable)
+            .map_err(AuthorizationRefusal::Storage)?;
+        Ok(AuthorizationOutcome::Created)
+    }
+
+    async fn get(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+    ) -> Result<Option<StandingAuthorization>, StorageError> {
+        let row = sqlx::query_as::<
+            _,
+            (String, String, String, String, String, String, i64),
+        >(
+            "SELECT task_id, attempt_id, principal, harness_id, purpose, tool_set, expires_at_millis
+             FROM standing_authorizations
+             WHERE task_id = ? AND attempt_id = ? AND revoked_at_millis IS NULL",
+        )
+        .bind(task_id.as_str())
+        .bind(attempt_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        row.map(
+            |(task_id, attempt_id, principal, harness_id, purpose, tool_set, expires_at)| {
+                Ok(StandingAuthorization {
+                    task_id: TaskId::new(task_id),
+                    attempt_id: AttemptId::new(attempt_id),
+                    principal,
+                    harness_id,
+                    purpose: require_purpose(&purpose)?,
+                    tool_set,
+                    expires_at_millis: u64::try_from(expires_at).map_err(|_| {
+                        StorageError::Corrupt {
+                            reason: "authorization expiry is negative".to_string(),
+                        }
+                    })?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn revoke(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        revoked_at_millis: u64,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(revoked_at_millis, "revoked_at_millis")?;
+        sqlx::query(
+            "UPDATE standing_authorizations SET revoked_at_millis = ?
+             WHERE task_id = ? AND attempt_id = ? AND revoked_at_millis IS NULL",
+        )
+        .bind(now)
+        .bind(task_id.as_str())
+        .bind(attempt_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        tx.commit().await.map_err(unavailable)
+    }
+
+    async fn decide(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+        purpose: Purpose,
+        tool: &str,
+        write_class: bool,
+        now_millis: u64,
+    ) -> Result<AuthorizationDecision, StorageError> {
+        let grant = self.get(task_id, attempt_id).await?;
+        let Some(grant) = grant else {
+            return Ok(AuthorizationDecision::Denied {
+                reason: "no standing authorization",
+            });
+        };
+        if grant.expires_at_millis <= now_millis {
+            return Ok(AuthorizationDecision::Denied {
+                reason: "standing authorization expired",
+            });
+        }
+        // Read-only purposes deny every write-class tool at the governance boundary (C-19/C-23).
+        if write_class && (grant.purpose.is_read_only() || purpose.is_read_only()) {
+            return Ok(AuthorizationDecision::Denied {
+                reason: "read-only purpose denies write-class tools",
+            });
+        }
+        let allowed: Vec<String> =
+            serde_json::from_str(&grant.tool_set).map_err(|_| StorageError::Corrupt {
+                reason: "stored tool set is not a JSON array".to_string(),
+            })?;
+        if !allowed.iter().any(|name| name == tool) {
+            return Ok(AuthorizationDecision::Denied {
+                reason: "tool not in the granted tool set",
+            });
+        }
+        // Purposes are a flat set: a read-only grant never covers a non-read-only call.
+        if grant.purpose.is_read_only() && !purpose.is_read_only() {
+            return Ok(AuthorizationDecision::Denied {
+                reason: "purpose mismatch",
+            });
+        }
+        Ok(AuthorizationDecision::Allowed)
+    }
+}
+
+/// Live process probe: `(pid, process_start) -> alive`.
+pub type ProcessProbe =
+    Arc<dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// SQLite process-stop evidence adapter.
+#[derive(Clone)]
+pub struct SqliteProcessStopEvidence {
+    pool: SqlitePool,
+    /// Live probe: `(pid, process_start) -> alive`. Injected so tests never depend on the
+    /// host process table; production supplies the real probe.
+    probe: ProcessProbe,
+}
+
+impl SqliteProcessStopEvidence {
+    /// Builds the evidence adapter over an already-migrated pool and a live process probe.
+    pub fn new(pool: SqlitePool, probe: ProcessProbe) -> Self {
+        Self { pool, probe }
+    }
+}
+
+impl std::fmt::Debug for SqliteProcessStopEvidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SqliteProcessStopEvidence").finish()
+    }
+}
+
+#[async_trait]
+impl ProcessStopEvidence for SqliteProcessStopEvidence {
+    async fn record(
+        &self,
+        child_task_id: TaskId,
+        evidence: ProcessEvidence,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(evidence.recorded_at_millis, "recorded_at_millis")?;
+        let inserted = sqlx::query(
+            "INSERT INTO child_processes
+             (child_task_id, operation_id, pid, process_start, tree_snapshot, recorded_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(child_task_id) DO UPDATE SET
+                operation_id = excluded.operation_id,
+                pid = excluded.pid,
+                process_start = excluded.process_start,
+                tree_snapshot = excluded.tree_snapshot,
+                recorded_at_millis = excluded.recorded_at_millis",
+        )
+        .bind(child_task_id.as_str())
+        .bind(evidence.operation_id.as_str())
+        .bind(i64::from(evidence.pid))
+        .bind(&evidence.process_start)
+        .bind(&evidence.tree_snapshot)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(map_row(error));
+        }
+        tx.commit().await.map_err(unavailable)
+    }
+
+    async fn evidence(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<Option<ProcessEvidence>, StorageError> {
+        let row = sqlx::query_as::<_, (String, i64, String, String, i64)>(
+            "SELECT operation_id, pid, process_start, tree_snapshot, recorded_at_millis
+             FROM child_processes WHERE child_task_id = ?",
+        )
+        .bind(child_task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        row.map(
+            |(operation_id, pid, process_start, tree_snapshot, recorded_at_millis)| {
+                Ok(ProcessEvidence {
+                    operation_id: OperationId::new(operation_id),
+                    pid: u32::try_from(pid).map_err(|_| StorageError::Corrupt {
+                        reason: "process id is negative".to_string(),
+                    })?,
+                    process_start,
+                    tree_snapshot,
+                    recorded_at_millis: u64::try_from(recorded_at_millis).map_err(|_| {
+                        StorageError::Corrupt {
+                            reason: "recorded_at_millis is negative".to_string(),
+                        }
+                    })?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    async fn is_stopped(&self, child_task_id: &TaskId) -> Result<StopVerdict, StorageError> {
+        let Some(evidence) = self.evidence(child_task_id).await? else {
+            // No recorded spawn: nothing was ever started, so nothing can be alive.
+            return Ok(StopVerdict::Confirmed);
+        };
+        // Every recorded (pid, start) pair must be gone. A PID that is alive with a different
+        // start time was reused by an unrelated process and does not count as alive; a PID
+        // alive with the recorded start time does.
+        let tree: Vec<(u32, String)> =
+            serde_json::from_str(&evidence.tree_snapshot).unwrap_or_default();
+        let mut members = vec![(evidence.pid, evidence.process_start.clone())];
+        members.extend(tree);
+        for (pid, start) in members {
+            if (self.probe)(pid, start).await {
+                return Ok(StopVerdict::Unconfirmed);
+            }
+        }
+        Ok(StopVerdict::Confirmed)
+    }
+}

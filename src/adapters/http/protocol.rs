@@ -22,7 +22,7 @@ pub const TASK_API_SCHEMA: &str = r#"{
     "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$"},
     "created_at_millis": {"type": "integer", "minimum": 1},
     "cancelled_at_millis": {"type": "integer", "minimum": 1},
-    "status": {"enum": ["created", "queued", "running", "waiting_approval", "needs_human_check", "completed", "failed", "cancelled"]},
+    "status": {"enum": ["created", "queued", "running", "waiting_approval", "waiting_children", "needs_human_check", "completed", "failed", "cancelled"]},
     "updated_at_millis": {"type": "integer", "minimum": 1},
     "error": {"enum": ["invalid_json", "invalid_task_request", "task_not_found", "task_conflict", "task_service_unavailable", "invalid_inbox_request", "inbox_not_found", "inbox_conflict", "inbox_service_unavailable", "not_found"]},
     "intent_id": {"type": "string", "pattern": "^notice-intent-[0-9a-f]{64}$"},

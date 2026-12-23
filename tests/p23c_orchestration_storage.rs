@@ -1,0 +1,710 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! P23-C orchestration storage tests (Issue #11 C-01, C-03, C-05, C-06, C-12, C-20, C-21).
+//!
+//! Real SQLite, real `BEGIN IMMEDIATE` transactions, no mocks on the storage path.
+
+use octog::adapters::storage::sqlite::ledger::{SqliteStartupReconciliation, SqliteTaskLedger};
+use octog::adapters::storage::sqlite::orchestration::{
+    SqliteAgentInbox, SqliteParentWaitRepository, SqliteSubTaskRepository,
+};
+use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use octog::contracts::errors::StorageError;
+use octog::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
+use octog::contracts::orchestration::{
+    AgentInbox, CreateChildOutcome, CreateChildRequest, DeliveryOutcome, DispatchRecord,
+    DispatchRefusal, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository, ParkOutcome,
+    Purpose, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
+};
+use octog::contracts::ports::{CreateTaskRequest, StartupReconciliation, TaskRepository};
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+
+async fn pool() -> (SqlitePool, TempDir) {
+    let temp = TempDir::new().expect("temp dir");
+    let pool = open(&temp.path().join("octog.db"))
+        .await
+        .expect("open pool");
+    assert_eq!(
+        migration_delta_after_second_run(&pool)
+            .await
+            .expect("migrate"),
+        0
+    );
+    (pool, temp)
+}
+
+async fn seed_task(pool: &SqlitePool, id: &str, status: &str) {
+    sqlx::query("INSERT INTO tasks (id, status, updated_at, created_at) VALUES (?, ?, 0, 0)")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("seed task");
+}
+
+async fn seed_attempt(pool: &SqlitePool, task: &str, attempt: &str, ended: bool) {
+    let session = format!("session-{attempt}");
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES (?, 0)")
+        .bind(&session)
+        .execute(pool)
+        .await
+        .expect("seed session");
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at, ended_at)
+         VALUES (?, ?, ?, 'test', 0, ?)",
+    )
+    .bind(attempt)
+    .bind(task)
+    .bind(&session)
+    .bind(ended.then_some(1_i64))
+    .execute(pool)
+    .await
+    .expect("seed attempt");
+}
+
+async fn status(pool: &SqlitePool, id: &str) -> String {
+    sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("status")
+}
+
+fn lineage(child: &str, parent: &str, attempt: &str, title: &str, agent: &str) -> SubTaskLineage {
+    SubTaskLineage {
+        task_id: TaskId::new(child),
+        parent_task_id: TaskId::new(parent),
+        parent_attempt_id: AttemptId::new(attempt),
+        root_task_id: TaskId::new(parent),
+        title: title.to_string(),
+        agent: agent.to_string(),
+        purpose: Purpose::Implement,
+        snapshot_hash: "hash".to_string(),
+    }
+}
+
+async fn running_parent(pool: &SqlitePool, parent: &str, attempt: &str) {
+    seed_task(pool, parent, "running").await;
+    seed_attempt(pool, parent, attempt, false).await;
+}
+
+/// C-01: the unique slot is `(parent_task_id, title)`; `agent` is an attribute.
+#[tokio::test]
+async fn c01_slot_is_parent_and_title_not_agent() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+
+    let first = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("child-1", "parent", "att", "review-auth", "acp:pi"),
+            quota_limit: 6,
+            timestamp_millis: 1,
+        })
+        .await
+        .expect("first create");
+    assert!(matches!(first, CreateChildOutcome::Created(_)));
+
+    // Same (agent, title) again: a new Attempt of the same child, no second child.
+    let second = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("child-2", "parent", "att", "review-auth", "acp:pi"),
+            quota_limit: 6,
+            timestamp_millis: 2,
+        })
+        .await
+        .expect("second create");
+    match second {
+        CreateChildOutcome::Existing(existing) => {
+            assert_eq!(existing.task_id.as_str(), "child-1");
+            assert_eq!(existing.agent, "acp:pi");
+        }
+        other => panic!("expected the existing slot, got {other:?}"),
+    }
+    let children = repo
+        .children(&TaskId::new("parent"))
+        .await
+        .expect("children");
+    assert_eq!(children.len(), 1);
+
+    // Same title, different agent, same parent: still the same slot (no silent second child).
+    let third = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("child-3", "parent", "att", "review-auth", "acp:claude"),
+            quota_limit: 6,
+            timestamp_millis: 3,
+        })
+        .await
+        .expect("third create");
+    assert!(matches!(third, CreateChildOutcome::Existing(_)));
+
+    // Different parent: independent child.
+    running_parent(&pool, "parent-2", "att-2").await;
+    let fourth = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("child-4", "parent-2", "att-2", "review-auth", "acp:pi"),
+            quota_limit: 6,
+            timestamp_millis: 4,
+        })
+        .await
+        .expect("fourth create");
+    assert!(matches!(fourth, CreateChildOutcome::Created(_)));
+    assert_eq!(
+        repo.children(&TaskId::new("parent-2")).await.unwrap().len(),
+        1
+    );
+}
+
+/// C-01: the database enforces `(parent_task_id, title)` uniqueness on its own.
+#[tokio::test]
+async fn c01_db_rejects_a_duplicate_slot() {
+    let (pool, _temp) = pool().await;
+    running_parent(&pool, "parent", "att").await;
+    seed_task(&pool, "a", "queued").await;
+    seed_task(&pool, "b", "queued").await;
+    let insert = |child: &'static str| {
+        sqlx::query(
+            "INSERT INTO subtasks
+             (task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose,
+              snapshot_hash, created_at_millis)
+             VALUES (?, 'parent', 'att', 'parent', 'same-title', 'acp:pi', 'implement', 'h', 0)",
+        )
+        .bind(child)
+    };
+    insert("a").execute(&pool).await.expect("first row");
+    let duplicate = insert("b").execute(&pool).await;
+    assert!(
+        duplicate.is_err(),
+        "the unique slot must be enforced by SQLite"
+    );
+}
+
+/// C-03: 5 / 6 / 7 dispatches in one parent Attempt; a new parent Attempt resets.
+#[tokio::test]
+async fn c03_quota_counts_per_parent_attempt_and_resets_on_new_attempt() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att-1").await;
+    for index in 1..=6 {
+        let outcome = repo
+            .create_child(CreateChildRequest {
+                lineage: lineage(
+                    &format!("child-{index}"),
+                    "parent",
+                    "att-1",
+                    &format!("title-{index}"),
+                    "acp:pi",
+                ),
+                quota_limit: 6,
+                timestamp_millis: index,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("dispatch {index} must be allowed: {error}"));
+        assert!(matches!(outcome, CreateChildOutcome::Created(_)));
+    }
+    let seventh = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("child-7", "parent", "att-1", "title-7", "acp:pi"),
+            quota_limit: 6,
+            timestamp_millis: 7,
+        })
+        .await;
+    assert!(
+        matches!(seventh, Err(StorageError::PreconditionFailed { .. })),
+        "the 7th dispatch must be rejected, got {seventh:?}"
+    );
+    assert_eq!(
+        repo.quota_used(&TaskId::new("parent"), &AttemptId::new("att-1"))
+            .await
+            .unwrap(),
+        6
+    );
+
+    // New parent Attempt: the quota resets.
+    seed_attempt(&pool, "parent", "att-2", false).await;
+    assert_eq!(
+        repo.quota_used(&TaskId::new("parent"), &AttemptId::new("att-2"))
+            .await
+            .unwrap(),
+        0
+    );
+    let fresh = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage("child-8", "parent", "att-2", "title-8", "acp:pi"),
+            quota_limit: 6,
+            timestamp_millis: 8,
+        })
+        .await
+        .expect("new Attempt has a fresh quota");
+    assert!(matches!(fresh, CreateChildOutcome::Created(_)));
+}
+
+/// C-03: two concurrent senders cannot exceed the limit; the counter survives restart.
+#[tokio::test]
+async fn c03_concurrent_senders_cannot_exceed_the_limit_and_quota_survives_restart() {
+    let temp = TempDir::new().expect("temp dir");
+    let path = temp.path().join("octog.db");
+    let pool = open(&path).await.expect("open pool");
+    migration_delta_after_second_run(&pool)
+        .await
+        .expect("migrate");
+    running_parent(&pool, "parent", "att").await;
+
+    let mut handles = Vec::new();
+    for sender in 0..2 {
+        let repo = SqliteSubTaskRepository::new(pool.clone());
+        handles.push(tokio::spawn(async move {
+            let mut created = 0;
+            for index in 0..6 {
+                let title = format!("s{sender}-{index}");
+                let outcome = repo
+                    .create_child(CreateChildRequest {
+                        lineage: lineage(
+                            &format!("child-{title}"),
+                            "parent",
+                            "att",
+                            &title,
+                            "acp:pi",
+                        ),
+                        quota_limit: 6,
+                        timestamp_millis: 1,
+                    })
+                    .await;
+                if matches!(outcome, Ok(CreateChildOutcome::Created(_))) {
+                    created += 1;
+                }
+            }
+            created
+        }));
+    }
+    let mut total = 0;
+    for handle in handles {
+        total += handle.await.expect("sender task");
+    }
+    assert_eq!(total, 6, "concurrency must never exceed the quota");
+
+    // Restart: reopen the same file and read the counter back.
+    pool.close().await;
+    let reopened = open(&path).await.expect("reopen pool");
+    let repo = SqliteSubTaskRepository::new(reopened.clone());
+    assert_eq!(
+        repo.quota_used(&TaskId::new("parent"), &AttemptId::new("att"))
+            .await
+            .unwrap(),
+        6
+    );
+    let seventh = repo
+        .create_child(CreateChildRequest {
+            lineage: lineage(
+                "child-after-restart",
+                "parent",
+                "att",
+                "after-restart",
+                "acp:pi",
+            ),
+            quota_limit: 6,
+            timestamp_millis: 9,
+        })
+        .await;
+    assert!(seventh.is_err(), "the quota must survive a restart");
+}
+
+/// C-06 / C-21: parking releases the locks; wake is coalesced per parent Attempt.
+#[tokio::test]
+async fn c06_park_releases_locks_and_wake_is_coalesced() {
+    let (pool, _temp) = pool().await;
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('wt', 'parent', 9999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("lock");
+
+    assert_eq!(
+        waits
+            .park(
+                ParentWait {
+                    parent_task_id: TaskId::new("parent"),
+                    parent_attempt_id: AttemptId::new("att"),
+                    deadline_millis: 5_000,
+                },
+                10,
+            )
+            .await
+            .unwrap(),
+        ParkOutcome::Parked
+    );
+    assert_eq!(status(&pool, "parent").await, "waiting_children");
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_locks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(locks, 0, "parking must release the parent's locks");
+
+    assert_eq!(
+        waits
+            .wake(&TaskId::new("parent"), &AttemptId::new("att"), 20)
+            .await
+            .unwrap(),
+        WakeOutcome::Woken
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+    assert_eq!(
+        waits
+            .wake(&TaskId::new("parent"), &AttemptId::new("att"), 21)
+            .await
+            .unwrap(),
+        WakeOutcome::AlreadyWoken,
+        "a second wake of the same batch must be deduplicated"
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+}
+
+/// C-21: a timeout that races a wake observes the wake; the deadline is never reset.
+#[tokio::test]
+async fn c21_timeout_races_wake_with_compare_and_set() {
+    let (pool, _temp) = pool().await;
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    waits
+        .park(
+            ParentWait {
+                parent_task_id: TaskId::new("parent"),
+                parent_attempt_id: AttemptId::new("att"),
+                deadline_millis: 100,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+
+    // Before the deadline: pending, status unchanged, deadline unchanged.
+    assert_eq!(
+        waits.time_out(&TaskId::new("parent"), 99).await.unwrap(),
+        TimeoutOutcome::Pending
+    );
+    assert_eq!(status(&pool, "parent").await, "waiting_children");
+    assert_eq!(
+        waits
+            .wait(&TaskId::new("parent"))
+            .await
+            .unwrap()
+            .unwrap()
+            .deadline_millis,
+        100
+    );
+
+    // Wake commits first: the timeout then sees the parent is no longer parked.
+    waits
+        .wake(&TaskId::new("parent"), &AttemptId::new("att"), 150)
+        .await
+        .unwrap();
+    assert_eq!(
+        waits.time_out(&TaskId::new("parent"), 150).await.unwrap(),
+        TimeoutOutcome::NotParked
+    );
+    assert_eq!(status(&pool, "parent").await, "queued");
+
+    // Timeout first, wake second: the wake must not produce a second transition.
+    running_parent(&pool, "parent-2", "att-2").await;
+    waits
+        .park(
+            ParentWait {
+                parent_task_id: TaskId::new("parent-2"),
+                parent_attempt_id: AttemptId::new("att-2"),
+                deadline_millis: 100,
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        waits.time_out(&TaskId::new("parent-2"), 200).await.unwrap(),
+        TimeoutOutcome::TimedOut
+    );
+    assert_eq!(status(&pool, "parent-2").await, "needs_human_check");
+    assert_eq!(
+        waits
+            .wake(&TaskId::new("parent-2"), &AttemptId::new("att-2"), 201)
+            .await
+            .unwrap(),
+        WakeOutcome::AlreadyWoken,
+        "a timed-out batch produces no wake"
+    );
+}
+
+/// C-12: inbox delivery is idempotent per `(parent, key)`; consumed entries are not re-enqueued.
+#[tokio::test]
+async fn c12_inbox_delivery_is_idempotent() {
+    let (pool, _temp) = pool().await;
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    seed_task(&pool, "parent", "running").await;
+    seed_task(&pool, "child", "completed").await;
+    let delivery = || InboxDelivery {
+        parent_task_id: TaskId::new("parent"),
+        key: "child-done-1".to_string(),
+        child_task_id: TaskId::new("child"),
+        kind: InboxKind::Completed,
+        timestamp_millis: 1,
+    };
+    assert_eq!(
+        inbox.deliver(delivery()).await.unwrap(),
+        DeliveryOutcome::Delivered
+    );
+    assert_eq!(
+        inbox.deliver(delivery()).await.unwrap(),
+        DeliveryOutcome::Duplicate,
+        "the same completion delivered twice has one effect"
+    );
+    assert_eq!(inbox.unread(&TaskId::new("parent")).await.unwrap().len(), 1);
+    assert_eq!(
+        inbox
+            .consume(&TaskId::new("parent"), &["child-done-1".to_string()], 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        inbox.deliver(delivery()).await.unwrap(),
+        DeliveryOutcome::Duplicate,
+        "a consumed entry is not re-enqueued"
+    );
+    assert!(
+        inbox
+            .unread(&TaskId::new("parent"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// C-20: every orchestration write of one parent gets a monotonic sequence; inbox reads
+/// observe a prefix (a completion never appears without its child creation).
+#[tokio::test]
+async fn c20_causal_sequence_is_monotonic_per_parent() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    for index in 1..=2 {
+        repo.create_child(CreateChildRequest {
+            lineage: lineage(
+                &format!("child-{index}"),
+                "parent",
+                "att",
+                &format!("t{index}"),
+                "acp:pi",
+            ),
+            quota_limit: 6,
+            timestamp_millis: index,
+        })
+        .await
+        .expect("create");
+    }
+    let seq_after_create: i64 = sqlx::query_scalar(
+        "SELECT last_seq FROM orchestration_seq WHERE parent_task_id = 'parent'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seq_after_create, 2);
+    inbox
+        .deliver(InboxDelivery {
+            parent_task_id: TaskId::new("parent"),
+            key: "done-1".to_string(),
+            child_task_id: TaskId::new("child-1"),
+            kind: InboxKind::Completed,
+            timestamp_millis: 3,
+        })
+        .await
+        .unwrap();
+    let unread = inbox.unread(&TaskId::new("parent")).await.unwrap();
+    assert_eq!(
+        unread[0].seq, 3,
+        "the completion is sequenced after the creations"
+    );
+    let events = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM task_events WHERE task_id = 'parent' AND kind = 'child_created'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 2, "a reader at seq 3 has observed both creations");
+}
+
+/// C-02: the dispatch reservation commits `Executing` + the mapping before the worker starts.
+#[tokio::test]
+async fn c02_dispatch_commits_executing_and_mapping_before_start() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    seed_task(&pool, "child", "queued").await;
+    seed_attempt(&pool, "child", "child-att", true).await;
+    let reservation = repo
+        .reserve_dispatch(
+            DispatchRecord {
+                operation_id: OperationId::new("op-1"),
+                parent_task_id: TaskId::new("parent"),
+                parent_attempt_id: AttemptId::new("att"),
+                child_task_id: TaskId::new("child"),
+                session_id: "session-child-att".to_string(),
+                engine_id: "acp:pi".to_string(),
+                fencing_token: 1,
+                seq: 0,
+            },
+            "session-child-att".to_string(),
+            "acp:pi".to_string(),
+            6,
+            1,
+        )
+        .await
+        .expect("reserve dispatch");
+    assert_eq!(reservation.dispatch.seq, 1);
+    let operation_status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE id = 'op-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(operation_status, "Executing");
+    let mapped = repo
+        .dispatch_by_operation(&OperationId::new("op-1"))
+        .await
+        .unwrap()
+        .expect("mapping row");
+    assert_eq!(mapped.child_task_id.as_str(), "child");
+    assert_eq!(mapped.session_id, "session-child-att");
+    assert_eq!(mapped.engine_id, "acp:pi");
+}
+
+/// C-08: a live previous Attempt makes the child Busy immediately.
+#[tokio::test]
+async fn c08_live_previous_attempt_is_busy() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    seed_task(&pool, "child", "running").await;
+    seed_attempt(&pool, "child", "child-att", false).await;
+    let refused = repo
+        .reserve_dispatch(
+            DispatchRecord {
+                operation_id: OperationId::new("op-busy"),
+                parent_task_id: TaskId::new("parent"),
+                parent_attempt_id: AttemptId::new("att"),
+                child_task_id: TaskId::new("child"),
+                session_id: "s".to_string(),
+                engine_id: "acp:pi".to_string(),
+                fencing_token: 1,
+                seq: 0,
+            },
+            "s".to_string(),
+            "acp:pi".to_string(),
+            6,
+            1,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(DispatchRefusal::Busy { .. })),
+        "a live previous Attempt must return Busy, got {refused:?}"
+    );
+}
+
+/// C-07: a parent parked at restart moves to NeedsHumanCheck and its queued child is never
+/// replayed; the parent's inbox gets one notice.
+#[tokio::test]
+async fn c07_parked_parent_at_restart_is_not_replayed() {
+    let (pool, _temp) = pool().await;
+    let repo = SqliteSubTaskRepository::new(pool.clone());
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    running_parent(&pool, "parent", "att").await;
+    repo.create_child(CreateChildRequest {
+        lineage: lineage("child", "parent", "att", "t", "acp:pi"),
+        quota_limit: 6,
+        timestamp_millis: 1,
+    })
+    .await
+    .unwrap();
+    waits
+        .park(
+            ParentWait {
+                parent_task_id: TaskId::new("parent"),
+                parent_attempt_id: AttemptId::new("att"),
+                deadline_millis: 9_000_000,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status(&pool, "child").await, "queued");
+
+    let report = SqliteStartupReconciliation::new(pool.clone())
+        .startup_reconciliation()
+        .await
+        .expect("reconcile");
+    assert_eq!(status(&pool, "parent").await, "needs_human_check");
+    assert_eq!(status(&pool, "child").await, "needs_human_check");
+    assert!(report.tasks_suspended >= 1);
+    let unread = inbox.unread(&TaskId::new("parent")).await.unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].kind, InboxKind::Notice);
+    assert_eq!(unread[0].child_task_id.as_str(), "child");
+}
+
+/// C-17: the existing FSM edges are unchanged and the parked state has no human-resume edge.
+#[tokio::test]
+async fn c17_task_ledger_refuses_waiting_children_to_completed() {
+    let (pool, _temp) = pool().await;
+    let tasks = SqliteTaskLedger::new(pool.clone());
+    tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new("task"),
+            status: TaskStatus::Created,
+            created_at_millis: 0,
+        })
+        .await
+        .unwrap();
+    for to in [
+        TaskStatus::Queued,
+        TaskStatus::Running,
+        TaskStatus::WaitingChildren,
+    ] {
+        tasks
+            .commit_transition(octog::contracts::ports::TaskTransition {
+                task_id: TaskId::new("task"),
+                from: status_enum(&pool, "task").await,
+                to,
+                event_kind: "step".to_string(),
+                event_payload: "{}".to_string(),
+                outbox_event_id: format!("e-{to}"),
+                outbox_topic: "t".to_string(),
+                timestamp_millis: 1,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("legal step to {to}: {error}"));
+    }
+    let illegal = tasks
+        .commit_transition(octog::contracts::ports::TaskTransition {
+            task_id: TaskId::new("task"),
+            from: TaskStatus::WaitingChildren,
+            to: TaskStatus::Completed,
+            event_kind: "done".to_string(),
+            event_payload: "{}".to_string(),
+            outbox_event_id: "e-done".to_string(),
+            outbox_topic: "t".to_string(),
+            timestamp_millis: 2,
+        })
+        .await;
+    assert!(
+        illegal.is_err(),
+        "WaitingChildren -> Completed must stay illegal"
+    );
+    assert_eq!(status(&pool, "task").await, "waiting_children");
+}
+
+async fn status_enum(pool: &SqlitePool, id: &str) -> TaskStatus {
+    TaskStatus::parse(&status(pool, id).await).expect("known status")
+}
