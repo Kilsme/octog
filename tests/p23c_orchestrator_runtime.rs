@@ -214,6 +214,27 @@ async fn c03_session_send_enforces_the_quota_through_the_tool_path() {
         .await
         .unwrap();
     assert_eq!(children, 6, "the refused send must create no child");
+
+    // The message handed to `sys_session_send` is persisted on the child and read back
+    // through the lineage: a child must never be dispatched without its prompt.
+    let lineage = octog::contracts::orchestration::SubTaskRepository::lineage(
+        &*orchestrator_subtasks(&h),
+        &TaskId::new("parent-t1"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(lineage.prompt, "go");
+}
+
+fn orchestrator_subtasks(
+    h: &Harness,
+) -> std::sync::Arc<octog::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository> {
+    std::sync::Arc::new(
+        octog::adapters::storage::sqlite::orchestration::SqliteSubTaskRepository::new(
+            h.pool.clone(),
+        ),
+    )
 }
 
 /// C-23 / boundary: an undeclared agent and a peer without `spawn` are denied before any

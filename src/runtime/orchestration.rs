@@ -18,8 +18,9 @@ use async_trait::async_trait;
 use crate::contracts::errors::ToolError;
 use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
-    AgentInbox, AgentResolver, CreateChildOutcome, CreateChildRequest, InboxDelivery, InboxKind,
-    ParentWait, ParentWaitRepository, Purpose, SubTaskLineage, SubTaskRepository, WakeOutcome,
+    AgentInbox, AgentResolver, CreateChildOutcome, CreateChildRefusal, CreateChildRequest,
+    InboxDelivery, InboxKind, ParentWait, ParentWaitRepository, Purpose, SubTaskLineage,
+    SubTaskRepository, WakeOutcome,
 };
 use crate::contracts::ports::{TaskRepository, ToolCallOutcome, ToolCallRequest, ToolExecutor};
 use crate::kernel::policy_scope::current_tool_scope;
@@ -136,6 +137,9 @@ pub enum SendRefusal {
     /// The parent is not in a state that can dispatch.
     #[error("parent task is not Running")]
     ParentNotRunning,
+    /// The parent Attempt is not `Running` under the dispatching identity.
+    #[error(transparent)]
+    Refused(#[from] CreateChildRefusal),
     /// The quota of the parent Attempt is exhausted.
     #[error("dispatch quota exhausted: {used}/{limit}")]
     QuotaExhausted {
@@ -192,33 +196,16 @@ where
             agent: agent.name.clone(),
             purpose,
             snapshot_hash: parent.snapshot_hash.clone(),
+            prompt: request.message.clone(),
         };
-        let outcome = match self
+        let outcome = self
             .subtasks
             .create_child(CreateChildRequest {
                 lineage,
                 quota_limit: self.quota_limit,
                 timestamp_millis: (self.clock)(),
             })
-            .await
-        {
-            Ok(outcome) => outcome,
-            // An exhausted quota is a governed refusal, not a storage fault: the model must see
-            // "quota exhausted", never a failed tool call it may retry.
-            Err(crate::contracts::errors::StorageError::PreconditionFailed { reason })
-                if reason.contains("dispatch quota exhausted") =>
-            {
-                let used = self
-                    .subtasks
-                    .quota_used(&parent.task_id, &parent.attempt_id)
-                    .await?;
-                return Err(SendRefusal::QuotaExhausted {
-                    used,
-                    limit: self.quota_limit,
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
+            .await?;
         let used = self
             .subtasks
             .quota_used(&parent.task_id, &parent.attempt_id)
@@ -227,7 +214,6 @@ where
         let lineage = match outcome {
             CreateChildOutcome::Created(lineage) | CreateChildOutcome::Existing(lineage) => lineage,
         };
-        let _ = request.message;
         Ok(SessionSendResult {
             child_task_id: lineage.task_id,
             created,
@@ -411,10 +397,13 @@ where
                         ok: true,
                         output_json: serde_json::to_string(&result).unwrap_or_default(),
                     }),
-                    Err(SendRefusal::Storage(error)) => Err(ToolError::Failed {
-                        tool,
-                        reason: error.to_string(),
-                    }),
+                    Err(SendRefusal::Storage(error))
+                    | Err(SendRefusal::Refused(CreateChildRefusal::Storage(error))) => {
+                        Err(ToolError::Failed {
+                            tool,
+                            reason: error.to_string(),
+                        })
+                    }
                     Err(refusal) => deny(refusal.to_string()),
                 }
             }

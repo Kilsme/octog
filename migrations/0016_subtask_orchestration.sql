@@ -15,6 +15,7 @@ CREATE TABLE subtasks (
     agent              TEXT NOT NULL,
     purpose            TEXT NOT NULL CHECK (purpose IN ('implement', 'review', 'explore', 'search')),
     snapshot_hash      TEXT NOT NULL,
+    prompt             TEXT NOT NULL DEFAULT '',
     created_at_millis  INTEGER NOT NULL,
     UNIQUE (parent_task_id, title)
 );
