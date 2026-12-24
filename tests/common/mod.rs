@@ -32,6 +32,9 @@ pub enum Reply {
     Status(u16, String),
     /// An error status whose declared body never completes, so the client is stuck reading it.
     PartialStatus(u16),
+    /// Write an error status, then keep the connection open without completing the declared body.
+    /// Returning instead would close the socket and turn the stalled body read into a completed
+    /// short response on some runtimes.
     /// Accept the connection and never answer, so the client can only time out.
     Hang,
 }
@@ -189,7 +192,8 @@ async fn write_partial_response(stream: &mut TcpStream, status: u16) {
     );
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.flush().await;
-    // Keep the connection open: the client must be able to leave without waiting for the rest.
+    // Keep the connection open: the client must be able to leave without waiting for the rest,
+    // and a socket close must not decide whether the read counts as a timeout.
     let _ = tokio::time::sleep(std::time::Duration::from_secs(30)).await;
 }
 
