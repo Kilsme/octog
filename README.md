@@ -21,6 +21,37 @@ octog is an **Agent Runtime** written in Rust: it owns the execution lifecycle, 
 
 ---
 
+## How octog runs your agents
+
+```mermaid
+flowchart TB
+    humans["Humans<br/>Set direction and priorities · Grant access and budgets · Approve what ships"]
+    orchestrator["octog Orchestrator<br/>Breaks work into Tasks · Picks the Engine and compute · Starts worker sessions"]
+    kanban["Task Dashboard<br/>Track and steer every session"]
+
+    subgraph workflow["octog Workflow"]
+        intake["Intake<br/>Schedule · Jira · PagerDuty · Slack · Linear · GitHub"]
+        work["Agents do the work<br/>ACP Engine sandbox · ModelProviderEngine sandbox"]
+        verify["Verify and review<br/>Build and test until it passes · Reviewer agent sandbox"]
+        merge["Merge gate<br/>Pull request from the agent · Human engineer approves"]
+    end
+
+    context["Context layer<br/>Repo context: AGENTS.md and architecture maps<br/>Memory: personal, team, and organization, shared across every Engine"]
+
+    humans <--> kanban
+    kanban <--> orchestrator
+    orchestrator --> work
+    orchestrator --> verify
+    orchestrator --> merge
+    intake --> work
+    work --> verify
+    verify --> merge
+    merge -.-> intake
+    workflow -.- context
+```
+
+## Why octog?
+
 ## Why octog?
 
 octog lets you:

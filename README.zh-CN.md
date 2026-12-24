@@ -21,6 +21,37 @@ octog 是一个用 Rust 写的 **Agent Runtime**：它接管 Agent 执行过程�
 
 ---
 
+## octog 如何运行你的 Agent
+
+```mermaid
+flowchart TB
+    humans["Humans<br/>设定方向与优先级 · 授予访问与预算 · 审批交付"]
+    orchestrator["octog Orchestrator<br/>拆分 Task · 选择 Engine 与算力 · 启动 worker session"]
+    kanban["Task Dashboard<br/>跟踪并引导每个 session"]
+
+    subgraph workflow["octog Workflow"]
+        intake["Intake<br/>Schedule · Jira · PagerDuty · Slack · Linear · GitHub"]
+        work["Agents do the work<br/>ACP Engine sandbox · ModelProviderEngine sandbox"]
+        verify["Verify and review<br/>构建与测试直到通过 · Reviewer agent sandbox"]
+        merge["Merge gate<br/>Agent 发起 Pull request · Human engineer approves"]
+    end
+
+    context["Context layer<br/>Repo context：AGENTS.md 与架构地图<br/>Memory：个人、团队与组织，跨 Engine 共享"]
+
+    humans <--> kanban
+    kanban <--> orchestrator
+    orchestrator --> work
+    orchestrator --> verify
+    orchestrator --> merge
+    intake --> work
+    work --> verify
+    verify --> merge
+    merge -.-> intake
+    workflow -.- context
+```
+
+## 为什么选 octog？
+
 ## 为什么选 octog？
 
 octog 让你：
