@@ -25,7 +25,8 @@ use crate::contracts::orchestration::{
     ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose,
     ReviewRefusal, ReviewResult, ReviewSnapshot, ReviewSnapshotRepository, StandingAuthorization,
     StandingAuthorizationStore, StopVerdict, StopVerdictReason, SubTaskLineage, SubTaskRepository,
-    TimeoutOutcome, WakeOutcome, WorktreeRecord, WorktreeRecordStore,
+    TimeoutOutcome, WakeOutcome, WorktreeBaseline, WorktreeBaselineRepository, WorktreeRecord,
+    WorktreeRecordStore,
 };
 use crate::contracts::ports::OperationOutcome;
 
@@ -1844,4 +1845,94 @@ fn snapshot_row(
         worktree_path,
         implementer_vendor,
     })
+}
+
+/// SQLite worktree baseline store (migration `0020`).
+#[derive(Clone)]
+pub struct SqliteWorktreeBaselineRepository {
+    pool: SqlitePool,
+}
+
+impl std::fmt::Debug for SqliteWorktreeBaselineRepository {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SqliteWorktreeBaselineRepository")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteWorktreeBaselineRepository {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl WorktreeBaselineRepository for SqliteWorktreeBaselineRepository {
+    async fn get(&self, task_id: &TaskId) -> Result<Option<WorktreeBaseline>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT head, state_hash, operation_count FROM worktree_baselines WHERE task_id = ?",
+        )
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        row.map(|(head, state_hash, operation_count)| {
+            u64::try_from(operation_count)
+                .map(|operation_count| WorktreeBaseline {
+                    task_id: task_id.clone(),
+                    head,
+                    state_hash,
+                    operation_count,
+                })
+                .map_err(|_| StorageError::Corrupt {
+                    reason: "operation_count is negative".to_string(),
+                })
+        })
+        .transpose()
+    }
+
+    async fn put(
+        &self,
+        baseline: WorktreeBaseline,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        let count = i64::try_from(baseline.operation_count).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "operation_count exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        sqlx::query(
+            "INSERT INTO worktree_baselines (task_id, head, state_hash, operation_count, recorded_at_millis)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(task_id) DO UPDATE SET
+                head = excluded.head,
+                state_hash = excluded.state_hash,
+                operation_count = excluded.operation_count,
+                recorded_at_millis = excluded.recorded_at_millis",
+        )
+        .bind(baseline.task_id.as_str())
+        .bind(&baseline.head)
+        .bind(&baseline.state_hash)
+        .bind(count)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(())
+    }
+
+    async fn operation_count(&self, task_id: &TaskId) -> Result<u64, StorageError> {
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations WHERE task_id = ?")
+                .bind(task_id.as_str())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_row)?;
+        u64::try_from(count).map_err(|_| StorageError::Corrupt {
+            reason: "operation count is negative".to_string(),
+        })
+    }
 }

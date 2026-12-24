@@ -21,10 +21,11 @@ use crate::contracts::models::OperationId;
 use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AgentInbox, AgentResolver, AuthorizationDecision, ChildWorktrees, CreateChildOutcome,
-    CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, InboxDelivery,
-    InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
+    CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, DriftVerdict,
+    InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
     ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
-    SubTaskLineage, SubTaskRepository, WakeOutcome, WorkerLauncher,
+    SubTaskLineage, SubTaskRepository, WakeOutcome, WorkerLauncher, WorktreeBaseline,
+    WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
     OperationOutcome, StoredTaskEvent, TaskRepository, TaskTransition, ToolCallOutcome,
@@ -62,6 +63,8 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     worktrees: Option<Arc<dyn ChildWorktrees>>,
     /// Local worker launcher; `None` keeps every child `Queued` (no worker is ever started).
     launcher: Option<Arc<dyn WorkerLauncher>>,
+    /// Worktree baselines for the Drift Check; `None` disables it (every check is `NoBaseline`).
+    baselines: Option<Arc<dyn WorktreeBaselineRepository>>,
     /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3),
     /// bound to a Task/Attempt the first time that Attempt dispatches. `None` when the
     /// operator declared none: no dispatch is allowed (fail-closed).
@@ -97,6 +100,7 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             auth,
             worktrees,
             launcher,
+            baselines,
         } = ports;
         Self {
             subtasks,
@@ -109,6 +113,7 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             operator_grant: None,
             worktrees,
             launcher,
+            baselines,
             clock,
             quota_limit: DEFAULT_DISPATCH_QUOTA,
             ask_timeout_millis: DEFAULT_ASK_TIMEOUT_MILLIS,
@@ -658,6 +663,80 @@ where
         Ok("cancelled")
     }
 
+    /// Drift Check (RFC 0006 §2.6 item 4, C-14): compares the child's worktree with its
+    /// baseline and with the ledger.
+    ///
+    /// An uncommitted edit is unledgered by construction: octog exposes no commit tool, so a
+    /// change still in the working tree was never made through a governed call. A new commit is
+    /// ledgered only if the child ran at least one more governed tool than at baseline time;
+    /// otherwise it appeared without a ledgered call and is unledgered too.
+    pub async fn check_drift(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<DriftVerdict, crate::contracts::errors::StorageError> {
+        let (Some(worktrees), Some(baselines)) = (&self.worktrees, &self.baselines) else {
+            return Ok(DriftVerdict::NoBaseline);
+        };
+        let Some(baseline) = baselines.get(child_task_id).await? else {
+            return Ok(DriftVerdict::NoBaseline);
+        };
+        let current = worktrees.state_of(child_task_id).await?;
+        if !current.clean {
+            return Ok(DriftVerdict::UnledgeredChanges {
+                head: current.head,
+                uncommitted: true,
+            });
+        }
+        if current.head == baseline.head {
+            return Ok(DriftVerdict::Unchanged);
+        }
+        if baselines.operation_count(child_task_id).await? > baseline.operation_count {
+            Ok(DriftVerdict::Ledgered)
+        } else {
+            Ok(DriftVerdict::UnledgeredChanges {
+                head: current.head,
+                uncommitted: false,
+            })
+        }
+    }
+
+    /// Runs the Drift Check and blocks the flow on an unledgered change.
+    ///
+    /// Enforcement point: on [`DriftVerdict::UnledgeredChanges`] the child moves to
+    /// `NeedsHumanCheck` with a `drift_detected` event and its worktree is kept as evidence;
+    /// the flow does not continue (no reclaim, no review). Returns `true` when blocked.
+    pub async fn enforce_drift(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<bool, crate::contracts::errors::StorageError> {
+        let verdict = self.check_drift(child_task_id).await?;
+        let DriftVerdict::UnledgeredChanges { head, uncommitted } = verdict else {
+            return Ok(false);
+        };
+        let task = self.tasks.get(child_task_id).await?;
+        if task.status.is_terminal() {
+            return Ok(true);
+        }
+        self.tasks
+            .commit_transition(TaskTransition {
+                task_id: child_task_id.clone(),
+                from: task.status,
+                to: TaskStatus::NeedsHumanCheck,
+                event_kind: "drift_detected".to_string(),
+                event_payload: serde_json::json!({
+                    "head": head,
+                    "uncommitted": uncommitted,
+                    "reason": "worktree changed without a ledgered tool call",
+                })
+                .to_string(),
+                outbox_event_id: format!("drift-detected-{child_task_id}-{}", task.status.as_str()),
+                outbox_topic: "task.orchestration".to_string(),
+                timestamp_millis: (self.clock)(),
+            })
+            .await?;
+        Ok(true)
+    }
+
     /// Polls the stop evidence until `Confirmed` or until the confirmation budget is spent.
     ///
     /// A timeout is never evidence: the last verdict observed is returned as is.
@@ -746,6 +825,22 @@ where
             Some(worktrees) => worktrees.ensure(child_task_id, head).await?,
             None => String::new(),
         };
+        // Drift Check baseline (C-14): taken after the worktree exists and before the worker
+        // can touch it, so nothing the worker does is ever part of the baseline.
+        if let (Some(worktrees), Some(baselines)) = (&self.worktrees, &self.baselines) {
+            let state = worktrees.state_of(child_task_id).await?;
+            baselines
+                .put(
+                    WorktreeBaseline {
+                        task_id: child_task_id.clone(),
+                        head: state.head,
+                        state_hash: state.state_hash,
+                        operation_count: baselines.operation_count(child_task_id).await?,
+                    },
+                    (self.clock)(),
+                )
+                .await?;
+        }
         let worker = launcher.launch(&command, &workdir).await?;
         let committed = self
             .subtasks
@@ -1010,6 +1105,8 @@ pub struct OrchestrationPorts {
     pub worktrees: Option<Arc<dyn ChildWorktrees>>,
     /// Starts and stops the local worker process of a child Task.
     pub launcher: Option<Arc<dyn WorkerLauncher>>,
+    /// Worktree baselines for the Drift Check (C-14).
+    pub baselines: Option<Arc<dyn WorktreeBaselineRepository>>,
 }
 
 /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3).
