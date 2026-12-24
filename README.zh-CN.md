@@ -2,6 +2,10 @@
 
 # octog
 
+### YAML is all your agents need.
+
+> 用 YAML 声明 Agent。配置优于代码，技能优于硬编码，Agent 优于框架。
+
 ### Rust 原生的 Personal Agent Runtime
 
 octog 是一个用 Rust 写的 **Agent Runtime**：它接管 Agent 执行过程中的生命周期、权限、资源锁、人工审批、状态持久化与崩溃恢复，Agent 能力由可插拔的 Engine 提供——ACP Engine（Claude Code、Codex CLI 这类外部 Agent 进程）或直接调用模型的 ModelProviderEngine。它不是模型 SDK，也不是某个 Coding Agent 的包装器。
