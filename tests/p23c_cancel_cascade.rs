@@ -16,7 +16,8 @@ mod linux {
     use octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
     use octog::adapters::storage::sqlite::orchestration::{
         LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
-        SqliteStandingAuthorizationStore, SqliteSubTaskRepository, SqliteWorktreeRecordStore,
+        SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
+        SqliteWorktreeBaselineRepository, SqliteWorktreeRecordStore,
     };
     use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
     use octog::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
@@ -25,7 +26,7 @@ mod linux {
     };
     use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
     use octog::contracts::orchestration::{
-        ChildWorktrees, LaunchCommand, LaunchedWorker, ProcessStopEvidence, Purpose,
+        ChildWorktrees, DriftVerdict, LaunchCommand, LaunchedWorker, ProcessStopEvidence, Purpose,
         StandingAuthorization, StandingAuthorizationStore, WorkerLauncher,
     };
     use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolExecutor};
@@ -157,6 +158,9 @@ mod linux {
                 auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
                 worktrees: Some(worktrees.clone()),
                 launcher: Some(launcher.clone() as Arc<dyn WorkerLauncher>),
+                baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
+                    pool.clone(),
+                ))),
             },
             Arc::new(|| 1_000),
         ));
@@ -478,5 +482,140 @@ mod linux {
         let _ = std::process::Command::new("kill")
             .args(["-9", &inner_pid.to_string()])
             .status();
+    }
+
+    /// Spawns a child and returns its worktree path with the worker already gone, so the
+    /// Drift Check tests can edit the worktree freely.
+    async fn spawned_child(h: &Harness, title: &str) -> (TaskId, String) {
+        let child = create_child(h, title).await;
+        h.orchestrator.spawn_worker(&child, None).await.unwrap();
+        let workdir = h.worktrees.ensure(&child, None).await.unwrap();
+        let evidence = SqliteProcessStopEvidence::new(h.pool.clone(), LocalProcessProbe::boxed())
+            .evidence(&child)
+            .await
+            .unwrap()
+            .expect("evidence recorded");
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &evidence.pid.to_string()])
+            .status();
+        (child, workdir)
+    }
+
+    /// C-14: an uncommitted edit in the child's worktree is an unledgered change: the child
+    /// goes to `NeedsHumanCheck`, the worktree is kept as evidence and the flow is blocked.
+    #[tokio::test]
+    async fn c14_uncommitted_worktree_change_blocks_the_flow() {
+        let h = harness().await;
+        seed(&h, "parent", TaskStatus::Running, "a1").await;
+        authorize(&h, "parent", "a1").await;
+        let (child, workdir) = spawned_child(&h, "drift").await;
+        assert_eq!(
+            h.orchestrator.check_drift(&child).await.unwrap(),
+            DriftVerdict::Unchanged
+        );
+        std::fs::write(Path::new(&workdir).join("unledgered.txt"), "edit\n").expect("edit");
+        assert_eq!(
+            h.orchestrator.check_drift(&child).await.unwrap(),
+            DriftVerdict::UnledgeredChanges {
+                head: git_head(&workdir),
+                uncommitted: true
+            }
+        );
+        assert!(
+            h.orchestrator.enforce_drift(&child).await.unwrap(),
+            "flow blocked"
+        );
+        assert_eq!(
+            status(&h, child.as_str()).await,
+            TaskStatus::NeedsHumanCheck
+        );
+        assert!(
+            h.worktrees.exists(&child).await.unwrap(),
+            "worktree kept as evidence"
+        );
+        let events = h.tasks.events(&child).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.kind == "drift_detected"),
+            "the drift is recorded as a Task event"
+        );
+    }
+
+    /// C-14: a commit made while the child ran no governed tool is unledgered too; a commit
+    /// made under a ledgered tool call is ledgered and does not block.
+    #[tokio::test]
+    async fn c14_commit_is_ledgered_only_under_a_ledgered_tool_call() {
+        let h = harness().await;
+        seed(&h, "parent", TaskStatus::Running, "a1").await;
+        authorize(&h, "parent", "a1").await;
+        let (child, workdir) = spawned_child(&h, "commit").await;
+        commit_in(&workdir, "c.txt", "c\n", "unledgered commit");
+        assert_eq!(
+            h.orchestrator.check_drift(&child).await.unwrap(),
+            DriftVerdict::UnledgeredChanges {
+                head: git_head(&workdir),
+                uncommitted: false
+            }
+        );
+        // A governed tool call the child made is in the ledger: the same commit is ledgered.
+        sqlx::query(
+            "INSERT INTO operations (id, task_id, attempt_id, status, args_hash, tool_name, created_at)
+             VALUES ('op-ledgered', ?, (SELECT id FROM attempts WHERE task_id = ? LIMIT 1),
+                     'Succeeded', 'h', 'sys_os_shell', 0)",
+        )
+        .bind(child.as_str())
+        .bind(child.as_str())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            h.orchestrator.check_drift(&child).await.unwrap(),
+            DriftVerdict::Ledgered
+        );
+        assert!(
+            !h.orchestrator.enforce_drift(&child).await.unwrap(),
+            "not blocked"
+        );
+        assert_eq!(status(&h, child.as_str()).await, TaskStatus::Running);
+    }
+
+    fn git_head(workdir: &str) -> String {
+        String::from_utf8_lossy(
+            &std::process::Command::new("git")
+                .arg("-C")
+                .arg(workdir)
+                .arg("rev-parse")
+                .arg("HEAD")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string()
+    }
+
+    fn commit_in(workdir: &str, file: &str, text: &str, message: &str) {
+        std::fs::write(Path::new(workdir).join(file), text).expect("write");
+        for arguments in [
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(workdir)
+                .args(&arguments)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "git {arguments:?} failed");
+        }
     }
 }

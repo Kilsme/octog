@@ -386,6 +386,18 @@ impl ChildWorktrees for GitChildWorktrees {
         Ok(self.records.get(child_task_id).await?.is_some())
     }
 
+    async fn state_of(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<crate::contracts::ports::WorktreeSnapshot, StorageError> {
+        let record = self.records.get(child_task_id).await?.ok_or_else(|| {
+            StorageError::PreconditionFailed {
+                reason: format!("no worktree is allocated for {child_task_id}"),
+            }
+        })?;
+        WorktreeStatePort::snapshot(&self.adapter, record.path).await
+    }
+
     async fn remove(&self, child_task_id: &TaskId) -> Result<(), StorageError> {
         let Some(record) = self.records.get(child_task_id).await? else {
             return Ok(());

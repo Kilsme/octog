@@ -47,7 +47,7 @@ use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRe
 use crate::adapters::storage::sqlite::orchestration::{
     LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
     SqliteReviewSnapshotRepository, SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
-    SqliteWorktreeRecordStore,
+    SqliteWorktreeBaselineRepository, SqliteWorktreeRecordStore,
 };
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
@@ -1164,6 +1164,9 @@ fn build_orchestration(
                 Arc::new(LocalWorkerLauncher::new(harness_launch_commands(config)))
                     as Arc<dyn WorkerLauncher>,
             ),
+            baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
+                pool.clone(),
+            ))),
         },
         Arc::new(system_epoch_millis),
     );

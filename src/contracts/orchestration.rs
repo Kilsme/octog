@@ -591,6 +591,13 @@ pub trait ChildWorktrees: Send + Sync {
 
     /// Removes the child's worktree. Refused while the worktree has uncommitted changes.
     async fn remove(&self, child_task_id: &TaskId) -> Result<(), StorageError>;
+
+    /// The current Git state of the child's worktree (Drift Check input); an error when no
+    /// worktree is allocated.
+    async fn state_of(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<crate::contracts::ports::WorktreeSnapshot, StorageError>;
 }
 
 /// Launches and terminates the local worker process of a child Task (RFC 0006 §2.2, C-18).
@@ -773,6 +780,58 @@ pub trait ReviewSnapshots: Send + Sync {
         workdir: &str,
         base: &str,
     ) -> Result<ReviewSnapshot, StorageError>;
+}
+
+/// The worktree state and ledger position a child started from (RFC 0006 §2.6 item 4, C-14).
+///
+/// Recorded after the worktree is allocated and before the worker runs, so every later
+/// comparison is against a state the worker could not have influenced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeBaseline {
+    /// Child Task.
+    pub task_id: TaskId,
+    /// `HEAD` at baseline time.
+    pub head: String,
+    /// State digest at baseline time.
+    pub state_hash: String,
+    /// `operations` rows the child owned at baseline time.
+    pub operation_count: u64,
+}
+
+/// Persistence of worktree baselines (migration `0020`).
+#[async_trait]
+pub trait WorktreeBaselineRepository: Send + Sync {
+    /// The baseline of one child Task.
+    async fn get(&self, task_id: &TaskId) -> Result<Option<WorktreeBaseline>, StorageError>;
+
+    /// Records or replaces the baseline of one child Task.
+    async fn put(
+        &self,
+        baseline: WorktreeBaseline,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
+
+    /// Number of `operations` rows a Task owns.
+    async fn operation_count(&self, task_id: &TaskId) -> Result<u64, StorageError>;
+}
+
+/// Outcome of a Drift Check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriftVerdict {
+    /// No baseline: the child was never dispatched, so there is nothing to compare.
+    NoBaseline,
+    /// The worktree is exactly the baseline.
+    Unchanged,
+    /// The worktree moved on under a governed tool call that is in the ledger.
+    Ledgered,
+    /// The worktree changed without any ledgered call covering it: uncommitted edits, or a
+    /// new commit made while the child ran no governed tool. The flow is blocked.
+    UnledgeredChanges {
+        /// `HEAD` observed at check time.
+        head: String,
+        /// Whether the change is committed (`false`) or still in the working tree (`true`).
+        uncommitted: bool,
+    },
 }
 
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).

@@ -109,6 +109,7 @@ async fn harness(quota: u32) -> Harness {
                 auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
                 worktrees: None,
                 launcher: None,
+                baselines: None,
             },
             clock,
         )
