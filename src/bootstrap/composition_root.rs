@@ -19,10 +19,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::agent_spec::AgentDirectory;
-use crate::adapters::engines::acp::config::resolve_executable;
+use crate::adapters::engines::acp::config::{AcpEngineConfig, RunDirectory, resolve_executable};
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
-use crate::adapters::engines::acp::{plugin, preset};
+use crate::adapters::engines::acp::{AcpEngine, plugin, preset};
 use crate::adapters::engines::engine_selector::EngineSelector;
 use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
@@ -58,7 +58,7 @@ use crate::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
 use crate::adapters::worktree::snapshot::GitReviewSnapshots;
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
 use crate::contracts::agent_spec::AgentSpecError;
-use crate::contracts::errors::AgentError;
+use crate::contracts::errors::{AgentError, EngineError};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::harness::{
     HarnessReadiness, PluginLoadResult, ReadinessReason, ReadinessStatus,
@@ -68,8 +68,8 @@ use crate::contracts::orchestration::{
     AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
 };
 use crate::contracts::ports::{
-    AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, StartupReconciliation,
-    ToolExecutor, ToolOperationLedger,
+    AgentSession, ExecutionEnginePort, PermissionHandler, PermissionMode, SessionAccess,
+    SessionOptions, SessionRole, StartupReconciliation, ToolExecutor, ToolOperationLedger,
 };
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
@@ -84,7 +84,8 @@ use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::orchestration::{
-    OperatorGrant, OrchestrationPorts, SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
+    Harnesses, OperatorGrant, OrchestrationPorts, SessionInfo, SubTaskOrchestrator,
+    SystemToolRouter, register_sys_tools,
 };
 use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory,
@@ -103,6 +104,121 @@ use crate::runtime::tool_ledger::LedgerBoundToolExecutor;
 use crate::runtime::watchdog::TaskWatchdog;
 
 use super::{Config, LlmSettings, SignalSourceSettings, config};
+
+/// Launcher discovery can disprove availability but cannot grant admission.
+fn unverified_harnesses() -> std::collections::BTreeMap<String, ReadinessStatus> {
+    descriptor::readiness(&[])
+        .into_iter()
+        .map(|row| {
+            let status = match row.status {
+                ReadinessStatus::Ready => {
+                    ReadinessStatus::NotReady(ReadinessReason::AttestationFailed)
+                }
+                missing => missing,
+            };
+            (row.key, status)
+        })
+        .collect()
+}
+
+/// A working launcher or a different cached package does not prove the pinned
+/// bridge is installed. Check the package and the platform shim without executing it.
+fn cached_bridge(preset: &preset::AcpPreset) -> bool {
+    let Some(cache) = std::env::var_os("npm_config_cache")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return false;
+    };
+    let Some((package, version)) = preset.args.last().and_then(|spec| spec.rsplit_once('@')) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(cache.join("_npx")) else {
+        return false;
+    };
+    let binary = package.rsplit('/').next().unwrap_or_default();
+    entries.flatten().any(|entry| {
+        let modules = entry.path().join("node_modules");
+        let shim = modules.join(".bin").join(binary);
+        let manifest = modules.join(package).join("package.json");
+        resolve_executable(&shim.to_string_lossy()).is_some()
+            && std::fs::read(manifest)
+                .ok()
+                .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+                .is_some_and(|pkg| pkg["name"] == package && pkg["version"] == version)
+    })
+}
+
+/// Use only pinned, pre-warmed built-ins. Pass an empty working directory and no goal.
+async fn probe_session(
+    preset: &preset::AcpPreset,
+    role: SessionRole,
+) -> Result<(), ReadinessReason> {
+    if resolve_executable(preset.command).is_none() || !cached_bridge(preset) {
+        return Err(ReadinessReason::BinaryMissing);
+    }
+    let workdir = RunDirectory::create().map_err(|_| ReadinessReason::IsolationUnsupported)?;
+    let mode = if preset.engine_id == preset::CLAUDE_CODE.engine_id {
+        PermissionMode::Default
+    } else {
+        PermissionMode::ReadOnly
+    };
+    let config = AcpEngineConfig::new(preset.command, workdir.path())
+        .args(preset.args.iter().copied())
+        .env("npm_config_cache");
+    let engine = AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools))
+        .map_err(|_| ReadinessReason::IsolationUnsupported)?;
+    let session = engine
+        .create_session(SessionOptions {
+            access: Some(SessionAccess { role, mode }),
+            workdir: workdir
+                .path()
+                .to_str()
+                .ok_or(ReadinessReason::IsolationUnsupported)?
+                .to_owned(),
+            ..SessionOptions::default()
+        })
+        .await
+        .map_err(|error| match error {
+            AgentError::Engine(EngineError::Admission(reason)) => reason,
+            _ => ReadinessReason::AttestationFailed,
+        })?;
+    session
+        .close()
+        .await
+        .map_err(|_| ReadinessReason::AttestationFailed)
+}
+
+/// Admission happens before the service, lease or any task exists. The real brain
+/// confinement audit is still outstanding. No launcher or successful handshake can
+/// substitute for its evidence, and a failed brain must stop before worker startup.
+pub(super) fn run_preflight(root: &Path) -> Option<(SessionInfo, ReadinessReason)> {
+    let directory = AgentDirectory::load(root).ok()?;
+    let mut rows = unverified_harnesses();
+    let Resolution::Resolved(brain) =
+        descriptor::resolve(&directory.spec.executor.config.harness, &[])
+    else {
+        return Some((
+            Harnesses::Run(rows).session_info(&directory),
+            ReadinessReason::BinaryMissing,
+        ));
+    };
+    let preset = preset::PRESETS.iter().find(|p| p.engine_id == brain.id)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let reason = runtime
+        .block_on(probe_session(preset, SessionRole::Brain))
+        .err()
+        .unwrap_or(ReadinessReason::AttestationFailed);
+    for key in brain.aliases {
+        if let Some(status) = rows.get_mut(&key) {
+            *status = ReadinessStatus::NotReady(reason);
+        }
+    }
+    Some((Harnesses::Run(rows).session_info(&directory), reason))
+}
 
 /// Only the fields safe to display leave the validation path. In particular the report
 /// never contains a prompt, a Skill body, launcher arguments or a raw plugin rejection.
@@ -1169,7 +1285,8 @@ fn build_orchestration(
             ))),
         },
         Arc::new(system_epoch_millis),
-    );
+    )
+    .with_harnesses(Harnesses::Declarations(unverified_harnesses()));
     // The operator standing authorization (RFC §2.3) is declared under `[agent_defaults]`.
     // The TTL is converted from seconds to milliseconds because the persisted deadline is
     // compared against the epoch-millisecond clock (RFC §2.4 unit rule).

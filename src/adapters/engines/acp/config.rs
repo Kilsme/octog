@@ -15,6 +15,43 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::contracts::errors::{AgentError, EngineError};
+use crate::contracts::harness::ReadinessReason;
+
+fn isolation_error() -> AgentError {
+    EngineError::Admission(ReadinessReason::IsolationUnsupported).into()
+}
+
+/// A fresh, exclusive directory, never a previously configured user profile.
+pub(crate) struct RunDirectory(PathBuf);
+
+impl RunDirectory {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn create() -> Result<Self, AgentError> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| isolation_error())?;
+        let path =
+            std::env::temp_dir().join(format!("octog-run-{:032x}", u128::from_le_bytes(nonce)));
+        if !path.is_absolute() {
+            return Err(isolation_error());
+        }
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+        builder.create(&path).map_err(|_| isolation_error())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            tracing::warn!("failed to clean up isolated session directory");
+        }
+    }
+}
 
 /// Environment variables copied from the host when present (spec §5 item 3).
 ///
@@ -40,6 +77,7 @@ pub struct AcpEngineConfig {
     env: BTreeMap<String, String>,
     data_dir: PathBuf,
     profile_dir: Option<PathBuf>,
+    isolated: bool,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
     prompt_timeout: Duration,
@@ -55,6 +93,7 @@ impl AcpEngineConfig {
             env: BTreeMap::new(),
             data_dir: data_dir.into(),
             profile_dir: None,
+            isolated: false,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             prompt_timeout: DEFAULT_PROMPT_TIMEOUT,
@@ -202,6 +241,34 @@ impl AcpEngineConfig {
         Ok(())
     }
 
+    /// A run session never reuses a profile. Keep the guard until the process tree exits.
+    pub(super) fn isolate(&mut self, engine: &str) -> Result<RunDirectory, AgentError> {
+        // Restrict the destination names too: env_as otherwise overrides HOME, hooks or
+        // bridge settings after env_clear (including case variants on Windows).
+        if self.env.keys().any(|key| match key.as_str() {
+            "npm_config_cache" => false,
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_BASE_URL" => {
+                engine != super::preset::CLAUDE_CODE.engine_id
+            }
+            "OPENAI_API_KEY" | "OPENAI_BASE_URL" => engine != super::preset::CODEX.engine_id,
+            _ => true,
+        }) {
+            return Err(isolation_error());
+        }
+        let dir = RunDirectory::create()?;
+        prepare_profile(&dir.0).map_err(|_| isolation_error())?;
+        if engine == super::preset::CODEX.engine_id {
+            let home = dir.0.join("bridge");
+            std::fs::create_dir(&home).map_err(|_| isolation_error())?;
+            // Permission mode is set over ACP, never in the file.
+            std::fs::write(home.join("config.toml"), b"# Isolated octog session\n")
+                .map_err(|_| isolation_error())?;
+        }
+        self.profile_dir = Some(dir.0.clone());
+        self.isolated = true;
+        Ok(dir)
+    }
+
     /// Builds the child command with a cleared environment and the explicit allowlist.
     ///
     /// `workdir` becomes the child's current directory and is also what the agent reports as the
@@ -265,6 +332,19 @@ impl AcpEngineConfig {
             command.env("TMP", profile.join("tmp"));
         }
 
+        if self.isolated {
+            // Only use the explicitly pre-warmed cache. Never install a missing bridge.
+            command.env("npm_config_offline", "true");
+            command.env("npm_config_ignore_scripts", "true");
+            command.env("npm_config_logs_max", "0");
+            if engine_id == super::preset::CODEX.engine_id {
+                command.env("CODEX_HOME", profile.join("bridge"));
+            }
+            #[cfg(windows)]
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+        }
         for (child_name, host_name) in &self.env {
             let value = std::env::var_os(host_name).ok_or_else(|| {
                 AgentError::Engine(EngineError::StartupFailed {
@@ -469,6 +549,38 @@ mod tests {
 
     /// A command that exists on every supported host, so resolution is not what is under test.
     const SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
+
+    #[test]
+    fn runs_never_inherit_settings_or_share_bridge_homes() {
+        let id = super::super::preset::CODEX.engine_id;
+        let dir = tempfile::tempdir().unwrap();
+        let config = AcpEngineConfig::new(SHELL, dir.path()).profile_dir(dir.path());
+        for key in ["Home", "Codex_Home", "USERPROFILE", "NODE_OPTIONS"] {
+            assert!(matches!(
+                config.clone().env_as(key, "PATH").isolate(id),
+                Err(AgentError::Engine(EngineError::Admission(
+                    ReadinessReason::IsolationUnsupported
+                )))
+            ));
+        }
+        let mut first = config.clone();
+        let guard = first.isolate(id).unwrap();
+        let (command, profile) = first.build_command(id, dir.path()).unwrap();
+        let home = env_of(&command, "CODEX_HOME").unwrap();
+        assert_eq!(home, guard.0.join("bridge"));
+        assert_eq!(env_of(&command, "HOME"), Some(guard.0.clone()));
+        assert_eq!(env_of(&command, "npm_config_offline"), Some("true".into()));
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.toml"))
+                .unwrap()
+                .trim(),
+            "# Isolated octog session"
+        );
+        let second = config.clone().isolate(id).unwrap();
+        assert_ne!(profile, second.0);
+        drop(guard);
+        assert!(!home.exists());
+    }
 
     fn build(dir: &Path) -> (Command, PathBuf) {
         AcpEngineConfig::new(SHELL, dir)

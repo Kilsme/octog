@@ -155,6 +155,12 @@ pub enum ReadinessReason {
     NeedsAuth,
     /// The binary exists but is older than the version the harness requires.
     VersionTooLow,
+    /// Mandatory permission mode was rejected or not acknowledged.
+    ModeUnsupported,
+    /// The bridge could not be started with isolated settings.
+    IsolationUnsupported,
+    /// Required behavioral evidence is missing or failed.
+    AttestationFailed,
 }
 
 impl ReadinessReason {
@@ -164,6 +170,9 @@ impl ReadinessReason {
             Self::BinaryMissing => "binary-missing",
             Self::NeedsAuth => "needs-auth",
             Self::VersionTooLow => "version-too-low",
+            Self::ModeUnsupported => "mode-unsupported",
+            Self::IsolationUnsupported => "isolation-unsupported",
+            Self::AttestationFailed => "attestation-failed",
         }
     }
 }
@@ -175,6 +184,15 @@ pub enum ReadinessStatus {
     Ready,
     /// Not selectable, with a machine-readable category.
     NotReady(ReadinessReason),
+}
+
+impl serde::Serialize for ReadinessStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Ready => serializer.serialize_bool(true),
+            Self::NotReady(reason) => serializer.serialize_str(reason.as_str()),
+        }
+    }
 }
 
 impl ReadinessStatus {

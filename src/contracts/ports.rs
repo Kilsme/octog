@@ -64,6 +64,35 @@ pub struct DirectMcpServer {
     pub access: DirectMcpAccess,
 }
 
+/// Authority of a declarative agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    /// Native tools are denied at the permission boundary.
+    Brain,
+    /// Governed worker with the assigned workspace.
+    Worker,
+}
+
+/// Closed set of permission modes admitted by RFC 0006 §2.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Explicit approval mode on the default-mode bridge.
+    Default,
+    /// Restrict the session to read-only operations.
+    ReadOnly,
+    /// Restrict writes to the worker workspace.
+    WorkspaceWrite,
+}
+
+/// A role cannot be requested without its mandatory mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionAccess {
+    /// Execution role, independent of the harness alias.
+    pub role: SessionRole,
+    /// Must be acknowledged before the session can be used.
+    pub mode: PermissionMode,
+}
+
 /// Parameters for creating a Session.
 ///
 /// Phase 0 keeps this to the minimum set. Phase 1 adds fields according to what the official
@@ -71,6 +100,8 @@ pub struct DirectMcpServer {
 /// structs are never forwarded through the contract layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOptions {
+    /// Mandatory for declarative runs. Legacy interactive sessions have no run role.
+    pub access: Option<SessionAccess>,
     /// Track the Session belongs to.
     pub track: Track,
     /// Working directory (root path visible to the task).
@@ -156,6 +187,7 @@ impl SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            access: None,
             track: Track::Chat,
             workdir: ".".to_string(),
             effort: EffortTier::Low,

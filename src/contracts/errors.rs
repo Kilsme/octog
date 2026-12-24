@@ -74,6 +74,9 @@ pub enum AgentError {
 /// Engine lifecycle and capability errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum EngineError {
+    /// A required session control failed. No bridge diagnostics cross the admission boundary.
+    #[error("session admission failed: {}", .0.as_str())]
+    Admission(super::harness::ReadinessReason),
     /// No Engine is registered under this id.
     #[error("engine {engine} is not registered")]
     NotFound {
