@@ -4,6 +4,8 @@
 //! Phase 21 Skill atomic Skill writes against the real SQLite ledger and a real Git audit
 //! repository (RFC 0268 section 9, Skill rows).
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -678,18 +680,18 @@ async fn skill_rollback_with_drifted_content_needs_human_check() {
 async fn composition_with_evolution_boots_and_resolves_paths_under_data_dir() {
     let data_dir = tempfile::tempdir_in(std::env::temp_dir()).expect("tempdir");
     let stable_commit = "0123456789abcdef0123456789abcdef01234567";
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1.5\nmemory_bytes = 268435456\nprocess_limit = 128\n\
-         timeout_millis = 120000\n\
-         [evolution.core]\nstable_commit = \"{stable_commit}\"\n\
-         allowed_paths = [\"src/runtime/\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n"
+    let yaml = common::settings::evolution_yaml(
+        stable_commit,
+        "src/runtime/",
+        Some(common::settings::ToolLimits {
+            cpu_count: 1.5,
+            memory_bytes: 268_435_456,
+            process_limit: 128,
+            timeout_millis: 120_000,
+        }),
     );
     let config = Config::new(data_dir.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let evolution = config.evolution().expect("evolution settings");
     assert_eq!(evolution.skills_dir(), Path::new("skills"));
@@ -700,7 +702,7 @@ async fn composition_with_evolution_boots_and_resolves_paths_under_data_dir() {
     let (_primary, source) = primary_checkout();
     let (composition, _publisher) = build_persistent_with_core_source(&config, Some(&source))
         .await
-        .expect("composition with [evolution] must boot");
+        .expect("composition with evolution must boot");
     let pipeline = composition
         .evolution_skill()
         .expect("skill pipeline")

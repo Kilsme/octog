@@ -201,7 +201,7 @@ impl ToolLimits {
     /// Creates the limits; the Sandbox adapter rejects non-positive values at `create`.
     pub fn new(cpu_count: f64, memory_bytes: u64, process_limit: u32, timeout_millis: u64) -> Self {
         Self {
-            // No `[evolution.tool]` key selects an image; the Port default applies (RFC 0268 v2).
+            // No `evolution.tool` key selects an image; the Port default applies (RFC 0268 v2).
             image: SandboxConfig::default().image,
             cpu_count,
             memory_bytes,

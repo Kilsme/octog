@@ -65,7 +65,7 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     launcher: Option<Arc<dyn WorkerLauncher>>,
     /// Worktree baselines for the Drift Check; `None` disables it (every check is `NoBaseline`).
     baselines: Option<Arc<dyn WorktreeBaselineRepository>>,
-    /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3),
+    /// The operator standing authorization declared under `agent_defaults` (RFC §2.3),
     /// bound to a Task/Attempt the first time that Attempt dispatches. `None` when the
     /// operator declared none: no dispatch is allowed (fail-closed).
     operator_grant: Option<OperatorGrant>,
@@ -1109,7 +1109,7 @@ pub struct OrchestrationPorts {
     pub baselines: Option<Arc<dyn WorktreeBaselineRepository>>,
 }
 
-/// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3).
+/// The operator standing authorization declared under `agent_defaults` (RFC §2.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorGrant {
     /// Principal the grant is issued to (the operator).

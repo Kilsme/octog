@@ -16,6 +16,8 @@ use std::{
     },
 };
 
+mod common;
+
 use async_trait::async_trait;
 use octog::adapters::gates::cargo::CargoGateRunner;
 use octog::adapters::skills::audit_repo::AuditRepo;
@@ -130,12 +132,22 @@ type ComposedCore = CorePipeline<
 const RUNTIME_PREFIX: &str = "src/runtime/";
 const LOCK_KEY: &str = "evolution";
 
+/// The Docker Sandbox limits every Core fixture uses.
+fn default_tool_limits() -> common::settings::ToolLimits {
+    common::settings::ToolLimits {
+        cpu_count: 1.0,
+        memory_bytes: 268_435_456,
+        process_limit: 64,
+        timeout_millis: 30_000,
+    }
+}
+
 #[tokio::test]
 async fn composition_assembles_core_only_when_evolution_is_configured() {
     let without = tempfile::tempdir().expect("data dir");
     let (composition, _publisher) = build_persistent(&Config::new(without.path()))
         .await
-        .expect("composition without [evolution] boots");
+        .expect("composition without evolution boots");
     assert!(composition.evolution_skill().is_none());
     assert!(composition.evolution_tool().is_none());
     assert!(composition.evolution_core().is_none());
@@ -143,29 +155,23 @@ async fn composition_assembles_core_only_when_evolution_is_configured() {
     assert!(composition.evolution_repository().is_some());
 
     let with = tempfile::tempdir().expect("data dir");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{}\"\n\
-         allowed_paths = [\"{RUNTIME_PREFIX}\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
-        "b".repeat(40)
+    let yaml = common::settings::evolution_yaml(
+        &"b".repeat(40),
+        RUNTIME_PREFIX,
+        Some(default_tool_limits()),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     // The preflight accepts a primary checkout only; the workspace this binary was built
     // from may itself be a linked Worktree.
     let (_primary, source) = primary_checkout();
     let (composition, _publisher) = build_persistent_with_core_source(&config, Some(&source))
         .await
-        .expect("composition with [evolution] boots");
+        .expect("composition with evolution boots");
     let pipeline: &Arc<ComposedCore> = composition
         .evolution_core()
-        .expect("core pipeline is assembled with [evolution]");
+        .expect("core pipeline is assembled with evolution");
     assert_eq!(pipeline.metrics().export(), "");
     assert!(composition.evolution_skill().is_some());
     assert!(composition.evolution_tool().is_some());
@@ -177,19 +183,13 @@ async fn composition_assembles_core_only_when_evolution_is_configured() {
 #[tokio::test]
 async fn composition_rejects_a_linked_checkout_before_touching_the_ledger() {
     let with = tempfile::tempdir().expect("data dir");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{}\"\n\
-         allowed_paths = [\"{RUNTIME_PREFIX}\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
-        "b".repeat(40)
+    let yaml = common::settings::evolution_yaml(
+        &"b".repeat(40),
+        RUNTIME_PREFIX,
+        Some(default_tool_limits()),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let (_primary, source) = primary_checkout();
     let linked = tempfile::tempdir_in(std::env::temp_dir()).expect("linked tempdir");
@@ -239,19 +239,13 @@ fn primary_checkout() -> (TempDir, PathBuf) {
 #[tokio::test]
 async fn composition_rejects_a_checkout_git_does_not_recognize_before_touching_the_ledger() {
     let with = tempfile::tempdir().expect("data dir");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{}\"\n\
-         allowed_paths = [\"{RUNTIME_PREFIX}\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
-        "d".repeat(40)
+    let yaml = common::settings::evolution_yaml(
+        &"d".repeat(40),
+        RUNTIME_PREFIX,
+        Some(default_tool_limits()),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     // An empty `.git` directory passes a plain directory check but is not a repository:
     // Git must be asked before migration or reconciliation can touch the ledger.
@@ -291,19 +285,13 @@ async fn composition_accepts_a_primary_checkout_whose_name_ends_in_a_space() {
     git(&root, &["add", "--all"]);
     git(&root, &["commit", "-qm", "base", "--no-verify"]);
     let with = tempfile::tempdir().expect("data dir");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{}\"\n\
-         allowed_paths = [\"{RUNTIME_PREFIX}\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
-        "e".repeat(40)
+    let yaml = common::settings::evolution_yaml(
+        &"e".repeat(40),
+        RUNTIME_PREFIX,
+        Some(default_tool_limits()),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let (composition, _publisher) = build_persistent_with_core_source(&config, Some(&root))
         .await
@@ -324,19 +312,13 @@ async fn composition_accepts_a_primary_checkout_whose_name_ends_in_a_carriage_re
     git(&root, &["add", "--all"]);
     git(&root, &["commit", "-qm", "base", "--no-verify"]);
     let with = tempfile::tempdir().expect("data dir");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{}\"\n\
-         allowed_paths = [\"{RUNTIME_PREFIX}\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
-        "f".repeat(40)
+    let yaml = common::settings::evolution_yaml(
+        &"f".repeat(40),
+        RUNTIME_PREFIX,
+        Some(default_tool_limits()),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let (composition, _publisher) = build_persistent_with_core_source(&config, Some(&root))
         .await
@@ -346,19 +328,13 @@ async fn composition_accepts_a_primary_checkout_whose_name_ends_in_a_carriage_re
 #[tokio::test]
 async fn composition_fails_fast_when_the_core_source_checkout_is_missing() {
     let with = tempfile::tempdir().expect("data dir");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{}\"\n\
-         allowed_paths = [\"{RUNTIME_PREFIX}\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
-        "c".repeat(40)
+    let yaml = common::settings::evolution_yaml(
+        &"c".repeat(40),
+        RUNTIME_PREFIX,
+        Some(default_tool_limits()),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let missing = with.path().join("no-such-checkout");
     let error = build_persistent_with_core_source(&config, Some(&missing))
@@ -382,15 +358,15 @@ async fn composition_fails_fast_when_the_core_source_checkout_is_missing() {
         !config.database_path().exists(),
         "the database must not be created before the checkout is validated"
     );
-    // Without `[evolution]` the Core source is never consulted.
+    // Without `evolution` the Core source is never consulted.
     let without = tempfile::tempdir().expect("data dir");
     build_persistent_with_core_source(&Config::new(without.path()), Some(&missing))
         .await
-        .expect("no [evolution], no source check");
+        .expect("no evolution, no source check");
 }
 
 /// Source-level isolation: the Git Core Worktree adapter and the cargo gate runner are each
-/// constructed exactly once, inside the `[evolution]` guard of the composition root, and
+/// constructed exactly once, inside the `evolution` guard of the composition root, and
 /// `main.rs` never touches the Core pipeline.
 #[test]
 fn composition_keeps_core_constructions_inside_the_evolution_guard() {
@@ -465,7 +441,7 @@ fn composition_keeps_core_constructions_inside_the_evolution_guard() {
         }
         assert!(
             guarded,
-            "{spelling} must be built inside the `[evolution]` guard"
+            "{spelling} must be built inside the `evolution` guard"
         );
     }
 }

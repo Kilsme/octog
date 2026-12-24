@@ -126,7 +126,7 @@ pub(super) fn validate_agent_directory(
     let directory = AgentDirectory::load_located(root)
         .map_err(|(path, error)| validation_error(&path, error))?;
     let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
-        Some(path) => config::agent_defaults_from_file(Some(&path))
+        Some(path) => config::agent_defaults_from_yaml_file(Some(&path))
             .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))?,
         None => Vec::new(),
     };
@@ -267,9 +267,9 @@ pub struct Composition {
     evolution_repository: Option<Arc<SqliteEvolutionRepository>>,
     evolution_skill: Option<Arc<SkillPipeline>>,
     /// Phase 21 Tool validator. The only place the Docker Sandbox adapter is assembled
-    /// (spec section 17.6, RFC 0268 v2), and only when `[evolution]` is configured.
+    /// (spec section 17.6, RFC 0268 v2), and only when `evolution` is configured.
     evolution_tool: Option<Arc<ToolValidator>>,
-    /// Phase 21 Core core-change pipeline, assembled only when `[evolution]` is configured.
+    /// Phase 21 Core core-change pipeline, assembled only when `evolution` is configured.
     evolution_core: Option<Arc<CoreStack>>,
     /// Phase 23-A internal application entry; present when persistence was wired.
     application: Option<Arc<Application>>,
@@ -473,24 +473,24 @@ impl Composition {
         self.evolution_repository.as_ref()
     }
 
-    /// Phase 21 Skill Tier pipeline, present when persistence and `[evolution]` are wired.
+    /// Phase 21 Skill Tier pipeline, present when persistence and `evolution` are wired.
     /// Core is not assembled in this phase.
     pub fn evolution_skill(&self) -> Option<&Arc<SkillPipeline>> {
         self.evolution_skill.as_ref()
     }
 
-    /// Phase 21 Tool offline tool validation pipeline, present when `[evolution]` is configured.
+    /// Phase 21 Tool offline tool validation pipeline, present when `evolution` is configured.
     pub fn evolution_tool(&self) -> Option<&Arc<ToolValidator>> {
         self.evolution_tool.as_ref()
     }
 
-    /// Phase 21 Core core-change pipeline, present when `[evolution]` is configured.
+    /// Phase 21 Core core-change pipeline, present when `evolution` is configured.
     pub fn evolution_core(&self) -> Option<&Arc<CoreStack>> {
         self.evolution_core.as_ref()
     }
 
     /// Sanitized evolution counters of the Core pipeline (`evolution_requests_total`,
-    /// `evolution_gate_failures_total`); `None` without `[evolution]`.
+    /// `evolution_gate_failures_total`); `None` without `evolution`.
     pub fn evolution_metrics(&self) -> Option<&Arc<EvolutionMetrics>> {
         self.evolution_core
             .as_ref()
@@ -635,8 +635,8 @@ pub async fn build_persistent_with_core_source(
     .await
 }
 
-/// The `[evolution.core]` inputs once validated: the policy, the resolved primary checkout
-/// and the Worktree root. `None` when `[evolution]` is absent.
+/// The ``evolution.core`` inputs once validated: the policy, the resolved primary checkout
+/// and the Worktree root. `None` when `evolution` is absent.
 struct CoreInputs {
     policy: CorePolicy,
     source: PathBuf,
@@ -701,7 +701,7 @@ fn preflight_core_with(
         .map(|cwd| cwd.join(config.data_dir()))
         .map_err(|_| {
             environment(
-                "[evolution] cannot resolve the data directory: the working directory is $NL                 not available",
+                "evolution cannot resolve the data directory: the working directory is not available",
             )
         })?
         .join(evolution.worktree_root());
@@ -712,13 +712,13 @@ fn preflight_core_with(
     // The adapters receive the resolved directory, never a path with `..`.
     let root = std::fs::canonicalize(&source).map_err(|_| {
         invalid(
-            "[evolution] requires a Git source checkout at the build-time workspace; \
+            "evolution requires a Git source checkout at the build-time workspace; \
                      see docs/DEPLOYMENT.md",
         )
     })?;
     if !root.join(".git").is_dir() {
         return Err(invalid(
-            "[evolution] requires a primary Git checkout (.git directory) at the \
+            "evolution requires a primary Git checkout (.git directory) at the \
                      build-time workspace; linked worktrees are not supported; see \
                      docs/DEPLOYMENT.md",
         ));
@@ -777,7 +777,7 @@ fn checkout_query_error(
     match error {
         crate::adapters::worktree::git::GitCommandError::NotRunnable(_) => {
             crate::contracts::errors::StorageError::PreconditionFailed {
-                reason: "git cannot be run against the [evolution] source checkout; Git must be \
+                reason: "git cannot be run against the evolution source checkout; Git must be \
                          installed and executable; see docs/DEPLOYMENT.md"
                     .to_string(),
             }
@@ -788,7 +788,7 @@ fn checkout_query_error(
 
 fn checkout_error() -> crate::contracts::errors::StorageError {
     crate::contracts::errors::StorageError::InvalidConfiguration {
-        reason: "[evolution] requires a primary Git checkout (.git directory) at the \
+        reason: "evolution requires a primary Git checkout (.git directory) at the \
                  build-time workspace that Git recognizes as the repository root; linked \
                  worktrees are not supported; see docs/DEPLOYMENT.md"
             .to_string(),
@@ -865,13 +865,13 @@ async fn build_persistent_with_registry(
     let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let evolution_skill = match config.evolution() {
         Some(evolution) => {
-            // Every [evolution] configuration failure exits with the same code as Tool/Core.
+            // Every evolution configuration failure exits with the same code as Tool/Core.
             let precondition = |error: crate::contracts::evolution_skill::SkillFileError| {
                 crate::contracts::errors::StorageError::InvalidConfiguration {
                     reason: error.to_string(),
                 }
             };
-            // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6).
+            // `evolution` paths are stored relative to `data_dir` (RFC 0268 section 6).
             let data_dir = config.data_dir();
             let skills_dir = data_dir.join(evolution.skills_dir());
             let audit_dir = data_dir.join(evolution.audit_repo_dir());
@@ -884,8 +884,8 @@ async fn build_persistent_with_registry(
         }
         None => None,
     };
-    // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6). This is the
-    // only assembly of the Docker Sandbox adapter; without `[evolution]` nothing Tool exists.
+    // `evolution` paths are stored relative to `data_dir` (RFC 0268 section 6). This is the
+    // only assembly of the Docker Sandbox adapter; without `evolution` nothing Tool exists.
     let evolution_tool = config.evolution().map(|evolution| {
         let tool = evolution.tool();
         Arc::new(
@@ -961,11 +961,11 @@ async fn build_persistent_with_registry(
         ))
     };
     // Phase 21 Core (RFC 0268 section 4): the only assembly of the Git Core Worktree adapter and
-    // the cargo gate runner, inside the same `[evolution]` guard. The Worktree root is
+    // the cargo gate runner, inside the same `evolution` guard. The Worktree root is
     // relative to `data_dir`; the source checkout is the workspace this binary was built from
     // (RFC 0268 section 6 has no setting for it). The scheduler re-acquires the Task's own
     // declared resources on resume, so no additional resource is pinned here.
-    // Fail fast when `[evolution]` is configured: without a Git checkout the Core pipeline
+    // Fail fast when `evolution` is configured: without a Git checkout the Core pipeline
     // could never create a Worktree. `core_source_override` is a seam for the composition
     // tests; production passes `None` and gets the build-time workspace.
     let evolution_core = config
@@ -1114,7 +1114,7 @@ async fn build_persistent_with_registry(
 
 /// The production `SubTaskOrchestrator` over the SQLite orchestration stores.
 ///
-/// The agent directory comes from `[agent_defaults] agent_dir`; when it is configured but
+/// The agent directory comes from `agent_defaults.agent_dir`; when it is configured but
 /// cannot be loaded, startup fails rather than silently offering no spawnable peer. The
 /// process-stop probe is the local one (C-18); on Windows it conservatively keeps a live PID
 /// alive, so a cancel of a live worker is reported unconfirmed there.
@@ -1170,7 +1170,7 @@ fn build_orchestration(
         },
         Arc::new(system_epoch_millis),
     );
-    // The operator standing authorization (RFC §2.3) is declared under `[agent_defaults]`.
+    // The operator standing authorization (RFC §2.3) is declared under `agent_defaults`.
     // The TTL is converted from seconds to milliseconds because the persisted deadline is
     // compared against the epoch-millisecond clock (RFC §2.4 unit rule).
     if let Some(grant) = config.standing_authorization() {
@@ -1198,7 +1198,7 @@ fn build_orchestration(
 /// launcher its harness resolves to, never by a separately configured command.
 fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
     let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
-        Some(path) => config::agent_defaults_from_file(Some(&path))
+        Some(path) => config::agent_defaults_from_yaml_file(Some(&path))
             .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))
             .expect("the agent defaults file was validated at startup"),
         None => Vec::new(),
@@ -1639,8 +1639,8 @@ mod tests {
         let data_directory = tempfile::TempDir::new().expect("tempdir");
         let root = tempfile::TempDir::new().expect("root");
         std::fs::write(root.path().join("entry.txt"), "external change").expect("write input");
-        let toml = format!(
-            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='{}'",
+        let yaml = format!(
+            "signal_sources:\n  - id: docs\n    kind: directory\n    root: '{}'\n",
             root.path().display()
         );
         let config = Config::new(data_directory.path())
@@ -1648,7 +1648,7 @@ mod tests {
                 EngineRouting::new("llm:signal-probe", "llm:signal-probe"),
                 FallbackPolicy::default(),
             )
-            .with_signal_sources_toml(&toml)
+            .with_signal_sources_yaml(&yaml)
             .expect("configuration");
         let engine_calls = Arc::new(AtomicUsize::new(0));
         let tool = Arc::new(ProbeTool {
@@ -1769,18 +1769,12 @@ mod preflight_tests {
             data.is_relative(),
             "fixture data directory must be relative"
         );
-        let toml = format!(
-            "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-             [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-             timeout_millis = 30000\n\
-             [evolution.core]\nstable_commit = \"{}\"\n\
-             allowed_paths = [\"src/runtime/\"]\n\
-             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
+        let yaml = format!(
+            "evolution:\n  skills_dir: skills\n  audit_repo_dir: evolution-audit\n  tools_registry: tools/registry.json\n  worktree_root: worktrees\n  tool:\n    cpu_count: 1\n    memory_bytes: 268435456\n    process_limit: 64\n    timeout_millis: 30000\n  core:\n    stable_commit: \"{}\"\n    allowed_paths:\n      - src/runtime/\n    gate_timeout_millis: 1800000\n    worktree_retention_millis: 604800000\n",
             "e".repeat(40)
         );
         let config = Config::new(&data)
-            .with_signal_sources_toml(&toml)
+            .with_signal_sources_yaml(&yaml)
             .expect("config");
         let inputs = preflight_core(&config, Some(&root))
             .expect("preflight")
@@ -1878,15 +1872,9 @@ mod preflight_tests {
     }
 
     fn evolution_config(data_dir: &Path) -> Config {
-        let toml = "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-             [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-             timeout_millis = 30000\n\
-             [evolution.core]\nstable_commit = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
-             allowed_paths = [\"src/runtime/\"]\n\
-             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n";
+        let yaml = "evolution:\n  skills_dir: skills\n  audit_repo_dir: evolution-audit\n  tools_registry: tools/registry.json\n  worktree_root: worktrees\n  tool:\n    cpu_count: 1\n    memory_bytes: 268435456\n    process_limit: 64\n    timeout_millis: 30000\n  core:\n    stable_commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    allowed_paths:\n      - src/runtime/\n    gate_timeout_millis: 1800000\n    worktree_retention_millis: 604800000\n";
         Config::new(data_dir)
-            .with_signal_sources_toml(toml)
+            .with_signal_sources_yaml(yaml)
             .expect("config")
     }
 }

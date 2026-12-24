@@ -3,6 +3,7 @@
 
 //! Exit codes 2 / 3 / 4 of #278 (RFC 0269 §4a), exercised against the real `octog` binary.
 
+mod common;
 mod support;
 
 use std::net::TcpListener;
@@ -56,17 +57,19 @@ fn occupied_listen_address_exits_with_4() {
 #[tokio::test]
 async fn evolution_preflight_rejection_exits_with_2() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sources = dir.path().join("sources.toml");
+    let sources = dir.path().join("sources.yaml");
     std::fs::write(
         &sources,
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n\
-         allowed_paths = [\"src/runtime\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
+        common::settings::evolution_yaml(
+            &"b".repeat(40),
+            "src/runtime",
+            Some(common::settings::ToolLimits {
+                cpu_count: 1.0,
+                memory_bytes: 268_435_456,
+                process_limit: 64,
+                timeout_millis: 30_000,
+            }),
+        ),
     )
     .expect("sources file");
     let sources = sources.to_str().expect("utf-8 path").to_string();
@@ -113,7 +116,7 @@ async fn evolution_preflight_rejection_exits_with_2() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(status.code(), Some(2), "stderr: {stderr}");
     assert!(
-        stderr.contains("[evolution]"),
+        stderr.contains("evolution"),
         "the rejection names the section: {stderr}"
     );
     assert!(

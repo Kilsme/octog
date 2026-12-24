@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use octog::bootstrap::{Config, SignalSourceSettings, build_persistent, signal_sources_from_toml};
+use octog::bootstrap::{Config, SignalSourceSettings, build_persistent, signal_sources_from_yaml};
 use octog::contracts::errors::StorageError;
 use octog::contracts::signals::{
     ExternalSignal, SignalCommit, SignalRepository, SignalSourceError, SignalSourceId,
@@ -298,52 +298,68 @@ fn timing_defaults_to_five_minutes_and_rejects_below_ten_seconds() {
 fn strict_source_schema_rejects_bad_fields_without_leaking_values() {
     let secret = "https://user:password@private.example/secret";
     let cases = [
-        ("[[signal_sources]]\nid='BAD'\nkind='feed'", "id"),
-        ("[[signal_sources]]\nid='docs'\nkind='feed'", "feed_url"),
+        ("signal_sources:\n  - id: BAD\n    kind: feed\n", "id"),
         (
-            "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com'\nroot='/secret'",
+            "signal_sources:\n  - id: docs\n    kind: feed\n",
+            "feed_url",
+        ),
+        (
+            "signal_sources:\n  - id: docs\n    kind: feed\n    feed_url: https://example.com\n    root: /secret\n",
             "root",
         ),
         (
-            "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com'\nunknown=1",
+            "signal_sources:\n  - id: docs\n    kind: feed\n    feed_url: https://example.com\n    unknown: 1\n",
             "unknown",
         ),
         (
-            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='/secret'\nmax_depth=65",
+            "signal_sources:\n  - id: docs\n    kind: directory\n    root: /secret\n    max_depth: 65\n",
             "max_depth",
         ),
         (
-            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='/secret'\nmax_depth=016",
+            "signal_sources:\n  - id: docs\n    kind: directory\n    root: /secret\n    max_depth: 016\n",
             "max_depth",
         ),
         (
-            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='/secret'\nmax_file_bytes=0",
+            "signal_sources:\n  - id: docs\n    kind: directory\n    root: /secret\n    max_file_bytes: 0\n",
             "max_file_bytes",
         ),
     ];
     for (input, field) in cases {
-        let error = signal_sources_from_toml(input)
+        let error = signal_sources_from_yaml(input)
             .expect_err("invalid source")
             .to_string();
         assert!(error.contains(field), "{error}");
         assert!(!error.contains("/secret"), "{error}");
         assert!(!error.contains("BAD"), "{error}");
     }
-    let duplicate = "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com'\n\
-                     [[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com'";
-    assert!(signal_sources_from_toml(duplicate).is_err());
+    let duplicate = signal_sources_from_yaml(concat!(
+        "signal_sources:\n",
+        "  - id: docs\n    kind: feed\n    feed_url: https://example.com\n",
+        "  - id: docs\n    kind: feed\n    feed_url: https://example.com\n",
+    ))
+    .expect_err("duplicate id");
+    assert!(duplicate.to_string().contains("docs"), "{duplicate}");
     for malformed in [
-        "[[signal_sources]]\nmax_body_bytes=true\nid='docs'\nkind='feed'\nfeed_url='https://example.com'",
-        "[[signal_sources]]\nkind='feed'\nkind='directory'\nid='docs'\nfeed_url='https://example.com'",
-        "[[signal_sources]]\nmalformed\nid='docs'\nkind='feed'\nfeed_url='https://example.com'",
+        "signal_sources:\n  - max_body_bytes: true\n    id: docs\n    kind: feed\n    feed_url: https://example.com\n",
+        "signal_sources:\n  - kind: feed\n    kind: directory\n    id: docs\n    feed_url: https://example.com\n",
+        "signal_sources:\n  - id: docs\n    kind: feed\n    feed_url: https://example.com\n    kind: directory\n",
+        "signal_sources:\n  - id: docs\n    kind: feed\n    feed_url: https://example.com\n    max_body_bytes: PRIVATE\n",
     ] {
-        let error = signal_sources_from_toml(malformed)
+        let error = signal_sources_from_yaml(malformed)
             .expect_err("deferred entry error")
             .to_string();
-        assert!(error.contains("docs"), "{error}");
+        assert!(error.contains("signal_sources[0]"), "{error}");
     }
-    let malformed = format!("[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url=\"{secret}\"");
-    let parsed = signal_sources_from_toml(&malformed);
+    let echoed = signal_sources_from_yaml(
+        "signal_sources:\n  - id: docs\n    kind: feed\n    feed_url: https://example.com\n    max_body_bytes: PRIVATE\n",
+    )
+    .expect_err("wrong type")
+    .to_string();
+    assert!(echoed.contains("max_body_bytes"), "{echoed}");
+    assert!(!echoed.contains("PRIVATE"), "{echoed}");
+    let malformed =
+        format!("signal_sources:\n  - id: docs\n    kind: feed\n    feed_url: \"{secret}\"\n");
+    let parsed = signal_sources_from_yaml(&malformed);
     assert!(
         parsed.is_ok(),
         "syntax parsing is independent of URL validation"
@@ -698,12 +714,12 @@ async fn real_composition_persists_zero_cost_signals_without_runtime_side_effect
     let directory = tempfile::TempDir::new().expect("tempdir");
     let root = tempfile::TempDir::new().expect("root");
     std::fs::write(root.path().join("entry.txt"), "external change").expect("write input");
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='{}'",
+    let yaml = format!(
+        "signal_sources:\n  - id: docs\n    kind: directory\n    root: '{}'\n",
         root.path().display()
     );
     let config = Config::new(directory.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("configuration");
     let (mut composition, _publisher) = build_persistent(&config)
         .await

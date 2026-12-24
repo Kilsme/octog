@@ -155,7 +155,7 @@ fn is_final(status: EvolutionStatus) -> bool {
     )
 }
 
-/// Validated `[evolution.core]` policy of one pipeline.
+/// Validated `evolution.core` policy of one pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorePolicy {
     allowed_paths: Vec<String>,

@@ -84,7 +84,7 @@ pub struct HarnessDescriptor {
 pub enum PluginEnablement {
     /// `--enable-workspace-plugin <path>`: a path named for this invocation only.
     CliArgument,
-    /// `[agent_defaults] workspace_plugin_paths` in the operator settings file.
+    /// `agent_defaults.workspace_plugin_paths` in the operator settings file.
     AllowlistKey,
     /// A plugin in the user-level directory, enabled by default.
     UserLevelDefault,

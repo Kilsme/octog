@@ -218,24 +218,23 @@ OCTOG_COMMIT=$(git rev-parse HEAD) cargo build --locked --release
 
 ### 4. 接入外部信号（可选）
 
-设置 `OCTOG_SIGNAL_SOURCES_FILE` 后，octog 从一个 UTF-8 TOML 文件读取信号源、Notification Policy
-与 Evolution 配置。文件按严格逐行解析：未知键、缺失键或类型错误都在启动前拒绝。
+设置 `OCTOG_SIGNAL_SOURCES_FILE` 后，octog 从一个 UTF-8 YAML 文件读取信号源、Notification Policy
+与 Evolution 配置。文件按严格模式解析：未知键、缺失键或类型错误都在启动前拒绝。
 
-```toml
-[[signal_sources]]
-id = "inbox-dir"
-kind = "directory"
-root = "/var/lib/octog/inbox"
+```yaml
+signal_sources:
+  - id: inbox-dir
+    kind: directory
+    root: /var/lib/octog/inbox
 
-[[signal_sources]]
-id = "upstream-feed"
-kind = "feed"
-feed_url = "https://example.com/updates.xml"
-urgency = "urgent"
+  - id: upstream-feed
+    kind: feed
+    feed_url: https://example.com/updates.xml
+    urgency: urgent
 
-[notification_policy]
-threshold = 60
-cooldown_secs = 300
+notification_policy:
+  threshold: 60
+  cooldown_secs: 300
 ```
 
 > [!NOTE]
@@ -272,7 +271,7 @@ bootstrap/      配置加载、composition root（唯一装配点）
   依赖方向单向内聚——`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖
   `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这些规则由 `octog-archcheck`
   强制，违规直接让 CI 失败。
-- **受控能力进化（RFC 0268）**：`[evolution]` 配置存在时才装配 Skill Tier 写入、Tool Docker
+- **受控能力进化（RFC 0268）**：`evolution` 配置存在时才装配 Skill Tier 写入、Tool Docker
   工具离线验证与 Core 核心变更（Runtime 自己的 Worktree + 四道 cargo 门禁 + 人工审批）。
   Runtime 不含任何 `git merge` / `git push` 路径，合并由人在审批后手工完成。
 

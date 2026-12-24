@@ -240,15 +240,15 @@ fn invalid_agent_directory_and_plugin_settings_are_not_treated_as_empty() {
     write(dir, "project/config.yaml", ROOT);
     write(
         dir,
-        "settings.toml",
-        "[agent_defaults]\nworkspace_plugin_paths = 'PRIVATE_PATH'\n",
+        "settings.yaml",
+        "agent_defaults:\n  workspace_plugin_paths: PRIVATE_PATH\n",
     );
     let (_, err) = run(
-        validate(dir).env("OCTOG_SIGNAL_SOURCES_FILE", "settings.toml"),
+        validate(dir).env("OCTOG_SIGNAL_SOURCES_FILE", "settings.yaml"),
         1,
     );
     assert!(
-        err.contains("settings.toml") && err.contains("workspace_plugin_paths"),
+        err.contains("settings.yaml") && err.contains("workspace_plugin_paths"),
         "{err}"
     );
     assert!(!err.contains("PRIVATE_PATH"));
@@ -302,11 +302,11 @@ fn user_plugins_are_discovered_and_workspace_plugins_require_explicit_enablement
 
     write(
         dir,
-        "settings.toml",
-        &format!("[agent_defaults]\nworkspace_plugin_paths = ['{path}']\n"),
+        "settings.yaml",
+        &format!("agent_defaults:\n  workspace_plugin_paths:\n    - '{path}'\n"),
     );
     let (out, _) = run(
-        validate(dir).env("OCTOG_SIGNAL_SOURCES_FILE", "settings.toml"),
+        validate(dir).env("OCTOG_SIGNAL_SOURCES_FILE", "settings.yaml"),
         0,
     );
     assert!(out.contains("custom -> acp:worker"), "{out}");
