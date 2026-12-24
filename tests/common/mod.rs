@@ -91,7 +91,8 @@ async fn serve(
     script: Arc<Mutex<VecDeque<Reply>>>,
     recorded: Arc<Mutex<Vec<Value>>>,
 ) {
-    let Some(body) = read_request(&mut stream).await else {
+    let body = read_request(&mut stream).await;
+    let Some(body) = body else {
         return;
     };
     if let Ok(value) = serde_json::from_str::<Value>(&body)

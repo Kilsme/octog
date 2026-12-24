@@ -325,8 +325,12 @@ impl LlmSession {
             let status = response.status();
             let detail = match self.cancellable(cancel, response.text()).await {
                 Ok(Ok(detail)) => detail,
-                Err(error @ (AgentError::Cancelled | AgentError::Timeout { .. })) => {
-                    return Err(error);
+                Err(error @ AgentError::Cancelled) => return Err(error),
+                Ok(Err(error)) if error.is_timeout() => {
+                    return Err(AgentError::Timeout {
+                        millis: u64::try_from(self.config.request_timeout_value().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
                 }
                 _ => String::new(),
             };
