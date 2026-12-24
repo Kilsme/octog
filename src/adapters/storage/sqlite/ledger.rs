@@ -1058,11 +1058,13 @@ impl SqliteStartupReconciliation {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
-}
 
-#[async_trait::async_trait]
-impl StartupReconciliation for SqliteStartupReconciliation {
-    async fn startup_reconciliation(&self) -> Result<ReconciliationReport, StorageError> {
+    /// Reconciles as of an explicit epoch-millisecond time, for deterministic tests; the
+    /// trait method uses the wall clock because the persisted deadline is one (RFC §2.4).
+    pub async fn startup_reconciliation_at(
+        &self,
+        now_millis: u64,
+    ) -> Result<ReconciliationReport, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let operations_unknown = sqlx::query(
             "UPDATE operations SET status = 'Unknown', completed_at = NULL WHERE status = 'Executing'",
@@ -1093,6 +1095,33 @@ impl StartupReconciliation for SqliteStartupReconciliation {
             .map_err(map_row)?;
             // A parent parked in WaitingChildren cannot be woken after a restart: its in-memory
             // worker handles are gone, so the park is a reconciliation anomaly (RFC §2.1).
+            // A Task parked in WaitingApproval survives a restart while its wait is still
+            // open and undecided: the deadline is persisted and keeps counting, so it is
+            // neither reset nor cut short here (RFC §2.4). A wait is live only while an
+            // approval is still `requested` and inside its deadline; a decided or expired
+            // approval, or a `waiting_approval` Task with no open approval at all, cannot be
+            // resumed safely and suspends.
+            if row.1 == "waiting_approval" && uncertain == 0 {
+                let open_wait = sqlx::query_scalar::<_, i64>(
+                    "SELECT EXISTS(SELECT 1 FROM approvals
+                     WHERE task_id = ? AND status = 'requested' AND deadline_at IS NOT NULL
+                       AND deadline_at > ?)
+                     OR EXISTS(SELECT 1 FROM approvals
+                      WHERE task_id = ? AND status = 'requested' AND deadline_at IS NULL)",
+                )
+                .bind(task_id.as_str())
+                .bind(now_millis as i64)
+                .bind(task_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_row)?;
+                if open_wait == 0 {
+                    // Decided, expired, or no open approval at all: not a live wait.
+                } else {
+                    // Still waiting, still inside the deadline: leave it exactly as it is.
+                    continue;
+                }
+            }
             let target = if uncertain == 1 || row.1 != "running" {
                 tasks_suspended += 1;
                 "needs_human_check"
@@ -1220,5 +1249,17 @@ impl StartupReconciliation for SqliteStartupReconciliation {
         )
         .await?;
         Ok(report)
+    }
+}
+
+#[async_trait::async_trait]
+impl StartupReconciliation for SqliteStartupReconciliation {
+    async fn startup_reconciliation(&self) -> Result<ReconciliationReport, StorageError> {
+        // Wall clock, because the persisted approval deadline is a wall-clock value (RFC §2.4).
+        let now_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        self.startup_reconciliation_at(now_millis).await
     }
 }

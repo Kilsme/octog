@@ -611,6 +611,10 @@ pub struct ApprovalRecord {
     pub snapshot_hash: String,
     /// Epoch-millisecond creation time.
     pub created_at_millis: u64,
+    /// Epoch-millisecond wall-clock deadline of the wait (`ask_timeout`), or `None` when the
+    /// approval waits without a timeout (RFC 0006 §2.4). Persisted, so it keeps counting
+    /// across restarts and a restart never resets it.
+    pub deadline_at_millis: Option<u64>,
 }
 
 /// Phase 4 approval persistence contract.
@@ -646,6 +650,14 @@ pub trait ApprovalRepository: Send + Sync {
         task_id: &TaskId,
         granted: bool,
     ) -> Result<ApprovalDecision, StorageError>;
+
+    /// Expires every approval whose persisted deadline has passed (RFC 0006 §2.4, C-10).
+    ///
+    /// One `BEGIN IMMEDIATE` transaction: each Task still `WaitingApproval` whose approval
+    /// carries `deadline_at <= now` moves to `NeedsHumanCheck`, the approval becomes
+    /// `expired`, and an `approval_expired` event is appended. A wait whose deadline has not
+    /// passed is untouched, including across a restart. Returns the expired approval ids.
+    async fn expire_overdue(&self, now_millis: u64) -> Result<Vec<ApprovalId>, StorageError>;
 }
 
 /// Lifetime of a one-shot execution ticket (spec section 10.5).

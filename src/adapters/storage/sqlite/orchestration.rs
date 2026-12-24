@@ -1142,6 +1142,27 @@ impl StandingAuthorizationStore for SqliteStandingAuthorizationStore {
                     .map_err(AuthorizationRefusal::Storage)?;
                 return Err(AuthorizationRefusal::Widens { field: "tool_set" });
             }
+            // Purposes are a flat set with no ordering (RFC §2.3 item 5): a bundle may keep
+            // the stored purpose or narrow `implement` to a read-only one, never widen a
+            // read-only grant back to `implement`.
+            let stored_purpose = sqlx::query_scalar::<_, String>(
+                "SELECT purpose FROM standing_authorizations
+                 WHERE task_id = ? AND attempt_id = ? AND revoked_at_millis IS NULL",
+            )
+            .bind(bundle.task_id.as_str())
+            .bind(bundle.attempt_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| AuthorizationRefusal::Storage(map_row(error)))?;
+            let stored_purpose =
+                require_purpose(&stored_purpose).map_err(AuthorizationRefusal::Storage)?;
+            if stored_purpose.is_read_only() && !bundle.purpose.is_read_only() {
+                tx.rollback()
+                    .await
+                    .map_err(unavailable)
+                    .map_err(AuthorizationRefusal::Storage)?;
+                return Err(AuthorizationRefusal::Widens { field: "purpose" });
+            }
             if now_expiry > expires_at {
                 tx.rollback()
                     .await

@@ -128,6 +128,7 @@ fn record() -> ApprovalRecord {
         worktree_head: snapshot().head,
         snapshot_hash: "snapshot-hash".to_string(),
         created_at_millis: 1,
+        deadline_at_millis: None,
     }
 }
 
@@ -245,6 +246,10 @@ impl ApprovalRepository for BarrierApprovals {
         self.inner
             .enter_waiting(approval, revoked_tokens, timestamp_millis)
             .await
+    }
+
+    async fn expire_overdue(&self, now_millis: u64) -> Result<Vec<ApprovalId>, StorageError> {
+        self.inner.expire_overdue(now_millis).await
     }
 
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {

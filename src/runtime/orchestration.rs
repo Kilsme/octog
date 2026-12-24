@@ -19,9 +19,10 @@ use async_trait::async_trait;
 use crate::contracts::errors::ToolError;
 use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
-    AgentInbox, AgentResolver, CreateChildOutcome, CreateChildRefusal, CreateChildRequest,
-    InboxDelivery, InboxKind, ParentWait, ParentWaitRepository, ProcessStopEvidence, Purpose,
-    StopVerdict, SubTaskLineage, SubTaskRepository, WakeOutcome,
+    AgentInbox, AgentResolver, AuthorizationDecision, CreateChildOutcome, CreateChildRefusal,
+    CreateChildRequest, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository,
+    ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
+    SubTaskLineage, SubTaskRepository, WakeOutcome,
 };
 use crate::contracts::ports::{
     StoredTaskEvent, TaskRepository, TaskTransition, ToolCallOutcome, ToolCallRequest, ToolExecutor,
@@ -45,6 +46,11 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     tasks: Arc<T>,
     agents: Arc<dyn AgentResolver>,
     stops: Arc<dyn ProcessStopEvidence>,
+    auth: Arc<dyn StandingAuthorizationStore>,
+    /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3),
+    /// bound to a Task/Attempt the first time that Attempt dispatches. `None` when the
+    /// operator declared none: no dispatch is allowed (fail-closed).
+    operator_grant: Option<OperatorGrant>,
     clock: Clock,
     quota_limit: u32,
     ask_timeout_millis: u64,
@@ -67,10 +73,14 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
         inbox: Arc<I>,
         waits: Arc<W>,
         tasks: Arc<T>,
-        agents: Arc<dyn AgentResolver>,
-        stops: Arc<dyn ProcessStopEvidence>,
+        ports: OrchestrationPorts,
         clock: Clock,
     ) -> Self {
+        let OrchestrationPorts {
+            agents,
+            stops,
+            auth,
+        } = ports;
         Self {
             subtasks,
             inbox,
@@ -78,10 +88,19 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             tasks,
             agents,
             stops,
+            auth,
+            operator_grant: None,
             clock,
             quota_limit: DEFAULT_DISPATCH_QUOTA,
             ask_timeout_millis: DEFAULT_ASK_TIMEOUT_MILLIS,
         }
+    }
+
+    /// Binds the operator standing authorization every Attempt receives on its first dispatch.
+    #[must_use]
+    pub fn with_operator_grant(mut self, grant: OperatorGrant) -> Self {
+        self.operator_grant = Some(grant);
+        self
     }
 
     /// Uses an explicit dispatch quota per parent Attempt.
@@ -336,9 +355,9 @@ where
             }
             .into());
         }
-        // The purpose is bound by the standing authorization in C-6; until then a declared
-        // peer dispatches as `implement` and the governance boundary still gates its tools.
-        let purpose = Purpose::Implement;
+        let purpose = self
+            .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND)
+            .await?;
         let lineage = SubTaskLineage {
             task_id: TaskId::new(format!("{}-{}", parent.task_id.as_str(), slug(&title))),
             parent_task_id: parent.task_id.clone(),
@@ -411,7 +430,9 @@ where
                     root_task_id: parent.root_task_id.clone(),
                     title,
                     agent: agent.name.clone(),
-                    purpose: Purpose::Implement,
+                    purpose: self
+                        .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE)
+                        .await?,
                     snapshot_hash: parent.snapshot_hash.clone(),
                     prompt: request.message.clone(),
                 },
@@ -543,6 +564,66 @@ where
             task_id,
             outcome: "cancelled",
         })
+    }
+
+    /// The purpose a dispatched child runs under, decided against the standing
+    /// authorization (RFC §2.3, C-11 / C-19 / C-23).
+    ///
+    /// The dispatch tool must be inside the caller's grant, and the child inherits the
+    /// grant's purpose. A read-only grant therefore denies a dispatch that would run an
+    /// `implement` child, and a read-only child can never widen itself through a child of
+    /// its own. Without a grant the caller's own lineage purpose is inherited, so the
+    /// boundary stays closed for a Task that was never authorized to dispatch.
+    async fn authorized_purpose(
+        &self,
+        parent: &ToolExecutionIdentity,
+        agent: &str,
+        tool: &str,
+    ) -> Result<Purpose, crate::contracts::errors::StorageError> {
+        let caller = self.caller_purpose(parent).await?;
+        let now = (self.clock)();
+        // Issuance scope (RFC §2.3 item 1): the grant is bound to this Task/Attempt the
+        // first time the Attempt dispatches, recording the issuance context. `bind` is
+        // idempotent for an identical bundle and refuses any widening, so a second dispatch
+        // in the same Attempt re-binds the same bundle and changes nothing.
+        // Bound only once per Attempt: re-issuing with a fresh expiry would be a TTL
+        // extension, which the store refuses (bundles only tighten).
+        let unbound = self
+            .auth
+            .get(&parent.task_id, &parent.attempt_id)
+            .await?
+            .is_none();
+        if unbound && let Some(grant) = &self.operator_grant {
+            let bundle = StandingAuthorization {
+                task_id: parent.task_id.clone(),
+                attempt_id: parent.attempt_id.clone(),
+                principal: grant.principal.clone(),
+                harness_id: grant.harness_id.clone(),
+                purpose: grant.purpose,
+                tool_set: grant.tool_set.clone(),
+                expires_at_millis: now.saturating_add(grant.ttl_millis),
+            };
+            self.auth.bind(bundle).await.map_err(|refusal| {
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: refusal.to_string(),
+                }
+            })?;
+        }
+        match self
+            .auth
+            .decide(&parent.task_id, &parent.attempt_id, caller, tool, true, now)
+            .await?
+        {
+            AuthorizationDecision::Allowed => Ok(caller),
+            AuthorizationDecision::Denied { .. } => {
+                let _ = agent;
+                Err(crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: format!(
+                        "{tool} denied: no standing authorization covers it for this Attempt"
+                    ),
+                })
+            }
+        }
     }
 
     /// The purpose the calling Task runs under.
@@ -709,6 +790,32 @@ pub struct InboxSummary {
     pub child_task_id: TaskId,
     /// Entry kind.
     pub kind: InboxKind,
+}
+
+/// The three non-store ports the orchestrator reads: the agent directory, the process-stop
+/// probe and the standing-authorization store.
+pub struct OrchestrationPorts {
+    /// Resolves declared agents.
+    pub agents: Arc<dyn AgentResolver>,
+    /// Decides whether a worker process tree is really gone (C-18).
+    pub stops: Arc<dyn ProcessStopEvidence>,
+    /// Binds and decides standing authorizations (RFC §2.3).
+    pub auth: Arc<dyn StandingAuthorizationStore>,
+}
+
+/// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorGrant {
+    /// Principal the grant is issued to (the operator).
+    pub principal: String,
+    /// Harness plugin id the grant is bound to.
+    pub harness_id: String,
+    /// Purpose category of the grant.
+    pub purpose: Purpose,
+    /// Exact tool set, as a canonical JSON array of normalized tool names.
+    pub tool_set: String,
+    /// Lifetime of the grant, in milliseconds.
+    pub ttl_millis: u64,
 }
 
 /// The durable identity of the turn that issues a `sys_*` call.

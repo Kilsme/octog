@@ -172,6 +172,10 @@ pub struct ApprovalControl<A, T> {
     approvals: A,
     tasks: T,
     tokens: Arc<Mutex<ScopedTokenManager>>,
+    /// Persisted wait deadline of every approval this gate records (`ask_timeout`,
+    /// RFC 0006 §2.4). `None` waits without a timeout. In milliseconds, because the deadline
+    /// is compared against the epoch-millisecond clock it is stored with.
+    ask_timeout_millis: Option<u64>,
 }
 
 /// Durable revocation state backed by an external adapter.
@@ -233,7 +237,28 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             approvals,
             tasks,
             tokens,
+            ask_timeout_millis: None,
         }
+    }
+
+    /// Sets the approval wait timeout (`ask_timeout`). The unit is milliseconds; the agent
+    /// spec declares it in seconds and the caller converts (RFC §2.4: the conversion must
+    /// match the upstream semantics).
+    #[must_use]
+    pub fn with_ask_timeout_millis(mut self, ask_timeout_millis: Option<u64>) -> Self {
+        self.ask_timeout_millis = ask_timeout_millis;
+        self
+    }
+
+    /// Expires every approval whose persisted deadline has passed (C-10).
+    ///
+    /// Same rule before and after a restart: the deadline is the stored one and is never
+    /// reset. Returns the expired approval ids.
+    pub async fn expire_overdue(&self, now_millis: u64) -> Result<Vec<ApprovalId>, ApprovalError> {
+        self.approvals
+            .expire_overdue(now_millis)
+            .await
+            .map_err(ApprovalError::Storage)
     }
 
     /// Records a request and suspends the Task.
@@ -251,6 +276,10 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             worktree_head: request.worktree_head,
             snapshot_hash: request.snapshot_hash,
             created_at_millis: request.now_millis,
+            // The deadline is persisted with the approval so it keeps counting across restarts.
+            deadline_at_millis: self
+                .ask_timeout_millis
+                .map(|timeout| request.now_millis.saturating_add(timeout)),
         };
         self.approvals
             .enter_waiting(approval, request.revoked_tokens, request.now_millis)
