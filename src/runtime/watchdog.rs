@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
 use crate::contracts::ports::{
-    TaskRecord, TaskRepository, TaskTransition, TaskTransitionOutcome, WatchdogRepository,
+    ApprovalRepository, TaskRecord, TaskRepository, TaskTransition, TaskTransitionOutcome,
+    WatchdogRepository,
 };
 use crate::domain::task_fsm::is_allowed;
 
@@ -43,6 +44,7 @@ pub struct TaskWatchdog {
     interval: Duration,
     timeout: Duration,
     timeout_sink: Option<Arc<dyn TaskTimeoutSink>>,
+    approvals: Option<Arc<dyn ApprovalRepository>>,
 }
 
 impl std::fmt::Debug for TaskWatchdog {
@@ -66,6 +68,7 @@ impl TaskWatchdog {
             interval,
             timeout,
             timeout_sink: None,
+            approvals: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl TaskWatchdog {
             interval,
             timeout,
             timeout_sink: None,
+            approvals: None,
         }
     }
 
@@ -89,6 +93,12 @@ impl TaskWatchdog {
     /// payloads.
     pub fn with_timeout_sink(mut self, sink: Arc<dyn TaskTimeoutSink>) -> Self {
         self.timeout_sink = Some(sink);
+        self
+    }
+
+    /// Scan persisted approval deadlines even if the agent configuration changed on restart.
+    pub(crate) fn with_approval_expiry(mut self, approvals: Arc<dyn ApprovalRepository>) -> Self {
+        self.approvals = Some(approvals);
         self
     }
 
@@ -132,6 +142,11 @@ impl TaskWatchdog {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or_default();
+        if !shutdown.is_cancelled()
+            && let Some(approvals) = &self.approvals
+        {
+            approvals.expire_overdue(now_millis).await?;
+        }
         let timeout = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
         let cutoff = match timeout {
             0 => u64::MAX,
