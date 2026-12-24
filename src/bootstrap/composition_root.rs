@@ -105,126 +105,279 @@ use crate::runtime::watchdog::TaskWatchdog;
 
 use super::{Config, LlmSettings, SignalSourceSettings, config};
 
-/// The seven compatibility rows describe workers only. This preflight injects no
-/// worker credentials and must not start one to diagnose a failed brain.
+/// Only the declared aliases map to built-in sessions. Never accept a role or a
+/// permission mode supplied as free text by an agent or a workspace plugin.
+struct RunSession {
+    preset: preset::AcpPreset,
+    options: SessionOptions,
+}
+
+impl RunSession {
+    fn compile(spec: &crate::contracts::agent_spec::AgentSpec, role: SessionRole) -> Option<Self> {
+        let Resolution::Resolved(descriptor) =
+            descriptor::resolve(&spec.executor.config.harness, &[])
+        else {
+            return None;
+        };
+        let preset = *preset::PRESETS
+            .iter()
+            .find(|p| p.engine_id == descriptor.id)?;
+        let options = SessionOptions {
+            role,
+            permission_mode: preset.probe_mode(),
+            ..SessionOptions::default()
+        };
+        options.validate().ok()?;
+        Some(Self { preset, options })
+    }
+}
+
+/// A valid, older numeric release is different from a missing pin. Newer,
+/// malformed and unrelated packages cannot satisfy a pin or prove it is too old.
+fn release(value: &str) -> Option<[u64; 3]> {
+    let mut parts = value.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
+            return None;
+        }
+        *number = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+fn installed_bridge(preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
+    let missing = ReadinessReason::BinaryMissing;
+    resolve_executable(preset.command).ok_or(missing)?;
+    let cache = std::env::var_os("npm_config_cache")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(missing)?;
+    cached_bridge(&cache, preset)
+}
+
+fn cached_bridge(cache: &Path, preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
+    let missing = ReadinessReason::BinaryMissing;
+    let (package, version) = preset
+        .args
+        .last()
+        .and_then(|spec| spec.rsplit_once('@'))
+        .ok_or(missing)?;
+    let entries = std::fs::read_dir(cache.join("_npx")).map_err(|_| missing)?;
+    let binary = package.rsplit('/').next().ok_or(missing)?;
+    let mut failure = missing;
+    for entry in entries.flatten() {
+        let modules = entry.path().join("node_modules");
+        let shim = modules.join(".bin").join(binary);
+        if resolve_executable(&shim.to_string_lossy()).is_none() {
+            continue;
+        }
+        let manifest = modules.join(package).join("package.json");
+        let Some(pkg) = std::fs::read(manifest)
+            .ok()
+            .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+        else {
+            continue;
+        };
+        if pkg["name"] != package {
+            continue;
+        }
+        let Some(found) = pkg["version"].as_str() else {
+            continue;
+        };
+        if found == version {
+            return Ok(());
+        }
+        if let (Some(actual), Some(required)) = (release(found), release(version))
+            && actual < required
+        {
+            failure = ReadinessReason::VersionTooLow;
+        }
+    }
+    Err(failure)
+}
+
+/// The declaration-only service never receives test credentials or starts workers.
 fn unverified_harnesses() -> std::collections::BTreeMap<String, ReadinessStatus> {
     descriptor::readiness(&[])
         .into_iter()
         .map(|row| {
-            let installed = row.status == ReadinessStatus::Ready
-                && preset::PRESETS.iter().any(|preset| {
-                    row.harness_id.as_deref() == Some(preset.engine_id) && cached_bridge(preset)
-                });
-            let reason = if installed {
-                ReadinessReason::NeedsAuth
-            } else {
-                ReadinessReason::BinaryMissing
-            };
+            let reason = preset::PRESETS
+                .iter()
+                .find(|p| row.harness_id.as_deref() == Some(p.engine_id))
+                .map(|p| {
+                    installed_bridge(p)
+                        .err()
+                        .unwrap_or(ReadinessReason::NeedsAuth)
+                })
+                .unwrap_or(ReadinessReason::BinaryMissing);
             (row.key, ReadinessStatus::NotReady(reason))
         })
         .collect()
 }
 
-/// A working launcher or a different cached package does not prove the pinned
-/// bridge is installed. Check the package and the platform shim without executing it.
-fn cached_bridge(preset: &preset::AcpPreset) -> bool {
-    let Some(cache) = std::env::var_os("npm_config_cache")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    else {
-        return false;
-    };
-    let Some((package, version)) = preset.args.last().and_then(|spec| spec.rsplit_once('@')) else {
-        return false;
-    };
-    let Ok(entries) = std::fs::read_dir(cache.join("_npx")) else {
-        return false;
-    };
-    let binary = package.rsplit('/').next().unwrap_or_default();
-    entries.flatten().any(|entry| {
-        let modules = entry.path().join("node_modules");
-        let shim = modules.join(".bin").join(binary);
-        let manifest = modules.join(package).join("package.json");
-        resolve_executable(&shim.to_string_lossy()).is_some()
-            && std::fs::read(manifest)
-                .ok()
-                .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
-                .is_some_and(|pkg| pkg["name"] == package && pkg["version"] == version)
-    })
+fn configured_key(preset: &preset::AcpPreset) -> Option<(&'static str, &'static str)> {
+    let (target, source) = preset.run_key()?;
+    std::env::var(source)
+        .ok()
+        .filter(|key| !key.trim().is_empty())?;
+    Some((target, source))
 }
 
-/// Use only pinned, pre-warmed built-ins. Pass an empty working directory and no goal.
-async fn probe_brain(preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
-    let mut options = SessionOptions {
-        role: SessionRole::Brain,
-        permission_mode: preset.probe_mode(),
-        ..SessionOptions::default()
-    };
-    options
-        .validate()
-        .map_err(|_| ReadinessReason::ModeUnsupported)?;
-    if resolve_executable(preset.command).is_none() || !cached_bridge(preset) {
-        return Err(ReadinessReason::BinaryMissing);
+#[derive(Clone, Copy, Debug)]
+enum ProbeFailure {
+    Rejected(ReadinessReason),
+    Transport,
+}
+
+impl From<AgentError> for ProbeFailure {
+    fn from(error: AgentError) -> Self {
+        match error {
+            AgentError::Engine(EngineError::Admission(reason)) => Self::Rejected(reason),
+            _ => Self::Transport,
+        }
     }
-    let workdir = RunDirectory::create().map_err(|_| ReadinessReason::IsolationUnsupported)?;
-    options.workdir = workdir
-        .path()
-        .to_str()
-        .ok_or(ReadinessReason::IsolationUnsupported)?
-        .to_owned();
-    let config = AcpEngineConfig::new(preset.command, workdir.path())
+}
+
+/// Use an empty working directory without the user's goal, prompt or tool mounts.
+/// A worker must authenticate. A credential-free brain handshake can diagnose
+/// configuration and mode failures but cannot by itself admit a run.
+async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
+    let preset = &session.preset;
+    installed_bridge(preset).map_err(ProbeFailure::Rejected)?;
+    let key = configured_key(preset);
+    if session.options.role == SessionRole::Worker && key.is_none() {
+        return Err(ProbeFailure::Rejected(ReadinessReason::NeedsAuth));
+    }
+    let isolation = ProbeFailure::Rejected(ReadinessReason::IsolationUnsupported);
+    let workdir = RunDirectory::create().map_err(|_| isolation)?;
+    let mut options = session.options.clone();
+    options.workdir = workdir.path().to_str().ok_or(isolation)?.to_owned();
+    let mut config = AcpEngineConfig::new(preset.command, workdir.path())
         .args(preset.args.iter().copied())
         .env("npm_config_cache");
-    let engine = AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools))
-        .map_err(|_| ReadinessReason::IsolationUnsupported)?;
-    let session = engine
-        .create_session(options)
-        .await
-        .map_err(|error| match error {
-            AgentError::Engine(EngineError::Admission(reason)) => reason,
-            _ => ReadinessReason::AttestationFailed,
-        })?;
-    session
-        .close()
-        .await
-        .map_err(|_| ReadinessReason::AttestationFailed)
+    if let Some((target, source)) = key {
+        config = config.env_as(target, source);
+    }
+    let engine =
+        AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).map_err(|_| isolation)?;
+    let live = engine.create_session(options).await?;
+    live.close().await?;
+    // With a key configured the driver checks auth/status before handing back a session.
+    Ok(key.is_some())
 }
 
-/// A brain failure is separate from the worker aliases, even for a shared preset.
-/// Only a built-in identifier may be displayed, never untrusted declaration text.
-pub(super) struct RunRefusal {
+/// An approval must reference the exact engine and package used by the real
+/// four-attempt probe. No workspace file or environment switch grants approval.
+struct ConfinementEvidence {
+    engine: &'static str,
+    package: &'static str,
+}
+
+impl RunSession {
+    fn attested(&self, evidence: &[ConfinementEvidence]) -> bool {
+        self.options.role == SessionRole::Brain
+            && evidence.iter().any(|proof| {
+                proof.engine == self.preset.engine_id
+                    && self.preset.args.last() == Some(&proof.package)
+            })
+    }
+}
+
+/// Each alias has one result even when multiple peers share the same bridge.
+/// This function can also be exercised independently on the acceptance host.
+async fn probe_workers(
+    directory: &AgentDirectory,
+    probe: impl AsyncFn(&RunSession) -> Result<bool, ProbeFailure>,
+) -> (Harnesses, Vec<&'static str>) {
+    let mut rows = unverified_harnesses();
+    let mut unavailable = Vec::new();
+    let mut tested = std::collections::BTreeSet::new();
+    for peer in directory.peers.values() {
+        let key = &peer.executor.config.harness;
+        let Some(worker) = RunSession::compile(peer, SessionRole::Worker) else {
+            continue;
+        };
+        if !rows.contains_key(key) || !tested.insert(key) {
+            continue;
+        }
+        let status = match probe(&worker).await {
+            Ok(true) => ReadinessStatus::Ready,
+            Ok(false) => ReadinessStatus::NotReady(ReadinessReason::NeedsAuth),
+            Err(ProbeFailure::Rejected(reason)) => ReadinessStatus::NotReady(reason),
+            Err(ProbeFailure::Transport) => {
+                // No authenticated session was confirmed. Keep the conservative
+                // preflight row and report the transport failure separately.
+                unavailable.push(worker.preset.engine_id);
+                continue;
+            }
+        };
+        rows.insert(key.clone(), status);
+    }
+    (Harnesses::Run(rows), unavailable)
+}
+
+pub(super) enum RunFailure {
+    Brain(&'static str, ReadinessReason),
+    Transport(&'static str),
+    NoWorker,
+}
+
+pub(super) struct RunReport {
     pub info: SessionInfo,
-    pub bridge: &'static str,
-    pub reason: ReadinessReason,
+    pub failure: Option<RunFailure>,
+    pub unavailable: Vec<&'static str>,
 }
 
-/// Fail before opening the service, creating a task or starting a worker. Even a
-/// successful ACP handshake cannot substitute for the version-bound behavioral probe.
-pub(super) fn run_preflight(root: &Path) -> Option<RunRefusal> {
+/// Refuse before opening the service, creating a task or starting a worker.
+/// A bridge acknowledgement never substitutes for version-bound evidence.
+async fn check_run(
+    directory: &AgentDirectory,
+    evidence: &[ConfinementEvidence],
+) -> Result<(Harnesses, Vec<&'static str>), RunFailure> {
+    let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
+        RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
+    )?;
+    let id = brain.preset.engine_id;
+    let authenticated = probe_session(&brain).await.map_err(|reason| match reason {
+        ProbeFailure::Rejected(reason) => RunFailure::Brain(id, reason),
+        ProbeFailure::Transport => RunFailure::Transport(id),
+    })?;
+    if !brain.attested(evidence) {
+        return Err(RunFailure::Brain(id, ReadinessReason::AttestationFailed));
+    }
+    if !authenticated {
+        return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
+    }
+    Ok(probe_workers(directory, probe_session).await)
+}
+
+pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
     let directory = AgentDirectory::load(root).ok()?;
-    let info = Harnesses::Run(unverified_harnesses()).session_info(&directory);
-    let Resolution::Resolved(brain) =
-        descriptor::resolve(&directory.spec.executor.config.harness, &[])
-    else {
-        return Some(RunRefusal {
-            info,
-            bridge: "unresolved",
-            reason: ReadinessReason::BinaryMissing,
-        });
-    };
-    let preset = preset::PRESETS.iter().find(|p| p.engine_id == brain.id)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
-    let reason = runtime
-        .block_on(probe_brain(preset))
-        .err()
-        .unwrap_or(ReadinessReason::AttestationFailed);
-    Some(RunRefusal {
+    // No pinned version has passed the four real probes with durable denial evidence.
+    let (harnesses, unavailable, failure) = match runtime.block_on(check_run(&directory, &[])) {
+        Ok((harnesses, unavailable)) => (harnesses, unavailable, None),
+        Err(reason) => (
+            Harnesses::Run(unverified_harnesses()),
+            Vec::new(),
+            Some(reason),
+        ),
+    };
+    let info = harnesses.session_info(&directory);
+    let failure = failure.or_else(|| {
+        info.spawnable_agents
+            .is_empty()
+            .then_some(RunFailure::NoWorker)
+    });
+    Some(RunReport {
         info,
-        bridge: preset.engine_id,
-        reason,
+        failure,
+        unavailable,
     })
 }
 
@@ -966,7 +1119,12 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = Arc::new(build_orchestration(config, &pool, core_inputs.as_ref()));
+    let orchestration = Arc::new(build_orchestration(
+        config,
+        &pool,
+        core_inputs.as_ref(),
+        None,
+    ));
     let upstream = Arc::new(SystemToolRouter::new(
         orchestration,
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
@@ -1246,17 +1404,26 @@ fn build_orchestration(
     config: &Config,
     pool: &crate::adapters::storage::sqlite::Pool,
     core_inputs: Option<&CoreInputs>,
+    run: Option<(AgentDirectory, Harnesses)>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
     SqliteParentWaitRepository,
     SqliteTaskLedger,
 > {
-    let (agents, root_harness): (Arc<dyn AgentResolver>, String) = match config.agent_dir() {
-        Some(dir) => {
-            let directory = AgentDirectory::load(dir).unwrap_or_else(|error| {
-                panic!("agent directory {} is invalid: {error}", dir.display())
-            });
+    let (directory, harnesses) = match run {
+        Some((directory, snapshot)) => (Some(directory), snapshot),
+        None => (
+            config.agent_dir().map(|dir| {
+                AgentDirectory::load(dir).unwrap_or_else(|error| {
+                    panic!("agent directory {} is invalid: {error}", dir.display())
+                })
+            }),
+            Harnesses::Declarations(unverified_harnesses()),
+        ),
+    };
+    let (agents, root_harness): (Arc<dyn AgentResolver>, String) = match directory {
+        Some(directory) => {
             let harness = directory.spec.executor.config.harness.clone();
             (Arc::new(directory), harness)
         }
@@ -1294,7 +1461,7 @@ fn build_orchestration(
         },
         Arc::new(system_epoch_millis),
     )
-    .with_harnesses(Harnesses::Declarations(unverified_harnesses()));
+    .with_harnesses(harnesses);
     // The operator standing authorization (RFC §2.3) is declared under `[agent_defaults]`.
     // The TTL is converted from seconds to milliseconds because the persisted deadline is
     // compared against the epoch-millisecond clock (RFC §2.4 unit rule).
@@ -1849,6 +2016,136 @@ mod tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
+
+    #[test]
+    fn run_compilation_binds_role_to_position_and_proof_to_the_pin() {
+        let directory =
+            AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
+                .unwrap();
+        let brain = RunSession::compile(&directory.spec, SessionRole::Brain).unwrap();
+        let peer =
+            RunSession::compile(&directory.peers["claude_code"], SessionRole::Worker).unwrap();
+        let worker = RunSession::compile(&directory.peers["codex"], SessionRole::Worker).unwrap();
+        assert_eq!(brain.preset.engine_id, peer.preset.engine_id);
+        assert_eq!(brain.options.role, SessionRole::Brain);
+        assert_eq!(peer.options.role, SessionRole::Worker);
+        assert_eq!(
+            worker.options.permission_mode,
+            crate::contracts::ports::PermissionMode::ReadOnly
+        );
+        let mut proof = [ConfinementEvidence {
+            engine: brain.preset.engine_id,
+            package: brain.preset.args[1],
+        }];
+        assert!(!brain.attested(&[]));
+        assert!(brain.attested(&proof));
+        assert!(!peer.attested(&proof));
+        proof[0].package = "older-version";
+        assert!(!brain.attested(&proof));
+        proof[0].package = brain.preset.args[1];
+        proof[0].engine = worker.preset.engine_id;
+        assert!(!brain.attested(&proof));
+    }
+
+    #[test]
+    fn run_rejects_unusable_versions_and_only_compares_numeric_releases() {
+        assert!(release("2.9.0").unwrap() < release("2.14.1").unwrap());
+        for version in [
+            "",
+            "latest",
+            "2.01.3",
+            "+1.0.0",
+            "1.0",
+            "1.0.0.0",
+            "0.117.1-rc",
+        ] {
+            assert!(release(version).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the two pinned packages and explicitly allowlisted test credentials"]
+    async fn authenticated_worker_readiness_uses_the_dispatch_snapshot() {
+        let directory =
+            AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
+                .unwrap();
+        let (snapshot, unavailable) = probe_workers(&directory, probe_session).await;
+        assert!(unavailable.is_empty());
+        let info = snapshot.session_info(&directory);
+        assert_eq!(info.configured_harnesses.len(), 7);
+        for (key, status) in info.configured_harnesses {
+            assert_eq!(
+                status == ReadinessStatus::Ready,
+                matches!(key.as_str(), "claude-native" | "codex-native"),
+                "{key}: {}",
+                status.as_str()
+            );
+        }
+        assert_eq!(info.spawnable_agents, ["claude_code", "codex"]);
+    }
+
+    #[tokio::test]
+    async fn run_snapshot_survives_a_worker_transport_failure_and_blocks_queueing() {
+        use crate::contracts::errors::StorageError;
+        use crate::contracts::models::{AttemptId, TaskId};
+        use crate::runtime::orchestration::{
+            SendRefusal, SessionSendRequest, ToolExecutionIdentity,
+        };
+        let directory =
+            AgentDirectory::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly"))
+                .unwrap();
+        for failed in [preset::CLAUDE_CODE, preset::CODEX] {
+            let (snapshot, errors) = probe_workers(&directory, async |worker| {
+                assert_eq!(worker.options.role, SessionRole::Worker);
+                if worker.preset.engine_id == failed.engine_id {
+                    Err(ProbeFailure::Transport)
+                } else {
+                    Ok(true)
+                }
+            })
+            .await;
+            assert_eq!(errors, [failed.engine_id]);
+            assert_eq!(snapshot.session_info(&directory).spawnable_agents.len(), 1);
+        }
+        let (none, _) = probe_workers(&directory, async |_| Ok(false)).await;
+        assert!(none.session_info(&directory).spawnable_agents.is_empty());
+        let (snapshot, _) = probe_workers(&directory, async |worker| {
+            if worker.preset.engine_id == preset::CODEX.engine_id {
+                Err(ProbeFailure::Rejected(ReadinessReason::ModeUnsupported))
+            } else {
+                Ok(true)
+            }
+        })
+        .await;
+        let expected = snapshot.session_info(&directory);
+        assert_eq!(expected.spawnable_agents, ["claude_code"]);
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config::new(temp.path());
+        let pool = open(&config.database_path()).await.unwrap();
+        let service = build_orchestration(&config, &pool, None, Some((directory, snapshot)));
+        assert_eq!(service.session_get_info(), expected);
+        let result = service
+            .session_send(
+                &ToolExecutionIdentity {
+                    task_id: TaskId::new("parent"),
+                    root_task_id: TaskId::new("parent"),
+                    attempt_id: AttemptId::new("attempt"),
+                    snapshot_hash: String::new(),
+                },
+                SessionSendRequest {
+                    agent: "codex".into(),
+                    title: "blocked".into(),
+                    message: "blocked".into(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SendRefusal::Storage(StorageError::PreconditionFailed {reason}))
+            if reason == "harness unavailable: mode-unsupported")
+        );
+        pool.close().await;
+    }
 
     /// Isolated fixture Git invocation: no inherited configuration or prompts.
     fn fixture_git(root: &Path, args: &[&str]) {

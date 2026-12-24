@@ -20,6 +20,20 @@ use crate::contracts::harness::ReadinessReason;
 use crate::contracts::ports::{PermissionMode, SessionOptions, SessionRole};
 
 impl AcpPreset {
+    /// Provider bindings follow the resolved engine, never the role or an untrusted alias.
+    /// The two test-machine variables are the only opt-in credentials for declarative runs.
+    pub(crate) fn run_key(&self) -> Option<(&'static str, &'static str)> {
+        match self.engine_id {
+            id if id == preset::CLAUDE_CODE.engine_id => {
+                Some(("ANTHROPIC_API_KEY", "OCTOG_TEST_BRAIN_API_KEY"))
+            }
+            id if id == preset::CODEX.engine_id => {
+                Some(("OPENAI_API_KEY", "OCTOG_TEST_WORKER_API_KEY"))
+            }
+            _ => None,
+        }
+    }
+
     /// Least-privileged mode for a startup probe. No probe needs workspace writes.
     pub(crate) fn probe_mode(&self) -> PermissionMode {
         if self.engine_id == preset::CODEX.engine_id {
@@ -116,6 +130,9 @@ const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// One ACP agent's launch and timing configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpEngineConfig {
+    // The isolation test observes session/new before set_mode can overwrite a user setting.
+    #[cfg(all(test, windows))]
+    pub(super) initial_mode: std::sync::Arc<std::sync::OnceLock<String>>,
     command: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -134,6 +151,8 @@ impl AcpEngineConfig {
     /// Builds a configuration for `command`, with profiles under `data_dir`.
     pub fn new(command: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
+            #[cfg(all(test, windows))]
+            initial_mode: Default::default(),
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -298,6 +317,16 @@ impl AcpEngineConfig {
 
     pub(super) fn is_isolated(&self) -> bool {
         self.isolated
+    }
+
+    /// Credentials never enter protocol messages. Only the isolated child receives the value.
+    pub(super) fn has_provider_key(&self, engine: &str) -> bool {
+        self.isolated
+            && preset::PRESETS
+                .iter()
+                .find(|preset| preset.engine_id == engine)
+                .and_then(AcpPreset::run_key)
+                .is_some_and(|(target, _)| self.env.contains_key(target))
     }
 
     /// Bind safe defaults after routing. The generic transport has no declarative

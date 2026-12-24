@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
+    AuthMethod, AuthState, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
@@ -501,8 +502,8 @@ async fn run_driver(
                 &session_ready,
             )
             .await;
-            if let Err(error) = outcome {
-                warn!(engine = engine_id, error = %error, "acp session ended with an error");
+            if outcome.is_err() {
+                warn!(engine = engine_id, "acp session ended with an error");
             }
             Ok(())
         })
@@ -510,11 +511,15 @@ async fn run_driver(
 
     let mut agent = agent.lock().await;
     if let Err(error) = &result {
-        debug!(engine = engine_id, error = %error, "acp connection ended");
-        // The Session never became usable and nobody has told the caller why. The agent's own
-        // stderr and exit status are the only useful part of this failure, so attach them.
+        debug!(engine = engine_id, "acp connection ended");
+        // Never attach transport details or child stderr to isolated session errors.
         let pending = ready.lock().map(|slot| slot.is_some()).unwrap_or_default();
-        if pending {
+        if pending && state.config.is_isolated() {
+            report_handshake(
+                &ready,
+                Err(startup_failed(engine_id, "bridge disconnected".into())),
+            );
+        } else if pending {
             let early = agent.early_exit_error(engine_id).await;
             report_handshake(
                 &ready,
@@ -546,6 +551,47 @@ async fn require_mode<T, E>(
     }
 }
 
+fn needs_auth() -> AgentError {
+    EngineError::Admission(ReadinessReason::NeedsAuth).into()
+}
+
+/// Only the documented non-interactive method is allowed. Do not fall back to a
+/// terminal or browser login, even if advertised before the API key method.
+fn api_key_request(methods: &[AuthMethod]) -> Result<AuthenticateRequest, AgentError> {
+    methods
+        .iter()
+        .find_map(|method| match method {
+            AuthMethod::Agent(method) if method.id.0.as_ref() == "api-key" => {
+                Some(AuthenticateRequest::new(method.id.clone()))
+            }
+            _ => None,
+        })
+        .ok_or_else(needs_auth)
+}
+
+/// Authentication status describes the bridge's own credential state. It is
+/// neither a provider call nor evidence of behavioral confinement.
+async fn confirm_auth<E, F>(
+    advertised: bool,
+    budget: Duration,
+    send: impl FnOnce(AuthStatusRequest) -> F,
+) -> Result<(), AgentError>
+where
+    F: std::future::Future<Output = Result<AuthStatusResponse, E>>,
+{
+    if !advertised {
+        return Err(needs_auth());
+    }
+    let response = timeout(budget, send(AuthStatusRequest::new()))
+        .await
+        .map_err(|_| needs_auth())?
+        .map_err(|_| needs_auth())?;
+    match response.state {
+        AuthState::Authenticated => Ok(()),
+        _ => Err(needs_auth()),
+    }
+}
+
 /// Performs the handshake and then serves commands until the Session is closed.
 async fn run_session(
     cx: &ConnectionTo<Agent>,
@@ -559,6 +605,7 @@ async fn run_session(
 
     // Assigned on the only `initialize` outcome that does not return early.
     let new_session;
+    let auth_status;
     let initialized = timeout(
         handshake,
         cx.send_request(InitializeRequest::new(
@@ -575,6 +622,16 @@ async fn run_session(
                 Err(AgentError::Timeout {
                     millis: millis(handshake),
                 }),
+            );
+            return Ok(());
+        }
+        Ok(Err(_)) if state.config.is_isolated() => {
+            report_handshake(
+                ready,
+                Err(startup_failed(
+                    engine_id,
+                    "bridge initialization failed".into(),
+                )),
             );
             return Ok(());
         }
@@ -597,6 +654,20 @@ async fn run_session(
         }
         Ok(Ok(response)) => {
             debug!(engine = engine_id, "acp handshake completed");
+            auth_status = response.agent_capabilities.auth.status.is_some();
+            if state.config.has_provider_key(engine_id) && engine_id == preset::CODEX.engine_id {
+                let Ok(request) = api_key_request(&response.auth_methods) else {
+                    report_handshake(ready, Err(needs_auth()));
+                    return Ok(());
+                };
+                if !matches!(
+                    timeout(handshake, cx.send_request(request).block_task()).await,
+                    Ok(Ok(_))
+                ) {
+                    report_handshake(ready, Err(needs_auth()));
+                    return Ok(());
+                }
+            }
             new_session = assembly::session_request(
                 &state.options,
                 &response.agent_capabilities.session_capabilities,
@@ -629,7 +700,16 @@ async fn run_session(
             report_handshake(ready, Err(failure));
             return Ok(());
         }
-        Ok(Ok(response)) => response.session_id.0.to_string(),
+        Ok(Ok(response)) => {
+            #[cfg(all(test, windows))]
+            if let Some(modes) = &response.modes {
+                let _ = state
+                    .config
+                    .initial_mode
+                    .set(modes.current_mode_id.0.to_string());
+            }
+            response.session_id.0.to_string()
+        }
     };
 
     // Bootstrap the driver internally. connect() is awaiting this handshake and
@@ -649,6 +729,15 @@ async fn run_session(
                     };
                     if let Err(error) =
                         require_mode(handshake, cx.send_request(mode).block_task()).await
+                    {
+                        report_handshake(ready, Err(error));
+                        return Ok(());
+                    }
+                    if state.config.has_provider_key(engine_id)
+                        && let Err(error) = confirm_auth(auth_status, handshake, |request| {
+                            cx.send_request(request).block_task()
+                        })
+                        .await
                     {
                         report_handshake(ready, Err(error));
                         return Ok(());
@@ -1038,6 +1127,127 @@ mod tests {
     use agent_client_protocol::v1::schema::{
         PermissionOption, ToolCallUpdate, ToolCallUpdateFields,
     };
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the pinned default-mode Windows bridge in npm_config_cache"]
+    async fn installed_brain_ignores_the_operator_default_mode() {
+        // Use a disposable operator HOME, never a developer's real settings. A disabled
+        // hook alone cannot tell us whether ordinary permissions were imported.
+        let Some(marker) = std::env::var_os("OCTOG_TEST_SETTING_CHILD") else {
+            let home = tempfile::tempdir().unwrap();
+            let settings = home.path().join(".claude");
+            std::fs::create_dir(&settings).unwrap();
+            let file = settings.join("settings.json");
+            let sentinel = br#"{"permissions":{"defaultMode":"plan"}}"#;
+            std::fs::write(&file, sentinel).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("OCTOG_TEST_SETTING_CHILD", home.path().join("verified"))
+                .args([
+                    "--ignored",
+                    "installed_brain_ignores_the_operator_default_mode",
+                ]);
+            for key in [
+                "PATH",
+                "PATHEXT",
+                "SystemRoot",
+                "npm_config_cache",
+                "TEMP",
+                "TMP",
+            ] {
+                child.env(key, std::env::var_os(key).unwrap());
+            }
+            assert!(child.status().unwrap().success());
+            assert!(home.path().join("verified").is_file());
+            assert_eq!(std::fs::read(file).unwrap(), sentinel);
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let preset = preset::CLAUDE_CODE;
+        let config = AcpEngineConfig::new(preset.command, dir.path())
+            .args(preset.args.iter().copied())
+            .env("npm_config_cache")
+            .handshake_timeout(Duration::from_secs(30));
+        let observed = config.initial_mode.clone();
+        let engine = AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).unwrap();
+        let session = engine
+            .create_session(SessionOptions {
+                role: SessionRole::Brain,
+                workdir: dir.path().to_str().unwrap().to_owned(),
+                ..SessionOptions::default()
+            })
+            .await
+            .expect("isolated session");
+        session.close().await.expect("close isolated session");
+        let initial = observed
+            .get()
+            .expect("session/new must report the initial mode");
+        assert!(
+            !initial.is_empty() && initial != "plan",
+            "operator mode was loaded"
+        );
+        std::fs::File::create_new(marker).unwrap();
+    }
+
+    #[test]
+    fn api_key_auth_is_explicit_and_contains_no_credential() {
+        let methods: Vec<AuthMethod> = serde_json::from_value(serde_json::json!([
+            {"id":"chat-gpt", "name":"Browser"},
+            {"id":"api-key", "name":"API key"}
+        ]))
+        .unwrap();
+        assert_eq!(api_key_request(&methods[..1]).unwrap_err(), needs_auth());
+        assert_eq!(
+            serde_json::to_value(api_key_request(&methods).unwrap()).unwrap(),
+            serde_json::json!({"methodId":"api-key"})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_status_requires_advertisement_and_a_positive_result() {
+        let budget = Duration::from_secs(1);
+        let rejected = Err(needs_auth());
+        type Status = Result<AuthStatusResponse, ()>;
+        assert_eq!(
+            confirm_auth(false, budget, |_| -> std::future::Ready<Status> {
+                panic!("unadvertised auth/status was called")
+            })
+            .await,
+            rejected
+        );
+        for state in [
+            AuthState::Unknown,
+            AuthState::Unauthenticated,
+            AuthState::NotRequired,
+        ] {
+            assert_eq!(
+                confirm_auth(true, budget, |_| async {
+                    Ok::<_, ()>(AuthStatusResponse::new(state))
+                })
+                .await,
+                rejected
+            );
+        }
+        assert_eq!(
+            confirm_auth(true, budget, |_| std::future::pending::<Status>()).await,
+            rejected
+        );
+        assert_eq!(
+            confirm_auth(true, budget, |_| async { Err(()) }).await,
+            rejected
+        );
+        assert_eq!(
+            confirm_auth(true, budget, |_| async {
+                Ok::<_, ()>(AuthStatusResponse::new(AuthState::Authenticated))
+            })
+            .await,
+            Ok(())
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn mode_requires_a_positive_acknowledgement() {

@@ -7,7 +7,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use super::composition_root::{ValidationReport, run_preflight, validate_agent_directory};
+use super::composition_root::{
+    RunFailure, ValidationReport, run_preflight, validate_agent_directory,
+};
 
 const USAGE: &str = "Usage: octog agents validate <dir> [--enable-workspace-plugin <path>]...\n       octog run <dir> <goal>";
 const EXIT_USAGE: u8 = 2;
@@ -57,17 +59,26 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
         // Never pass a user goal into an unverified session.
-        drop(goal);
-        if let Some(refusal) = run_preflight(&PathBuf::from(root)) {
+        if let Some(report) = run_preflight(&PathBuf::from(root)) {
             println!(
                 "{}",
-                serde_json::json!({"configured_harnesses": refusal.info.configured_harnesses})
+                serde_json::json!({"configured_harnesses": report.info.configured_harnesses})
             );
-            eprintln!(
-                "Run refused: brain not ready ({}, {})",
-                refusal.bridge,
-                refusal.reason.as_str()
-            );
+            for bridge in report.unavailable {
+                eprintln!("Worker session unavailable ({bridge})");
+            }
+            match report.failure {
+                Some(RunFailure::Brain(bridge, reason)) => eprintln!(
+                    "Run refused: brain not ready ({bridge}, {})",
+                    reason.as_str()
+                ),
+                Some(RunFailure::Transport(bridge)) => {
+                    eprintln!("Run refused: bridge session unavailable ({bridge})")
+                }
+                Some(RunFailure::NoWorker) => eprintln!("Run refused: no selectable worker"),
+                // Even a future attestation cannot authorize an unbound turn.
+                None => eprintln!("Run refused: governed brain turn unavailable"),
+            }
         } else {
             eprintln!("Run refused: cannot initialize the agent directory");
         }

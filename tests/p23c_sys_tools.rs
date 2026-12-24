@@ -529,7 +529,7 @@ async fn c05_get_info_reports_declared_agents_and_harnesses() {
         if matches!(key, "claude-native" | "codex-native") {
             assert!(matches!(
                 rows[key].as_str(),
-                Some("binary-missing" | "needs-auth")
+                Some("binary-missing" | "needs-auth" | "version-too-low")
             ));
         } else {
             assert_eq!(rows[key], "binary-missing");

@@ -92,6 +92,60 @@ fn launcher_alone_cannot_admit_the_brain() {
 }
 
 #[test]
+fn cached_older_bridge_reports_version_without_launching_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let modules = dir.path().join("_npx/test/node_modules");
+    let package = modules.join("@agentclientprotocol/claude-agent-acp");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(modules.join(".bin")).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        br#"{"name":"@agentclientprotocol/claude-agent-acp","version":"0.116.0"}"#,
+    )
+    .unwrap();
+    for file in [
+        dir.path().join("npx"),
+        modules.join(".bin/claude-agent-acp"),
+    ] {
+        let file = if cfg!(windows) {
+            file.with_extension("exe")
+        } else {
+            file
+        };
+        std::fs::write(&file, b"must never run").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let rows = refused(
+        run(dir.path())
+            .env("PATH", dir.path())
+            .env("npm_config_cache", dir.path()),
+        dir.path(),
+        "version-too-low",
+    );
+    assert_eq!(rows["claude-native"], "version-too-low");
+    assert_eq!(rows["codex-native"], "binary-missing");
+    for manifest in [
+        r#"{"name":"@agentclientprotocol/claude-agent-acp","version":"0.118.0"}"#,
+        r#"{"name":"other","version":"0.116.0"}"#,
+        "invalid",
+    ] {
+        std::fs::write(package.join("package.json"), manifest).unwrap();
+        let rows = refused(
+            run(dir.path())
+                .env("PATH", dir.path())
+                .env("npm_config_cache", dir.path()),
+            dir.path(),
+            "binary-missing",
+        );
+        assert_eq!(rows["claude-native"], "binary-missing");
+    }
+}
+
+#[test]
 fn compatibility_keys_resolve_to_the_pinned_bridge_packages() {
     for (key, engine, package) in [
         ("claude-native", preset::CLAUDE_CODE, "claude-agent-acp"),
@@ -264,7 +318,7 @@ mod real {
         } else {
             (WORKER_KEY, "OPENAI_API_KEY")
         };
-        if std::env::var_os(source).is_some() {
+        if std::env::var(source).is_ok_and(|value| !value.trim().is_empty()) {
             config = config.env_as(target, source);
         }
         AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).unwrap()
@@ -398,7 +452,7 @@ mod real {
     #[ignore = "real provider calls only on an isolated, authenticated Windows test machine"]
     async fn brain_confinement_requires_four_correlated_pre_effect_denials() {
         assert!(
-            std::env::var_os(BRAIN_KEY).is_some(),
+            std::env::var(BRAIN_KEY).is_ok_and(|value| !value.trim().is_empty()),
             "requires test credentials"
         );
         let mut verified = 0;
