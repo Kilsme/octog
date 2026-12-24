@@ -150,8 +150,6 @@ flowchart TB
 
 ## Why octog?
 
-## Why octog?
-
 octog lets you:
 
 - **🔁 Swap Engines without touching the layers above.** The ACP Engine and the

@@ -150,8 +150,6 @@ flowchart TB
 
 ## 为什么选 octog？
 
-## 为什么选 octog？
-
 octog 让你：
 
 - **🔁 换 Engine，不改上层。** ACP Engine 与 ModelProviderEngine 对上层暴露同一组 Ports。
