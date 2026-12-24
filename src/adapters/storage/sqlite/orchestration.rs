@@ -21,11 +21,12 @@ use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AuthorizationDecision, AuthorizationOutcome, AuthorizationRefusal, CreateChildOutcome,
     CreateChildRefusal, CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal,
-    DispatchReservation, InboxDelivery, InboxEntry, InboxKind, ParentWait, ParentWaitRepository,
-    ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
-    StandingAuthorizationStore, StopVerdict, StopVerdictReason, SubTaskLineage, SubTaskRepository,
-    TimeoutOutcome, WakeOutcome,
+    DispatchReservation, FencedWrite, InboxDelivery, InboxEntry, InboxKind, ParentWait,
+    ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose,
+    StandingAuthorization, StandingAuthorizationStore, StopVerdict, StopVerdictReason,
+    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
+use crate::contracts::ports::OperationOutcome;
 
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable {
@@ -549,6 +550,123 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .await
         .map_err(map_row)?;
         row.map(dispatch_row).transpose()
+    }
+
+    async fn complete_dispatch(
+        &self,
+        operation_id: &OperationId,
+        fencing_token: u64,
+        outcome: OperationOutcome,
+        timestamp_millis: u64,
+    ) -> Result<FencedWrite, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        let token = i64::try_from(fencing_token).map_err(|_| StorageError::PreconditionFailed {
+            reason: "fencing token exceeds the SQLite integer range".to_string(),
+        })?;
+        // The dispatch row is the token issuer: the write is fenced on (operation, token) in
+        // one conditional statement, so a stale Attempt can never race a newer one through.
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT fencing_token FROM dispatches WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if current != Some(token) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(FencedWrite::Rejected);
+        }
+        let updated = sqlx::query(
+            "UPDATE operations SET status = ?, completed_at = ?
+             WHERE id = ? AND status = 'Executing'",
+        )
+        .bind(outcome.as_str())
+        .bind(now)
+        .bind(operation_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if updated != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(FencedWrite::Rejected);
+        }
+        let parent = sqlx::query_scalar::<_, String>(
+            "SELECT parent_task_id FROM dispatches WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let payload = serde_json::json!({
+            "operation_id": operation_id.as_str(),
+            "status": outcome.as_str(),
+            "fencing_token": fencing_token,
+        })
+        .to_string();
+        write_event(
+            &mut tx,
+            &TaskId::new(parent),
+            "dispatch_finished",
+            &payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(FencedWrite::Committed)
+    }
+
+    async fn record_worker_evidence(
+        &self,
+        operation_id: &OperationId,
+        fencing_token: u64,
+        evidence: ProcessEvidence,
+    ) -> Result<FencedWrite, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let token = i64::try_from(fencing_token).map_err(|_| StorageError::PreconditionFailed {
+            reason: "fencing token exceeds the SQLite integer range".to_string(),
+        })?;
+        // Same fence as `complete_dispatch`: the dispatch row issues the token, and the
+        // operation must still be Executing. An Unknown operation (restart reconciliation)
+        // never accepts evidence, so a late worker cannot overwrite the recovery picture.
+        let child_task_id = sqlx::query_scalar::<_, String>(
+            "SELECT d.child_task_id FROM dispatches d
+             JOIN operations o ON o.id = d.operation_id
+             WHERE d.operation_id = ? AND d.fencing_token = ? AND o.status = 'Executing'",
+        )
+        .bind(operation_id.as_str())
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some(child_task_id) = child_task_id else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(FencedWrite::Rejected);
+        };
+        let now = millis(evidence.recorded_at_millis, "recorded_at_millis")?;
+        sqlx::query(
+            "INSERT INTO child_processes
+             (child_task_id, operation_id, pid, process_start, tree_snapshot, recorded_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(child_task_id) DO UPDATE SET
+                operation_id = excluded.operation_id,
+                pid = excluded.pid,
+                process_start = excluded.process_start,
+                tree_snapshot = excluded.tree_snapshot,
+                recorded_at_millis = excluded.recorded_at_millis",
+        )
+        .bind(&child_task_id)
+        .bind(operation_id.as_str())
+        .bind(i64::from(evidence.pid))
+        .bind(&evidence.process_start)
+        .bind(&evidence.tree_snapshot)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(FencedWrite::Committed)
     }
 }
 
@@ -1213,39 +1331,6 @@ impl std::fmt::Debug for SqliteProcessStopEvidence {
 
 #[async_trait]
 impl ProcessStopEvidence for SqliteProcessStopEvidence {
-    async fn record(
-        &self,
-        child_task_id: TaskId,
-        evidence: ProcessEvidence,
-    ) -> Result<(), StorageError> {
-        let mut tx = begin_immediate(&self.pool).await?;
-        let now = millis(evidence.recorded_at_millis, "recorded_at_millis")?;
-        let inserted = sqlx::query(
-            "INSERT INTO child_processes
-             (child_task_id, operation_id, pid, process_start, tree_snapshot, recorded_at_millis)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(child_task_id) DO UPDATE SET
-                operation_id = excluded.operation_id,
-                pid = excluded.pid,
-                process_start = excluded.process_start,
-                tree_snapshot = excluded.tree_snapshot,
-                recorded_at_millis = excluded.recorded_at_millis",
-        )
-        .bind(child_task_id.as_str())
-        .bind(evidence.operation_id.as_str())
-        .bind(i64::from(evidence.pid))
-        .bind(&evidence.process_start)
-        .bind(&evidence.tree_snapshot)
-        .bind(now)
-        .execute(&mut *tx)
-        .await;
-        if let Err(error) = inserted {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(map_row(error));
-        }
-        tx.commit().await.map_err(unavailable)
-    }
-
     async fn evidence(
         &self,
         child_task_id: &TaskId,
@@ -1312,5 +1397,116 @@ impl ProcessStopEvidence for SqliteProcessStopEvidence {
             }
         }
         Ok(StopVerdictReason::TreeGone)
+    }
+}
+
+/// Production process probe for local workers (C-18, Linux).
+///
+/// Liveness is `kill(pid, 0)` through `rustix` (an allowed dependency); the process start time
+/// is field 22 of `/proc/<pid>/stat` (clock ticks since boot), read with plain `std`. A PID
+/// that is alive but was started at a different tick than recorded was reused by an unrelated
+/// process and does not count as the worker.
+///
+/// Windows: no allowed dependency exposes process creation time, so this probe reports every
+/// alive PID as `alive` (the conservative verdict: never claims a stop it cannot prove). The
+/// PID-reuse discrimination is therefore Linux-only until a Windows source is approved.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalProcessProbe;
+
+impl LocalProcessProbe {
+    /// Builds a boxed probe suitable for [`SqliteProcessStopEvidence::new`].
+    pub fn boxed() -> ProcessProbe {
+        Arc::new(|pid: u32, start: String| Box::pin(async move { Ok(!Self::is_gone(pid, &start)) }))
+    }
+
+    /// Whether the recorded `(pid, start)` pair is confirmed gone.
+    ///
+    /// Faults never come from this probe: a PID that cannot be examined counts as alive,
+    /// so the verdict is `Alive` rather than `ProbeFault`.
+    pub fn is_gone(pid: u32, recorded_start: &str) -> bool {
+        if !process_is_running(pid) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A live process whose start time differs from the recorded one is a reused
+            // PID: the worker itself is gone. An unreadable stat is not proof of anything.
+            match process_start(pid) {
+                Some(start) => start != recorded_start,
+                None => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No allowed dependency exposes process creation time here, so a reused PID
+            // cannot be told apart: the conservative verdict keeps the worker alive.
+            let _ = recorded_start;
+            false
+        }
+    }
+}
+
+/// `kill(pid, 0)`: ESRCH means no such process; success or EPERM means it exists.
+#[cfg(unix)]
+fn process_is_running(pid: u32) -> bool {
+    let raw = i32::try_from(pid).unwrap_or(i32::MAX);
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+/// `tasklist` is the only std-only Windows way to ask about another process. Fail-closed: a
+/// failed query keeps the process alive (never claims a stop it cannot prove).
+#[cfg(windows)]
+fn process_is_running(pid: u32) -> bool {
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        return true;
+    };
+    let mut command = std::process::Command::new(
+        std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join("tasklist.exe"),
+    );
+    command
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .env_clear();
+    for name in [
+        "SystemRoot",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    match command.output() {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split(',').nth(1))
+            .any(|field| field.trim_matches('"') == pid.to_string()),
+        _ => true,
+    }
+}
+
+/// Reads the start time of the current process in the probe's format, for adapters that record
+/// evidence at spawn. Returns `None` when the platform cannot provide it.
+#[allow(unused_variables)]
+pub fn process_start(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(19).map(str::to_string)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }

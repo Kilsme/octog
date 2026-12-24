@@ -131,11 +131,17 @@ async fn c18_stop_evidence_verdict_mapping() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "child-c18", "running").await;
     seed_attempt(&pool, "child-c18", "att-c18", false).await;
-    sqlx::query("INSERT INTO operations (id, task_id, status, args_hash, created_at, attempt_id) VALUES ('op', 'child-c18', 'executing', 'hash', 0, 'att-c18')")
+    sqlx::query("INSERT INTO operations (id, task_id, status, args_hash, created_at, attempt_id) VALUES ('op', 'child-c18', 'Executing', 'hash', 0, 'att-c18')")
         .execute(&pool)
         .await
         .expect("seed operation");
+    sqlx::query("INSERT INTO dispatches (operation_id, parent_task_id, parent_attempt_id, child_task_id, session_id, engine_id, fencing_token, seq, created_at_millis) VALUES ('op', 'child-c18', 'att-c18', 'child-c18', 's', 'acp:pi', 1, 1, 0)")
+        .execute(&pool)
+        .await
+        .expect("seed dispatch");
     let evidence_store = SqliteProcessStopEvidence::new(pool.clone(), probe(&[]));
+    let op = OperationId::new("op");
+    let repo = SqliteSubTaskRepository::new(pool.clone());
     let child = TaskId::new("child-c18");
 
     // No recorded spawn: nothing was started, so nothing can be alive.
@@ -149,8 +155,7 @@ async fn c18_stop_evidence_verdict_mapping() {
     );
 
     // Root gone, descendant gone: whole tree confirmed.
-    evidence_store
-        .record(child.clone(), evidence("op", 10, "root-start", "[]"))
+    repo.record_worker_evidence(&op, 1, evidence("op", 10, "root-start", "[]"))
         .await
         .expect("record root");
     assert_eq!(
@@ -161,13 +166,13 @@ async fn c18_stop_evidence_verdict_mapping() {
     // A descendant alive with its recorded identity: first alive PID is reported.
     let alive =
         SqliteProcessStopEvidence::new(pool.clone(), probe(&[("op", 11, "descendant-start")]));
-    evidence_store
-        .record(
-            child.clone(),
-            evidence("op", 10, "root-start", "[[11,\"descendant-start\"]]"),
-        )
-        .await
-        .expect("record tree");
+    repo.record_worker_evidence(
+        &op,
+        1,
+        evidence("op", 10, "root-start", "[[11,\"descendant-start\"]]"),
+    )
+    .await
+    .expect("record tree");
     assert_eq!(
         alive.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TrackedProcessAlive { pid: 11 }
@@ -175,8 +180,7 @@ async fn c18_stop_evidence_verdict_mapping() {
     assert_eq!(alive.is_stopped(&child).await.unwrap(), StopVerdict::Alive);
 
     // Empty recorded identity: the worker died before its handle was recorded.
-    evidence_store
-        .record(child.clone(), evidence("op", 10, "", "[]"))
+    repo.record_worker_evidence(&op, 1, evidence("op", 10, "", "[]"))
         .await
         .expect("record empty identity");
     assert_eq!(
@@ -190,8 +194,7 @@ async fn c18_stop_evidence_verdict_mapping() {
 
     // Probe fault: the tree state is unknown and never confirmed.
     let fault = SqliteProcessStopEvidence::new(pool.clone(), faulting_probe());
-    evidence_store
-        .record(child.clone(), evidence("op", 10, "root-start", "[]"))
+    repo.record_worker_evidence(&op, 1, evidence("op", 10, "root-start", "[]"))
         .await
         .expect("record fault");
     assert_eq!(
