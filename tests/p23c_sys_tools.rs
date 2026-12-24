@@ -376,13 +376,17 @@ fn agent_directory() -> (tempfile::TempDir, String) {
     std::fs::write(dir.path().join("config.yaml"), ROOT_YAML).expect("root yaml");
     std::fs::write(root.join("worker/config.yaml"), WORKER_YAML).expect("worker yaml");
     let toml = format!(
-        "[agent_defaults]\nagent_dir = \"{}\"\n",
+        "[agent_defaults]\nagent_dir = \"{}\"\n\
+         standing_authorization_purpose = \"implement\"\n\
+         standing_authorization_tools = [\"sys_session_send\", \"sys_session_create\"]\n\
+         standing_authorization_ttl_secs = 3600\n",
         dir.path().display().to_string().replace('\\', "/")
     );
     (dir, toml)
 }
 
 async fn runtime_with_agents(tools: &[&str]) -> (Runtime, tempfile::TempDir) {
+    // The directory guard must outlive the composition build: it holds the agent files.
     let (agents, toml) = agent_directory();
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config = Config::new(temp.path())
@@ -644,4 +648,136 @@ async fn c23_write_class_shell_is_denied_under_read_only_purpose() {
     .await
     .unwrap();
     assert_eq!(rows, 0, "the denied command never ran");
+}
+
+/// C-23: a child spawned by a read-only child is denied at the octog boundary. The `review`
+/// child inherits its parent's grant? No: its dispatch is decided against the caller's own
+/// purpose (`review`), so it can never start an `implement` child. Nothing is created.
+#[tokio::test]
+async fn c23_read_only_child_cannot_spawn_an_implement_child() {
+    let (rt, _agents) =
+        runtime_with_agents(&[tool_names::SESSION_SEND, tool_names::SESSION_GET_HISTORY]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let sent = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "worker", "title": "reviewer", "message": "m" }),
+    )
+    .await;
+    assert!(sent.ok, "the implement parent may dispatch");
+    let reviewer = body(&sent)["child_task_id"].as_str().unwrap().to_string();
+    // The child runs as a reviewer: `review` is read-only.
+    sqlx::query("UPDATE subtasks SET purpose = 'review' WHERE task_id = ?")
+        .bind(&reviewer)
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET status = 'running' WHERE id = ?")
+        .bind(&reviewer)
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('session-r1', 0)")
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+         VALUES ('r1', ?, 'session-r1', 'test', 0)",
+    )
+    .bind(&reviewer)
+    .execute(&rt.pool)
+    .await
+    .unwrap();
+
+    let grandchild = call(
+        &rt,
+        &reviewer,
+        "r1",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "worker", "title": "impl", "message": "m" }),
+    )
+    .await;
+    assert!(
+        !grandchild.ok,
+        "a read-only child cannot spawn an implement child"
+    );
+    let children: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM subtasks WHERE parent_task_id = ?")
+            .bind(&reviewer)
+            .fetch_one(&rt.pool)
+            .await
+            .unwrap();
+    assert_eq!(children, 0, "a denied dispatch creates nothing");
+}
+
+/// Without a declared operator standing authorization nothing may dispatch: fail-closed,
+/// with no grant row, no child and no quota consumed.
+#[tokio::test]
+async fn c11_no_operator_grant_means_no_dispatch() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    // The directory guard must outlive the composition build: it holds the agent files.
+    let (agent_dir_guard, toml) = agent_directory();
+    // Strip the authorization keys: the directory is declared, the grant is not.
+    let toml: String = toml
+        .lines()
+        .filter(|line| !line.contains("standing_authorization"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config = Config::new(temp.path())
+        .with_signal_sources_toml(&toml)
+        .expect("config");
+    assert!(config.standing_authorization().is_none());
+    let governance =
+        ToolGovernance::new().with_policy(NamedPolicy::new("test", [tool_names::SESSION_SEND]));
+    let (composition, _publisher) = build_persistent_with_governance(&config, governance)
+        .await
+        .expect("composition");
+    let tools: Executor = composition.tool_executor().expect("tool executor").clone();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        config
+            .database_path()
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    ))
+    .await
+    .expect("pool");
+    let rt = Runtime {
+        _temp: temp,
+        pool: pool.clone(),
+        tasks: Arc::new(
+            octog::adapters::storage::sqlite::ledger::SqliteTaskLedger::new(pool.clone()),
+        ),
+        tools,
+    };
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let outcome = with_tool_scope(
+        scope("parent", "a1"),
+        rt.tools.execute(&ToolCallRequest {
+            call_id: "call".to_string(),
+            normalized_name: tool_names::SESSION_SEND.to_string(),
+            arguments_json: r#"{ "agent": "worker", "title": "t", "message": "m" }"#.to_string(),
+        }),
+    )
+    .await
+    .expect("the governed path returns an outcome");
+    assert!(!outcome.ok, "no dispatch without an operator grant");
+    let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM standing_authorizations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let children: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let used: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(used), 0) FROM dispatch_quota")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((grants, children, used), (0, 0, 0));
+    drop(agent_dir_guard);
 }

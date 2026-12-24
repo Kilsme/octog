@@ -45,7 +45,7 @@ use crate::adapters::storage::sqlite::notices::SqliteNoticeRepository;
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::orchestration::{
     LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
-    SqliteSubTaskRepository,
+    SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
 };
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
@@ -78,7 +78,9 @@ use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
-use crate::runtime::orchestration::{SubTaskOrchestrator, SystemToolRouter, register_sys_tools};
+use crate::runtime::orchestration::{
+    OperatorGrant, OrchestrationPorts, SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
+};
 use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory,
 };
@@ -1070,24 +1072,51 @@ fn build_orchestration(
     SqliteParentWaitRepository,
     SqliteTaskLedger,
 > {
-    let agents: Arc<dyn AgentResolver> = match config.agent_dir() {
-        Some(dir) => Arc::new(AgentDirectory::load(dir).unwrap_or_else(|error| {
-            panic!("agent directory {} is invalid: {error}", dir.display())
-        })),
-        None => Arc::new(NoAgents),
+    let (agents, root_harness): (Arc<dyn AgentResolver>, String) = match config.agent_dir() {
+        Some(dir) => {
+            let directory = AgentDirectory::load(dir).unwrap_or_else(|error| {
+                panic!("agent directory {} is invalid: {error}", dir.display())
+            });
+            let harness = directory.spec.executor.config.harness.clone();
+            (Arc::new(directory), harness)
+        }
+        None => (Arc::new(NoAgents), String::new()),
     };
-    SubTaskOrchestrator::new(
+    let mut orchestrator = SubTaskOrchestrator::new(
         Arc::new(SqliteSubTaskRepository::new(pool.clone())),
         Arc::new(SqliteAgentInbox::new(pool.clone())),
         Arc::new(SqliteParentWaitRepository::new(pool.clone())),
         Arc::new(SqliteTaskLedger::new(pool.clone())),
-        agents,
-        Arc::new(SqliteProcessStopEvidence::new(
-            pool.clone(),
-            LocalProcessProbe::boxed(),
-        )),
+        OrchestrationPorts {
+            agents,
+            stops: Arc::new(SqliteProcessStopEvidence::new(
+                pool.clone(),
+                LocalProcessProbe::boxed(),
+            )),
+            auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
+        },
         Arc::new(system_epoch_millis),
-    )
+    );
+    // The operator standing authorization (RFC §2.3) is declared under `[agent_defaults]`.
+    // The TTL is converted from seconds to milliseconds because the persisted deadline is
+    // compared against the epoch-millisecond clock (RFC §2.4 unit rule).
+    if let Some(grant) = config.standing_authorization() {
+        let purpose = crate::contracts::orchestration::Purpose::parse(&grant.purpose)
+            .unwrap_or_else(|| {
+                panic!(
+                    "invalid standing_authorization_purpose `{}`: expected one of implement, review, explore, search",
+                    grant.purpose
+                )
+            });
+        orchestrator = orchestrator.with_operator_grant(OperatorGrant {
+            principal: "operator".to_string(),
+            harness_id: root_harness,
+            purpose,
+            tool_set: serde_json::to_string(&grant.tools).expect("tool names serialize"),
+            ttl_millis: grant.ttl_secs.saturating_mul(1000),
+        });
+    }
+    orchestrator
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.

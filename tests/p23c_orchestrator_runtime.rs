@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use octog::adapters::storage::sqlite::orchestration::{
     SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
-    SqliteSubTaskRepository,
+    SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::agent_spec::{
@@ -19,6 +19,7 @@ use octog::contracts::agent_spec::{
 };
 use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
 use octog::contracts::orchestration::AgentResolver;
+use octog::contracts::orchestration::{Purpose, StandingAuthorization};
 use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
 use octog::kernel::policy_scope::ToolExecutionScope;
 use octog::kernel::policy_scope::with_tool_scope;
@@ -68,6 +69,7 @@ struct Harness {
     _temp: tempfile::TempDir,
     pool: sqlx::SqlitePool,
     tasks: Arc<SqliteTaskLedger>,
+    authorizations: Arc<SqliteStandingAuthorizationStore>,
     orchestrator: Arc<
         SubTaskOrchestrator<
             SqliteSubTaskRepository,
@@ -98,11 +100,14 @@ async fn harness(quota: u32) -> Harness {
             Arc::new(SqliteAgentInbox::new(pool.clone())),
             Arc::new(SqliteParentWaitRepository::new(pool.clone())),
             tasks.clone(),
-            agents,
-            Arc::new(SqliteProcessStopEvidence::new(
-                pool.clone(),
-                Arc::new(|_pid, _start| Box::pin(async { Ok(false) })),
-            )),
+            octog::runtime::orchestration::OrchestrationPorts {
+                agents,
+                stops: Arc::new(SqliteProcessStopEvidence::new(
+                    pool.clone(),
+                    Arc::new(|_pid, _start| Box::pin(async { Ok(false) })),
+                )),
+                auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
+            },
             clock,
         )
         .with_quota_limit(quota),
@@ -111,8 +116,26 @@ async fn harness(quota: u32) -> Harness {
         _temp: temp,
         pool: pool.clone(),
         tasks,
+        authorizations: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
         orchestrator,
     }
+}
+
+/// Binds the operator grant every test parent runs under: both dispatch tools.
+async fn authorize(h: &Harness, task: &str, attempt: &str, purpose: Purpose) {
+    use octog::contracts::orchestration::StandingAuthorizationStore;
+    h.authorizations
+        .bind(StandingAuthorization {
+            task_id: TaskId::new(task),
+            attempt_id: AttemptId::new(attempt),
+            principal: "operator".to_string(),
+            harness_id: "acp:claude".to_string(),
+            purpose,
+            tool_set: r#"["sys_session_send","sys_session_create"]"#.to_string(),
+            expires_at_millis: 10_000,
+        })
+        .await
+        .expect("bind grant");
 }
 
 async fn seed(h: &Harness, id: &str, status: TaskStatus, attempt: &str) {
@@ -185,6 +208,7 @@ async fn status(h: &Harness, id: &str) -> TaskStatus {
 async fn c03_session_send_enforces_the_quota_through_the_tool_path() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     for index in 1..=6 {
         let outcome = call(
             &h,
@@ -249,6 +273,7 @@ fn orchestrator_subtasks(
 async fn unknown_agents_are_denied_and_declared_peers_are_addressable() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     let ghost = call(
         &h,
         "parent",
@@ -304,6 +329,7 @@ async fn unknown_agents_are_denied_and_declared_peers_are_addressable() {
 async fn c05_child_failure_wakes_the_parked_parent_once() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     call(
         &h,
         "parent",
@@ -353,6 +379,7 @@ async fn c05_child_failure_wakes_the_parked_parent_once() {
 async fn c05_partial_completion_stays_parked_and_the_last_one_wakes() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     for title in ["a", "b"] {
         call(
             &h,
@@ -396,6 +423,7 @@ async fn c05_partial_completion_stays_parked_and_the_last_one_wakes() {
 async fn c05_child_needs_human_check_does_not_wake_the_parent() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     call(
         &h,
         "parent",
@@ -423,6 +451,7 @@ async fn c05_child_needs_human_check_does_not_wake_the_parent() {
 async fn c12_read_inbox_consumes_entries_once() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     call(
         &h,
         "parent",
@@ -482,6 +511,7 @@ async fn c12_read_inbox_consumes_entries_once() {
 async fn calls_without_a_durable_scope_fail_closed() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     let refused = h
         .orchestrator
         .execute(&ToolCallRequest {
@@ -507,6 +537,7 @@ fn identity(task: &str, attempt: &str) -> octog::runtime::orchestration::ToolExe
 async fn park_parent_without_pending_children_is_a_no_op() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
+    authorize(&h, "parent", "att", Purpose::Implement).await;
     assert!(
         !h.orchestrator
             .park_parent(&identity("parent", "att"))

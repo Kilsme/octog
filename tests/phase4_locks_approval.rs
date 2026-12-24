@@ -246,6 +246,7 @@ async fn a09_approved_tasks_return_to_the_scheduler_queue() {
             worktree_head: "head".to_string(),
             snapshot_hash: "snapshot-hash".to_string(),
             created_at_millis: 1,
+            deadline_at_millis: None,
         })
         .await
         .expect("create approval");
@@ -289,6 +290,7 @@ async fn a07_ask_human_commits_task_approval_revocation_locks_event_and_outbox_a
                 worktree_head: "head".to_string(),
                 snapshot_hash: "snapshot-hash".to_string(),
                 created_at_millis: 2,
+                deadline_at_millis: None,
             },
             vec![
                 "octog_scoped_0000000000000000000000000000000000000000000000000000000000000000"
@@ -366,6 +368,7 @@ async fn a08_duplicate_approval_rolls_back_the_whole_ask_human_transaction() {
         worktree_head: "head".to_string(),
         snapshot_hash: "snapshot-hash".to_string(),
         created_at_millis: 2,
+        deadline_at_millis: None,
     };
     approvals
         .enter_waiting(record.clone(), Vec::new(), 2)

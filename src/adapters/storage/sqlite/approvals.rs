@@ -41,8 +41,8 @@ impl ApprovalRepository for SqliteApprovalRepository {
         let mut tx = begin_immediate(&self.pool).await?;
         sqlx::query(
             "INSERT INTO approvals
-             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at, deadline_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(approval.approval_id.as_str())
         .bind(approval.task_id.as_str())
@@ -51,6 +51,7 @@ impl ApprovalRepository for SqliteApprovalRepository {
         .bind(&approval.worktree_head)
         .bind(&approval.snapshot_hash)
         .bind(approval.created_at_millis as i64)
+        .bind(approval.deadline_at_millis.map(|value| value as i64))
         .execute(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;
@@ -99,8 +100,8 @@ impl ApprovalRepository for SqliteApprovalRepository {
         }
         sqlx::query(
             "INSERT INTO approvals
-             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at, deadline_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(approval.approval_id.as_str())
         .bind(task_id)
@@ -109,6 +110,7 @@ impl ApprovalRepository for SqliteApprovalRepository {
         .bind(&approval.worktree_head)
         .bind(&approval.snapshot_hash)
         .bind(approval.created_at_millis as i64)
+        .bind(approval.deadline_at_millis.map(|value| value as i64))
         .execute(&mut *tx)
         .await
         .map_err(busy_as_conflict)?;
@@ -204,8 +206,20 @@ impl ApprovalRepository for SqliteApprovalRepository {
     }
 
     async fn get(&self, approval_id: &ApprovalId) -> Result<ApprovalRecord, ApprovalError> {
-        sqlx::query_as::<_, (String, String, String, String, String, String, i64)>(
-            "SELECT id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at
+        sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                i64,
+                Option<i64>,
+            ),
+        >(
+            "SELECT id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at, deadline_at
              FROM approvals WHERE id = ?",
         )
         .bind(approval_id.as_str())
@@ -213,7 +227,16 @@ impl ApprovalRepository for SqliteApprovalRepository {
         .await
         .map_err(|error| storage_to_approval(busy_as_conflict(error), approval_id))?
         .map(
-            |(id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at)| {
+            |(
+                id,
+                task_id,
+                attempt_id,
+                status,
+                worktree_head,
+                snapshot_hash,
+                created_at,
+                deadline_at,
+            )| {
                 ApprovalRecord {
                     approval_id: ApprovalId::new(id),
                     task_id: TaskId::new(task_id),
@@ -222,12 +245,86 @@ impl ApprovalRepository for SqliteApprovalRepository {
                     worktree_head,
                     snapshot_hash,
                     created_at_millis: created_at as u64,
+                    deadline_at_millis: deadline_at.map(|value| value as u64),
                 }
             },
         )
         .ok_or_else(|| ApprovalError::NotFound {
             approval_id: approval_id.to_string(),
         })
+    }
+
+    async fn expire_overdue(&self, now_millis: u64) -> Result<Vec<ApprovalId>, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        // Compare-and-set on `status` inside the transaction: a wait whose deadline passed
+        // moves to NeedsHumanCheck; a wait already decided or resumed is not touched. The
+        // deadline is the persisted one, so a restart never resets it (RFC §2.4).
+        let overdue = sqlx::query_as::<_, (String, String)>(
+            "SELECT a.id, a.task_id FROM approvals a
+             JOIN tasks t ON t.id = a.task_id
+             WHERE a.status = 'requested' AND t.status = ? AND a.deadline_at IS NOT NULL
+               AND a.deadline_at <= ?
+             ORDER BY a.id",
+        )
+        .bind(TaskStatus::WaitingApproval.as_str())
+        .bind(now_millis as i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        let mut expired = Vec::with_capacity(overdue.len());
+        for (approval_id, task_id) in overdue {
+            let approval_id = ApprovalId::new(approval_id);
+            let task_id = TaskId::new(task_id);
+            let moved = sqlx::query(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+            )
+            .bind(TaskStatus::NeedsHumanCheck.as_str())
+            .bind(now_millis as i64)
+            .bind(task_id.as_str())
+            .bind(TaskStatus::WaitingApproval.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?
+            .rows_affected();
+            if moved != 1 {
+                // Resumed or decided concurrently: its wait is over, so the deadline no
+                // longer applies and nothing is written for it.
+                continue;
+            }
+            sqlx::query(
+                "UPDATE approvals SET status = 'expired' WHERE id = ? AND status = 'requested'",
+            )
+            .bind(approval_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            let event_seq: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
+            )
+            .bind(task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            let payload = format!(
+                r#"{{"approval_id":"{}","reason":"ask_timeout"}}"#,
+                approval_id.as_str()
+            );
+            sqlx::query(
+                "INSERT INTO task_events (task_id, seq, kind, payload, created_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(task_id.as_str())
+            .bind(event_seq)
+            .bind("approval_expired")
+            .bind(&payload)
+            .bind(now_millis as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            expired.push(approval_id);
+        }
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(expired)
     }
 }
 
@@ -273,6 +370,7 @@ mod tests {
             worktree_head: "head".to_string(),
             snapshot_hash: "snapshot".to_string(),
             created_at_millis: 42,
+            deadline_at_millis: None,
         }
     }
 

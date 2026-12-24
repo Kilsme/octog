@@ -84,6 +84,7 @@ pub struct Config {
     evolution: Option<EvolutionSettings>,
     workspace_plugin_paths: Vec<PathBuf>,
     agent_dir: Option<PathBuf>,
+    standing_authorization: Option<StandingAuthorizationSettings>,
 }
 
 /// Plain settings of one `[[signal_sources]]` entry; concrete adapters are built only by the
@@ -234,6 +235,7 @@ impl Config {
             evolution: None,
             workspace_plugin_paths: Vec::new(),
             agent_dir: None,
+            standing_authorization: None,
         }
     }
 
@@ -267,6 +269,7 @@ impl Config {
         self.evolution = evolution_from_toml(input)?;
         self.workspace_plugin_paths = agent_defaults_from_toml(input)?;
         self.agent_dir = agent_dir_from_toml(input)?;
+        self.standing_authorization = standing_authorization_from_toml(input)?;
         self.signal_sources = signal_sources_from_toml(input)?;
         self.notification_policy = notification_policy_from_toml(input)?;
         self.resolve_evolution_paths()?;
@@ -352,6 +355,8 @@ impl Config {
         let workspace_plugin_paths =
             agent_defaults_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let agent_dir = agent_dir_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
+        let standing_authorization =
+            standing_authorization_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let (signal_sources, notification_policy) =
             signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
@@ -428,6 +433,7 @@ impl Config {
             evolution,
             workspace_plugin_paths,
             agent_dir,
+            standing_authorization,
         };
         config.resolve_evolution_paths()?;
         Ok(config)
@@ -449,6 +455,12 @@ impl Config {
     /// directory is declared: the tools stay registered but refuse every spawn.
     pub fn agent_dir(&self) -> Option<&Path> {
         self.agent_dir.as_deref()
+    }
+
+    /// Operator standing authorization declared under `[agent_defaults]` (RFC 0006 §2.3).
+    /// `None` when it is not declared: no `sys_session_*` dispatch is allowed.
+    pub fn standing_authorization(&self) -> Option<&StandingAuthorizationSettings> {
+        self.standing_authorization.as_ref()
     }
 
     /// SQLite database path: `${data_dir}/octog.db`.
@@ -910,12 +922,13 @@ pub fn agent_defaults_from_toml(input: &str) -> Result<Vec<PathBuf>, ConfigError
         let Some((key, value)) = line.split_once('=') else {
             return Err(agent_defaults_error("entry", "expected field = value"));
         };
-        // `agent_dir` is parsed by `agent_dir_from_toml`; it is accepted here so the table
-        // tolerates both keys.
-        if key.trim() == "agent_dir" {
+        // `agent_dir` and the `standing_authorization_*` keys are parsed by their own
+        // parsers; they are accepted here so the table tolerates every declared key.
+        let key = key.trim();
+        if key == "agent_dir" || key.starts_with("standing_authorization_") {
             continue;
         }
-        if key.trim() != "workspace_plugin_paths" {
+        if key != "workspace_plugin_paths" {
             return Err(agent_defaults_error("field", "unknown field"));
         }
         if paths.is_some() {
@@ -1004,6 +1017,117 @@ pub fn agent_dir_from_toml(input: &str) -> Result<Option<PathBuf>, ConfigError> 
     Ok(agent_dir)
 }
 
+/// The operator standing authorization declared under `[agent_defaults]` (RFC 0006 §1.3, §2.3).
+///
+/// Declared as three flat keys that must appear together: `standing_authorization_purpose`
+/// (`implement` / `review` / `explore` / `search`), `standing_authorization_tools` (an array
+/// of normalized tool names) and `standing_authorization_ttl_secs`. Without all three no
+/// standing authorization exists and no `sys_session_*` dispatch is allowed (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandingAuthorizationSettings {
+    /// Purpose category of the grant.
+    pub purpose: String,
+    /// Exact tool set, in declaration order.
+    pub tools: Vec<String>,
+    /// Lifetime of the grant, in seconds.
+    pub ttl_secs: u64,
+}
+
+/// Parses the three `standing_authorization_*` keys of `[agent_defaults]`.
+pub fn standing_authorization_from_toml(
+    input: &str,
+) -> Result<Option<StandingAuthorizationSettings>, ConfigError> {
+    let mut purpose = None;
+    let mut tools = None;
+    let mut ttl = None;
+    let mut inside = false;
+    for logical in logical_lines(input) {
+        let line = logical.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            inside = line == "[agent_defaults]";
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "standing_authorization_purpose" => {
+                if purpose.is_some() {
+                    return Err(agent_defaults_error("field", "duplicate field"));
+                }
+                let end = quoted_string_end(value).ok_or_else(|| {
+                    agent_defaults_error(
+                        "standing_authorization_purpose",
+                        "expected a quoted purpose",
+                    )
+                })?;
+                match parse_raw_value(&value[..end]) {
+                    Some(RawValue::String(text)) if !text.trim().is_empty() => {
+                        purpose = Some(text);
+                    }
+                    _ => {
+                        return Err(agent_defaults_error(
+                            "standing_authorization_purpose",
+                            "expected a quoted purpose",
+                        ));
+                    }
+                }
+            }
+            "standing_authorization_tools" => {
+                if tools.is_some() {
+                    return Err(agent_defaults_error("field", "duplicate field"));
+                }
+                let list = parse_string_list(value).ok_or_else(|| {
+                    agent_defaults_error(
+                        "standing_authorization_tools",
+                        "expected an array of strings",
+                    )
+                })?;
+                if list.is_empty() || list.iter().any(|tool| tool.trim().is_empty()) {
+                    return Err(agent_defaults_error(
+                        "standing_authorization_tools",
+                        "expected a non-empty array of tool names",
+                    ));
+                }
+                tools = Some(list);
+            }
+            "standing_authorization_ttl_secs" => {
+                if ttl.is_some() {
+                    return Err(agent_defaults_error("field", "duplicate field"));
+                }
+                match parse_raw_value(value) {
+                    Some(RawValue::Integer(secs)) if secs > 0 => ttl = Some(secs),
+                    _ => {
+                        return Err(agent_defaults_error(
+                            "standing_authorization_ttl_secs",
+                            "expected a positive integer",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match (purpose, tools, ttl) {
+        (None, None, None) => Ok(None),
+        (Some(purpose), Some(tools), Some(ttl_secs)) => Ok(Some(StandingAuthorizationSettings {
+            purpose,
+            tools,
+            ttl_secs,
+        })),
+        _ => Err(agent_defaults_error(
+            "standing_authorization",
+            "purpose, tools and ttl_secs must be declared together",
+        )),
+    }
+}
 pub(super) fn agent_dir_from_file(path: Option<&OsStr>) -> Result<Option<PathBuf>, ConfigError> {
     let Some(path) = path else {
         return Ok(None);
@@ -1014,6 +1138,17 @@ pub(super) fn agent_dir_from_file(path: Option<&OsStr>) -> Result<Option<PathBuf
     agent_dir_from_toml(&input)
 }
 
+pub(super) fn standing_authorization_from_file(
+    path: Option<&OsStr>,
+) -> Result<Option<StandingAuthorizationSettings>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path).map_err(|_| agent_defaults_error("file", "cannot be read"))?;
+    let input =
+        String::from_utf8(bytes).map_err(|_| agent_defaults_error("file", "must be UTF-8"))?;
+    standing_authorization_from_toml(&input)
+}
 fn agent_defaults_error(field: &'static str, reason: &'static str) -> ConfigError {
     ConfigError::InvalidAgentDefaults { field, reason }
 }
@@ -2600,4 +2735,52 @@ mod evolution_tests {
             }
         );
     }
+}
+
+#[test]
+fn standing_authorization_is_parsed_as_three_keys() {
+    let ok = "[agent_defaults]\nagent_dir = \"a\"\nstanding_authorization_purpose = \"review\"\nstanding_authorization_tools = [\"sys_read_inbox\", \"sys_os_shell\"]\nstanding_authorization_ttl_secs = 3600\n";
+    let grant = standing_authorization_from_toml(ok)
+        .expect("grant")
+        .expect("declared");
+    assert_eq!(grant.purpose, "review");
+    assert_eq!(grant.tools, ["sys_read_inbox", "sys_os_shell"]);
+    assert_eq!(grant.ttl_secs, 3600);
+    assert!(
+        standing_authorization_from_toml("[agent_defaults]\nagent_dir = \"a\"\n")
+            .unwrap()
+            .is_none()
+    );
+    // All three keys must be declared together.
+    for partial in [
+        "[agent_defaults]\nstanding_authorization_purpose = \"review\"\n",
+        "[agent_defaults]\nstanding_authorization_purpose = \"review\"\nstanding_authorization_tools = [\"sys_read_inbox\"]\n",
+        "[agent_defaults]\nstanding_authorization_tools = []\nstanding_authorization_purpose = \"review\"\nstanding_authorization_ttl_secs = 1\n",
+        "[agent_defaults]\nstanding_authorization_purpose = \"review\"\nstanding_authorization_tools = [\"sys_read_inbox\"]\nstanding_authorization_ttl_secs = 0\n",
+    ] {
+        assert!(
+            standing_authorization_from_toml(partial).is_err(),
+            "{partial}"
+        );
+    }
+}
+
+#[test]
+fn agent_dir_is_parsed_and_rejects_malformed_values() {
+    let dir = agent_dir_from_toml(
+        "[agent_defaults]\nagent_dir = \"/agents\"\nworkspace_plugin_paths = ['p']\n",
+    )
+    .unwrap()
+    .expect("declared");
+    assert_eq!(dir, PathBuf::from("/agents"));
+    assert!(
+        agent_dir_from_toml("[agent_defaults]\nworkspace_plugin_paths = ['p']\n")
+            .unwrap()
+            .is_none()
+    );
+    assert!(agent_dir_from_toml("[agent_defaults]\nagent_dir = \"\"\n").is_err());
+    assert!(agent_dir_from_toml("[agent_defaults]\nagent_dir = 7\n").is_err());
+    assert!(
+        agent_dir_from_toml("[agent_defaults]\nagent_dir = \"a\"\nagent_dir = \"b\"\n").is_err()
+    );
 }
