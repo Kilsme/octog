@@ -144,6 +144,40 @@ async fn a_cancel_stops_only_the_turn_it_was_issued_for() {
 }
 
 #[tokio::test]
+async fn cancellation_and_timeout_apply_while_reading_an_error_body() {
+    let provider =
+        FakeProvider::start(vec![Reply::PartialStatus(503), Reply::PartialStatus(503)]).await;
+    let engine = engine_at(&provider, Duration::from_secs(1));
+    let session = engine.create_session(options()).await.expect("session");
+
+    let (tx_first, _rx_first) = mpsc::channel(8);
+    let prompt = session.prompt("first".to_string(), tx_first);
+    let cancel = async {
+        // Wait for the response headers to arrive and the client to enter the body read.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        session.cancel().await.expect("cancel is idempotent");
+    };
+    let (result, ()) = tokio::join!(prompt, cancel);
+    assert!(
+        matches!(result, Err(AgentError::Cancelled)),
+        "a cancelled error-body read must report Cancelled, got {result:?}"
+    );
+
+    // The second prompt proves the slot is free and the deadline is retained by the transport.
+    let (tx_second, _rx_second) = mpsc::channel(8);
+    let started = Instant::now();
+    let result = session.prompt("second".to_string(), tx_second).await;
+    assert!(
+        matches!(result, Err(AgentError::Timeout { .. })),
+        "an incomplete error body must report Timeout, got {result:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the error-body read must keep its request timeout"
+    );
+}
+
+#[tokio::test]
 async fn a_second_prompt_is_refused_while_a_turn_runs() {
     let provider = FakeProvider::start(vec![
         // The first turn accepts the connection and never answers, so it owns the slot until its

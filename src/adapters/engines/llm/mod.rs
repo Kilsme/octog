@@ -323,7 +323,17 @@ impl LlmSession {
 
         if !response.status().is_success() {
             let status = response.status();
-            let detail = response.text().await.unwrap_or_default();
+            let detail = match self.cancellable(cancel, response.text()).await {
+                Ok(Ok(detail)) => detail,
+                Err(error @ AgentError::Cancelled) => return Err(error),
+                Ok(Err(error)) if error.is_timeout() => {
+                    return Err(AgentError::Timeout {
+                        millis: u64::try_from(self.config.request_timeout_value().as_millis())
+                            .unwrap_or(u64::MAX),
+                    });
+                }
+                _ => String::new(),
+            };
             return Err(AgentError::Protocol {
                 reason: format!(
                     "provider returned HTTP {status}{}",
