@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use crate::contracts::agent_spec::AgentSpec;
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::{AttemptId, OperationId, TaskId};
+use crate::contracts::ports::OperationOutcome;
 
 /// Flat purpose set of a child Task (RFC §2.3). Purposes are not ordered: `review` and
 /// `explore` deny every write-class tool at the governance boundary, and no bundle may claim
@@ -233,6 +234,41 @@ pub trait SubTaskRepository: Send + Sync {
         &self,
         operation_id: &OperationId,
     ) -> Result<Option<DispatchRecord>, StorageError>;
+
+    /// Completes one dispatch under its fencing token (RFC §2.2 data plane).
+    ///
+    /// One `BEGIN IMMEDIATE` transaction conditional on `operation_id` **and**
+    /// `fencing_token`: a stale token, or an operation that is no longer `Executing`, changes
+    /// nothing and returns [`FencedWrite::Rejected`]. Acr↔Llm rebinding issues a new token, so
+    /// credentials of the old binding can never write through this path.
+    async fn complete_dispatch(
+        &self,
+        operation_id: &OperationId,
+        fencing_token: u64,
+        outcome: OperationOutcome,
+        timestamp_millis: u64,
+    ) -> Result<FencedWrite, StorageError>;
+
+    /// Records the spawn evidence of one worker under its fencing token.
+    ///
+    /// Fenced like [SubTaskRepository::complete_dispatch]: the token must be the current
+    /// one and the operation must still be Executing; after restart reconciliation moved the
+    /// operation to Unknown, a late worker cannot overwrite the recorded evidence.
+    async fn record_worker_evidence(
+        &self,
+        operation_id: &OperationId,
+        fencing_token: u64,
+        evidence: ProcessEvidence,
+    ) -> Result<FencedWrite, StorageError>;
+}
+
+/// Outcome of a fencing-checked write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencedWrite {
+    /// The write committed under the current token.
+    Committed,
+    /// The token was stale or the operation was no longer `Executing`; nothing changed.
+    Rejected,
 }
 
 /// One inbox entry of a parent Task.
@@ -598,13 +634,6 @@ impl StopVerdictReason {
 /// Stop-evidence store and probe (RFC §3.3). Scope: local workers only.
 #[async_trait]
 pub trait ProcessStopEvidence: Send + Sync {
-    /// Records the spawn evidence of one child worker.
-    async fn record(
-        &self,
-        child_task_id: TaskId,
-        evidence: ProcessEvidence,
-    ) -> Result<(), StorageError>;
-
     /// Loads the recorded evidence of one child worker.
     async fn evidence(
         &self,
