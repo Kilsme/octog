@@ -218,6 +218,13 @@ pub trait ExecutionEnginePort: Send + Sync {
     /// Stable Engine identifier, for example `acp:claude` or `llm:openai`.
     fn id(&self) -> &str;
 
+    /// Model vendor this Engine serves (RFC 0006 D7: cross-vendor review uses the model
+    /// vendor). Empty means the registry does not declare one; an undeclared vendor is never
+    /// treated as "different" from another one.
+    fn vendor(&self) -> &str {
+        ""
+    }
+
     /// Creates a new Session with the given parameters.
     async fn create_session(
         &self,

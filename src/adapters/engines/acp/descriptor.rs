@@ -13,7 +13,7 @@ use crate::contracts::harness::{
 };
 
 use super::config::resolve_executable;
-use super::preset::{CLAUDE_CODE, CODEX};
+use super::preset::{AcpPreset, CLAUDE_CODE, CODEX};
 
 /// Why an alias did not resolve (RFC 0006 §1.4: the five conditional harnesses).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,18 +78,8 @@ const BUILTIN_ALIASES: &[(&str, &str)] = &[
 /// Capabilities follow RFC 0006 §2.6 item 4: claude replaces the system prompt, codex appends.
 pub fn builtins() -> Vec<HarnessDescriptor> {
     vec![
-        preset_descriptor(
-            CLAUDE_CODE.engine_id,
-            CLAUDE_CODE.command,
-            CLAUDE_CODE.args,
-            SystemPromptMode::Override,
-        ),
-        preset_descriptor(
-            CODEX.engine_id,
-            CODEX.command,
-            CODEX.args,
-            SystemPromptMode::Append,
-        ),
+        preset_descriptor(&CLAUDE_CODE, SystemPromptMode::Override),
+        preset_descriptor(&CODEX, SystemPromptMode::Append),
     ]
 }
 
@@ -123,12 +113,8 @@ pub fn resolve(name: &str, plugins: &[HarnessDescriptor]) -> Resolution {
     Resolution::Unresolved(UnresolvedReason::UnknownName)
 }
 
-fn preset_descriptor(
-    id: &str,
-    command: &str,
-    args: &[&str],
-    system_prompt: SystemPromptMode,
-) -> HarnessDescriptor {
+fn preset_descriptor(preset: &AcpPreset, system_prompt: SystemPromptMode) -> HarnessDescriptor {
+    let (id, command, args) = (preset.engine_id, preset.command, preset.args);
     HarnessDescriptor {
         id: id.to_string(),
         aliases: BUILTIN_ALIASES
@@ -144,6 +130,7 @@ fn preset_descriptor(
             system_prompt: Some(system_prompt),
             mcp_injection: true,
         },
+        vendor: Some(preset.vendor.to_string()),
     }
 }
 
@@ -343,6 +330,7 @@ mod tests {
                 system_prompt: None,
                 mcp_injection: false,
             },
+            vendor: None,
         };
         let status = |plugins: &[HarnessDescriptor]| {
             readiness(plugins)
@@ -383,6 +371,7 @@ mod tests {
                 system_prompt: None,
                 mcp_injection: false,
             },
+            vendor: None,
         };
         let status = |plugins: &[HarnessDescriptor]| {
             readiness(plugins)

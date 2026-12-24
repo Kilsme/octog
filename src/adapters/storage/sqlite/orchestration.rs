@@ -23,9 +23,9 @@ use crate::contracts::orchestration::{
     CreateChildRefusal, CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal,
     DispatchReservation, FencedWrite, InboxDelivery, InboxEntry, InboxKind, ParentWait,
     ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose,
-    StandingAuthorization, StandingAuthorizationStore, StopVerdict, StopVerdictReason,
-    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome, WorktreeRecord,
-    WorktreeRecordStore,
+    ReviewRefusal, ReviewResult, ReviewSnapshot, ReviewSnapshotRepository, StandingAuthorization,
+    StandingAuthorizationStore, StopVerdict, StopVerdictReason, SubTaskLineage, SubTaskRepository,
+    TimeoutOutcome, WakeOutcome, WorktreeRecord, WorktreeRecordStore,
 };
 use crate::contracts::ports::OperationOutcome;
 
@@ -1655,4 +1655,193 @@ impl WorktreeRecordStore for SqliteWorktreeRecordStore {
             .map_err(map_row)?;
         Ok(())
     }
+}
+
+/// SQLite review snapshot store (migration `0019`).
+#[derive(Clone)]
+pub struct SqliteReviewSnapshotRepository {
+    pool: SqlitePool,
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl std::fmt::Debug for SqliteReviewSnapshotRepository {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SqliteReviewSnapshotRepository")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteReviewSnapshotRepository {
+    /// Builds the adapter over an already-migrated pool, stamping rows with `now`.
+    pub fn new(pool: SqlitePool, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        Self { pool, now }
+    }
+}
+
+#[async_trait]
+impl ReviewSnapshotRepository for SqliteReviewSnapshotRepository {
+    async fn create(&self, snapshot: ReviewSnapshot) -> Result<(), StorageError> {
+        let now = millis((self.now)(), "clock")?;
+        sqlx::query(
+            "INSERT INTO review_snapshots
+             (snapshot_id, task_id, commit_sha, diff_digest, base_commit, worktree_path,
+              implementer_vendor, created_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&snapshot.snapshot_id)
+        .bind(snapshot.task_id.as_str())
+        .bind(&snapshot.commit_sha)
+        .bind(&snapshot.diff_digest)
+        .bind(&snapshot.base_commit)
+        .bind(&snapshot.worktree_path)
+        .bind(&snapshot.implementer_vendor)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(())
+    }
+
+    async fn get(&self, snapshot_id: &str) -> Result<Option<ReviewSnapshot>, StorageError> {
+        sqlx::query_as::<_, SnapshotRow>(
+            "SELECT snapshot_id, task_id, commit_sha, diff_digest, base_commit, worktree_path,
+                    implementer_vendor
+             FROM review_snapshots WHERE snapshot_id = ?",
+        )
+        .bind(snapshot_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?
+        .map(snapshot_row)
+        .transpose()
+    }
+
+    async fn latest_of_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ReviewSnapshot>, StorageError> {
+        sqlx::query_as::<_, SnapshotRow>(
+            "SELECT snapshot_id, task_id, commit_sha, diff_digest, base_commit, worktree_path,
+                    implementer_vendor
+             FROM review_snapshots WHERE task_id = ?
+             ORDER BY created_at_millis DESC, snapshot_id DESC LIMIT 1",
+        )
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?
+        .map(snapshot_row)
+        .transpose()
+    }
+
+    async fn bind(&self, result: ReviewResult) -> Result<(), ReviewRefusal> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let Some(snapshot) = sqlx::query_as::<_, (String, String)>(
+            "SELECT commit_sha, diff_digest FROM review_snapshots WHERE snapshot_id = ?",
+        )
+        .bind(&result.snapshot_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| ReviewRefusal::Storage(map_row(error)))?
+        else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(ReviewRefusal::UnknownSnapshot(result.snapshot_id));
+        };
+        let taken = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM review_results WHERE snapshot_id = ?)",
+        )
+        .bind(&result.snapshot_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| ReviewRefusal::Storage(map_row(error)))?;
+        if taken == 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(ReviewRefusal::AlreadyReviewed(result.snapshot_id));
+        }
+        if snapshot != (result.commit_sha.clone(), result.diff_digest.clone()) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(ReviewRefusal::StaleResult {
+                snapshot_id: result.snapshot_id,
+            });
+        }
+        let now = millis((self.now)(), "clock")?;
+        sqlx::query(
+            "INSERT INTO review_results
+             (snapshot_id, commit_sha, diff_digest, reviewer_engine_id, reviewer_vendor,
+              accepted, vendor_release_by, created_at_millis)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&result.snapshot_id)
+        .bind(&result.commit_sha)
+        .bind(&result.diff_digest)
+        .bind(&result.reviewer_engine_id)
+        .bind(&result.reviewer_vendor)
+        .bind(result.accepted)
+        .bind(&result.vendor_release_by)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| ReviewRefusal::Storage(map_row(error)))?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+
+    async fn result_of(&self, snapshot_id: &str) -> Result<Option<ReviewResult>, StorageError> {
+        let row =
+            sqlx::query_as::<_, (String, String, String, Option<String>, bool, Option<String>)>(
+                "SELECT commit_sha, diff_digest, reviewer_engine_id, reviewer_vendor, accepted,
+                    vendor_release_by
+             FROM review_results WHERE snapshot_id = ?",
+            )
+            .bind(snapshot_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_row)?;
+        row.map(
+            |(
+                commit_sha,
+                diff_digest,
+                reviewer_engine_id,
+                reviewer_vendor,
+                accepted,
+                vendor_release_by,
+            )| {
+                Ok(ReviewResult {
+                    snapshot_id: snapshot_id.to_string(),
+                    commit_sha,
+                    diff_digest,
+                    reviewer_engine_id,
+                    reviewer_vendor,
+                    accepted,
+                    vendor_release_by,
+                })
+            },
+        )
+        .transpose()
+    }
+}
+
+type SnapshotRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
+fn snapshot_row(
+    (snapshot_id, task_id, commit_sha, diff_digest, base_commit, worktree_path, implementer_vendor): SnapshotRow,
+) -> Result<ReviewSnapshot, StorageError> {
+    Ok(ReviewSnapshot {
+        snapshot_id,
+        task_id: TaskId::new(task_id),
+        commit_sha,
+        diff_digest,
+        base_commit,
+        worktree_path,
+        implementer_vendor,
+    })
 }

@@ -32,6 +32,8 @@ pub struct AcpPreset {
     pub command: &'static str,
     /// Arguments for that executable.
     pub args: &'static [&'static str],
+    /// Model vendor the harness serves (RFC 0006 D7).
+    pub vendor: &'static str,
 }
 
 impl AcpPreset {
@@ -44,7 +46,9 @@ impl AcpPreset {
         data_dir: &Path,
         permission: Arc<dyn PermissionHandler>,
     ) -> Result<AcpEngine, AgentError> {
-        let config = AcpEngineConfig::new(self.command, data_dir).args(self.args.iter().copied());
+        let config = AcpEngineConfig::new(self.command, data_dir)
+            .args(self.args.iter().copied())
+            .vendor(Some(self.vendor.to_string()));
         AcpEngine::new(self.engine_id, config, permission)
     }
 }
@@ -58,6 +62,7 @@ pub const CLAUDE_CODE: AcpPreset = AcpPreset {
     engine_id: "acp:claude-code",
     command: "npx",
     args: &["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"],
+    vendor: "anthropic",
 };
 
 /// Codex CLI through its ACP bridge.
@@ -65,6 +70,7 @@ pub const CODEX: AcpPreset = AcpPreset {
     engine_id: "acp:codex",
     command: "npx",
     args: &["-y", "@agentclientprotocol/codex-acp@2.14.1"],
+    vendor: "openai",
 };
 
 /// Every preset this phase offers, in registration order.

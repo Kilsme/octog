@@ -63,6 +63,7 @@ impl LocalWorkerLauncher {
                     executable: descriptor.command.clone(),
                     arguments: descriptor.args.clone(),
                     env_allowlist: descriptor.env_allowlist.clone(),
+                    vendor: descriptor.vendor.clone(),
                 },
             )
         }))

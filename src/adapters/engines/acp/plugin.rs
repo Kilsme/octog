@@ -343,7 +343,7 @@ fn descriptor_from(document: &DocumentNode) -> Result<HarnessDescriptor, String>
         }
         if !matches!(
             key.as_str(),
-            "id" | "transport" | "command" | "args" | "env" | "capabilities" | "aliases"
+            "id" | "transport" | "command" | "args" | "env" | "capabilities" | "aliases" | "vendor"
         ) {
             return Err(format!("unknown field `{key}`"));
         }
@@ -380,6 +380,14 @@ fn descriptor_from(document: &DocumentNode) -> Result<HarnessDescriptor, String>
     };
     let env_allowlist = non_empty_string_list(document, "env")?;
     let aliases = non_empty_string_list(document, "aliases")?;
+    // The model vendor (RFC 0006 D7). Optional, but a declared one must be a non-blank scalar:
+    // cross-vendor review compares it, so an empty value would read as "different vendor".
+    let vendor = match document.get("vendor") {
+        None => None,
+        Some(N::Scalar(vendor)) if !vendor.trim().is_empty() => Some(vendor.trim().to_string()),
+        Some(N::Scalar(_)) => return Err("vendor must not be empty".to_string()),
+        Some(_) => return Err("vendor must be a string".to_string()),
+    };
     // An alias that repeats the id adds a second spelling of a name the descriptor already
     // owns; the name index would then see the same plugin claim a name twice.
     if let Some(alias) = aliases.iter().find(|alias| **alias == id) {
@@ -428,6 +436,7 @@ fn descriptor_from(document: &DocumentNode) -> Result<HarnessDescriptor, String>
         args,
         env_allowlist,
         capabilities,
+        vendor,
     })
 }
 

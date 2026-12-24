@@ -46,7 +46,8 @@ use crate::adapters::storage::sqlite::notices::SqliteNoticeRepository;
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::orchestration::{
     LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
-    SqliteStandingAuthorizationStore, SqliteSubTaskRepository, SqliteWorktreeRecordStore,
+    SqliteReviewSnapshotRepository, SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
+    SqliteWorktreeRecordStore,
 };
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
@@ -54,6 +55,7 @@ use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::adapters::worktree::core::GitCoreWorktree;
 use crate::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
+use crate::adapters::worktree::snapshot::GitReviewSnapshots;
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
 use crate::contracts::agent_spec::AgentSpecError;
 use crate::contracts::errors::AgentError;
@@ -91,6 +93,7 @@ use crate::runtime::outbox_publisher::OutboxPublisher;
 use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
 use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
 use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
+use crate::runtime::review::ReviewCoordinator;
 use crate::runtime::service_lifecycle::ServiceLifecycle;
 use crate::runtime::service_lifecycle::StorageReadiness;
 use crate::runtime::signal_monitor::{SignalMonitor, WatcherSource, WatcherTiming};
@@ -274,6 +277,25 @@ pub struct Composition {
     tool_permission: Option<PermissionHandle>,
     /// Phase 23-A ledger-bound governed tool executor.
     tool_executor: Option<ToolExecutorHandle>,
+    /// Phase 23-C review coordinator over immutable snapshots (C-13 / C-15); present only
+    /// inside a build-time workspace checkout, which is where snapshots can be taken.
+    review: Option<ReviewCoordinatorHandle>,
+}
+
+/// Debug wrapper for the review coordinator over the concrete SQLite and Git adapters.
+pub struct ReviewCoordinatorHandle(
+    Arc<
+        ReviewCoordinator<
+            GitReviewSnapshots,
+            crate::adapters::storage::sqlite::orchestration::SqliteReviewSnapshotRepository,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for ReviewCoordinatorHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ReviewCoordinator")
+    }
 }
 
 /// Debug wrapper for a trait-object permission handler.
@@ -496,6 +518,20 @@ impl Composition {
     pub fn tool_executor(&self) -> Option<&Arc<dyn ToolExecutor>> {
         self.tool_executor.as_ref().map(|handle| &handle.0)
     }
+
+    /// The Phase 23-C review coordinator (C-13 / C-15), when a workspace checkout is available.
+    pub fn review_coordinator(
+        &self,
+    ) -> Option<
+        &Arc<
+            ReviewCoordinator<
+                GitReviewSnapshots,
+                crate::adapters::storage::sqlite::orchestration::SqliteReviewSnapshotRepository,
+            >,
+        >,
+    > {
+        self.review.as_ref().map(|handle| &handle.0)
+    }
 }
 
 /// Builds the runtime from configuration.
@@ -539,6 +575,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         application: None,
         tool_permission: None,
         tool_executor: None,
+        review: None,
     }
 }
 
@@ -1057,6 +1094,21 @@ async fn build_persistent_with_registry(
     )));
     composition.tool_permission = Some(PermissionHandle(permission_handler));
     composition.tool_executor = Some(ToolExecutorHandle(governed_executor));
+    if let Some(inputs) = core_inputs.as_ref() {
+        composition.review = Some(ReviewCoordinatorHandle(Arc::new(ReviewCoordinator::new(
+            Arc::new(GitReviewSnapshots::new(
+                inputs.source.clone(),
+                inputs.worktree_root.join("reviews"),
+                // The implementer vendor is the vendor of the harness the root agent runs on;
+                // it is recorded per snapshot so D7 compares what actually ran.
+                root_harness_vendor(config),
+            )),
+            Arc::new(SqliteReviewSnapshotRepository::new(
+                pool.clone(),
+                Arc::new(system_epoch_millis),
+            )),
+        ))));
+    }
     Ok((composition, publisher))
 }
 
@@ -1164,10 +1216,25 @@ fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
                     executable: descriptor.command.clone(),
                     arguments: descriptor.args.clone(),
                     env_allowlist: descriptor.env_allowlist.clone(),
+                    vendor: descriptor.vendor.clone(),
                 },
             )
         })
         .collect()
+}
+
+/// The model vendor of the harness the root agent resolves to (RFC D7), when declared.
+fn root_harness_vendor(config: &Config) -> Option<String> {
+    let root_harness = match config.agent_dir() {
+        Some(dir) => AgentDirectory::load(dir)
+            .ok()
+            .map(|directory| directory.spec.executor.config.harness.clone())?,
+        None => return None,
+    };
+    harness_launch_commands(config)
+        .into_iter()
+        .find(|(id, _)| *id == root_harness)
+        .and_then(|(_, command)| command.vendor)
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.

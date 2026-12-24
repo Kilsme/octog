@@ -73,6 +73,10 @@ pub struct HarnessDescriptor {
     pub env_allowlist: Vec<String>,
     /// Declared capabilities.
     pub capabilities: HarnessCapabilities,
+    /// Model vendor this harness runs on (RFC 0006 D7: cross-vendor review uses the model
+    /// vendor). Declared by the engine registry: built-in presets carry it, a plugin manifest
+    /// may declare it; `None` means the harness does not say.
+    pub vendor: Option<String>,
 }
 
 /// Why a harness plugin was enabled (RFC 0006 §2.6 item 3, priority highest first).

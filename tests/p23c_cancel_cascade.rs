@@ -50,6 +50,7 @@ mod linux {
                         executable: sleeper().display().to_string(),
                         arguments: vec!["30".to_string()],
                         env_allowlist: vec![],
+                        vendor: None,
                     },
                 )]),
                 stubborn: Mutex::new(BTreeSet::new()),
