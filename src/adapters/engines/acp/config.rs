@@ -302,13 +302,13 @@ fn resolve_executable_in(command: &str, search_path: &std::ffi::OsStr) -> Option
     }
     if names_a_path(command) {
         let named = Path::new(command);
-        return launchable(named)
+        return launchable(named, false)
             .into_iter()
             .find(|candidate| is_launchable(candidate))
             .map(absolute);
     }
     std::env::split_paths(search_path)
-        .flat_map(|dir| launchable(&dir.join(command)))
+        .flat_map(|dir| launchable(&dir.join(command), true))
         .find(|candidate| is_launchable(candidate))
         .map(absolute)
 }
@@ -356,22 +356,29 @@ fn is_launchable(candidate: &Path) -> bool {
 }
 
 /// `path` itself, plus on Windows the `PATHEXT` spellings of the same name.
-fn launchable(path: &Path) -> Vec<PathBuf> {
-    // Built with `push` rather than `vec![]` so the binding is mutable on every platform: the
-    // suffix block only exists on Windows, and a `let mut` that nothing mutates elsewhere is a
-    // warning that `-D warnings` turns into a failure on the Unix build.
-    let mut candidates = Vec::with_capacity(2);
-    candidates.push(path.to_path_buf());
+///
+/// PATH lookup prefers suffixed launchers because npm ships an extensionless `npx` shell
+/// script beside `npx.cmd`; explicit paths keep the caller's spelling first.
+fn launchable(path: &Path, prefer_suffixes: bool) -> Vec<PathBuf> {
     #[cfg(windows)]
-    {
-        if path.extension().is_none() {
-            candidates.extend(
-                windows_path_ext()
-                    .into_iter()
-                    .map(|suffix| path.with_extension(suffix)),
-            );
+    let candidates = if path.extension().is_none() {
+        let bare = path.to_path_buf();
+        let mut suffixed = windows_path_ext()
+            .into_iter()
+            .map(|suffix| path.with_extension(suffix))
+            .collect::<Vec<_>>();
+        if prefer_suffixes {
+            suffixed.push(bare);
+            suffixed
+        } else {
+            suffixed.insert(0, bare);
+            suffixed
         }
-    }
+    } else {
+        vec![path.to_path_buf()]
+    };
+    #[cfg(not(windows))]
+    let candidates = vec![path.to_path_buf()];
     candidates
 }
 
@@ -641,11 +648,28 @@ mod tests {
         let script = dir.path().join("npx-probe.cmd");
         std::fs::write(&script, "@echo off\r\n").expect("write probe");
 
-        let candidates = launchable(&dir.path().join("npx-probe"));
+        let candidates = launchable(&dir.path().join("npx-probe"), false);
 
         assert!(
             candidates.iter().any(|candidate| candidate == &script),
             "the .cmd spelling must be tried: {candidates:?}"
+        );
+    }
+
+    /// npm installs an extensionless `npx` shell script alongside `npx.cmd`; the Windows
+    /// launcher must win so readiness does not accept a file that cannot be spawned.
+    #[cfg(windows)]
+    #[test]
+    fn windows_npx_siblings_prefer_the_cmd_launcher() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let bare = dir.path().join("npx");
+        let cmd = bare.with_extension("cmd");
+        std::fs::write(&bare, b"#!/usr/bin/env bash\n").expect("write shell script");
+        std::fs::write(&cmd, b"@echo off\r\n").expect("write cmd launcher");
+
+        assert_eq!(
+            resolve_executable_in("npx", dir.path().as_os_str()),
+            Some(cmd)
         );
     }
 
