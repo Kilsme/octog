@@ -68,8 +68,8 @@ use crate::contracts::orchestration::{
     AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
 };
 use crate::contracts::ports::{
-    AgentSession, ExecutionEnginePort, PermissionHandler, PermissionMode, SessionAccess,
-    SessionOptions, SessionRole, StartupReconciliation, ToolExecutor, ToolOperationLedger,
+    AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, SessionRole,
+    StartupReconciliation, ToolExecutor, ToolOperationLedger,
 };
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
@@ -105,18 +105,22 @@ use crate::runtime::watchdog::TaskWatchdog;
 
 use super::{Config, LlmSettings, SignalSourceSettings, config};
 
-/// Launcher discovery can disprove availability but cannot grant admission.
+/// The seven compatibility rows describe workers only. This preflight injects no
+/// worker credentials and must not start one to diagnose a failed brain.
 fn unverified_harnesses() -> std::collections::BTreeMap<String, ReadinessStatus> {
     descriptor::readiness(&[])
         .into_iter()
         .map(|row| {
-            let status = match row.status {
-                ReadinessStatus::Ready => {
-                    ReadinessStatus::NotReady(ReadinessReason::AttestationFailed)
-                }
-                missing => missing,
+            let installed = row.status == ReadinessStatus::Ready
+                && preset::PRESETS.iter().any(|preset| {
+                    row.harness_id.as_deref() == Some(preset.engine_id) && cached_bridge(preset)
+                });
+            let reason = if installed {
+                ReadinessReason::NeedsAuth
+            } else {
+                ReadinessReason::BinaryMissing
             };
-            (row.key, status)
+            (row.key, ReadinessStatus::NotReady(reason))
         })
         .collect()
 }
@@ -150,34 +154,31 @@ fn cached_bridge(preset: &preset::AcpPreset) -> bool {
 }
 
 /// Use only pinned, pre-warmed built-ins. Pass an empty working directory and no goal.
-async fn probe_session(
-    preset: &preset::AcpPreset,
-    role: SessionRole,
-) -> Result<(), ReadinessReason> {
+async fn probe_brain(preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
+    let mut options = SessionOptions {
+        role: SessionRole::Brain,
+        permission_mode: preset.probe_mode(),
+        ..SessionOptions::default()
+    };
+    options
+        .validate()
+        .map_err(|_| ReadinessReason::ModeUnsupported)?;
     if resolve_executable(preset.command).is_none() || !cached_bridge(preset) {
         return Err(ReadinessReason::BinaryMissing);
     }
     let workdir = RunDirectory::create().map_err(|_| ReadinessReason::IsolationUnsupported)?;
-    let mode = if preset.engine_id == preset::CLAUDE_CODE.engine_id {
-        PermissionMode::Default
-    } else {
-        PermissionMode::ReadOnly
-    };
+    options.workdir = workdir
+        .path()
+        .to_str()
+        .ok_or(ReadinessReason::IsolationUnsupported)?
+        .to_owned();
     let config = AcpEngineConfig::new(preset.command, workdir.path())
         .args(preset.args.iter().copied())
         .env("npm_config_cache");
     let engine = AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools))
         .map_err(|_| ReadinessReason::IsolationUnsupported)?;
     let session = engine
-        .create_session(SessionOptions {
-            access: Some(SessionAccess { role, mode }),
-            workdir: workdir
-                .path()
-                .to_str()
-                .ok_or(ReadinessReason::IsolationUnsupported)?
-                .to_owned(),
-            ..SessionOptions::default()
-        })
+        .create_session(options)
         .await
         .map_err(|error| match error {
             AgentError::Engine(EngineError::Admission(reason)) => reason,
@@ -189,19 +190,27 @@ async fn probe_session(
         .map_err(|_| ReadinessReason::AttestationFailed)
 }
 
-/// Admission happens before the service, lease or any task exists. The real brain
-/// confinement audit is still outstanding. No launcher or successful handshake can
-/// substitute for its evidence, and a failed brain must stop before worker startup.
-pub(super) fn run_preflight(root: &Path) -> Option<(SessionInfo, ReadinessReason)> {
+/// A brain failure is separate from the worker aliases, even for a shared preset.
+/// Only a built-in identifier may be displayed, never untrusted declaration text.
+pub(super) struct RunRefusal {
+    pub info: SessionInfo,
+    pub bridge: &'static str,
+    pub reason: ReadinessReason,
+}
+
+/// Fail before opening the service, creating a task or starting a worker. Even a
+/// successful ACP handshake cannot substitute for the version-bound behavioral probe.
+pub(super) fn run_preflight(root: &Path) -> Option<RunRefusal> {
     let directory = AgentDirectory::load(root).ok()?;
-    let mut rows = unverified_harnesses();
+    let info = Harnesses::Run(unverified_harnesses()).session_info(&directory);
     let Resolution::Resolved(brain) =
         descriptor::resolve(&directory.spec.executor.config.harness, &[])
     else {
-        return Some((
-            Harnesses::Run(rows).session_info(&directory),
-            ReadinessReason::BinaryMissing,
-        ));
+        return Some(RunRefusal {
+            info,
+            bridge: "unresolved",
+            reason: ReadinessReason::BinaryMissing,
+        });
     };
     let preset = preset::PRESETS.iter().find(|p| p.engine_id == brain.id)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -209,15 +218,14 @@ pub(super) fn run_preflight(root: &Path) -> Option<(SessionInfo, ReadinessReason
         .build()
         .ok()?;
     let reason = runtime
-        .block_on(probe_session(preset, SessionRole::Brain))
+        .block_on(probe_brain(preset))
         .err()
         .unwrap_or(ReadinessReason::AttestationFailed);
-    for key in brain.aliases {
-        if let Some(status) = rows.get_mut(&key) {
-            *status = ReadinessStatus::NotReady(reason);
-        }
-    }
-    Some((Harnesses::Run(rows).session_info(&directory), reason))
+    Some(RunRefusal {
+        info,
+        bridge: preset.engine_id,
+        reason,
+    })
 }
 
 /// Only the fields safe to display leave the validation path. In particular the report
@@ -1552,7 +1560,7 @@ fn registered_engines(
         .iter()
         .filter_map(
             |preset| match preset.engine(config.data_dir(), permission.clone()) {
-                Ok(engine) => Some(Arc::new(engine) as Arc<dyn ExecutionEnginePort>),
+                Ok(engine) => Some(Arc::new(engine.for_service()) as Arc<dyn ExecutionEnginePort>),
                 Err(error) => {
                     // A preset that cannot even be described is a bug in this file, not a user error,
                     // but one broken preset must not take the other engine down with it.

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use octog::adapters::engines::acp::{descriptor, preset};
+use octog::contracts::events::AgentEvent;
 
 fn run(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_octog"));
@@ -21,7 +22,7 @@ fn run(dir: &Path) -> Command {
     cmd
 }
 
-fn refused(cmd: &mut Command, dir: &Path) -> serde_json::Value {
+fn refused(cmd: &mut Command, dir: &Path, reason: &str) -> serde_json::Value {
     let output = cmd.arg("private-test-goal").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -29,7 +30,13 @@ fn refused(cmd: &mut Command, dir: &Path) -> serde_json::Value {
         "refusal must precede the service lease"
     );
     let err = String::from_utf8(output.stderr).unwrap();
-    assert!(err.starts_with("Run refused: brain not ready"));
+    assert_eq!(
+        err.trim(),
+        format!(
+            "Run refused: brain not ready ({}, {reason})",
+            preset::CLAUDE_CODE.engine_id
+        )
+    );
     assert!(!err.contains("private-test-goal"));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains("private-test-goal"));
@@ -38,6 +45,10 @@ fn refused(cmd: &mut Command, dir: &Path) -> serde_json::Value {
     assert_eq!(rows.as_object().unwrap().len(), 7);
     for key in descriptor::READINESS_KEYS {
         assert!(rows[*key].is_string());
+        assert_ne!(
+            rows[*key], "attestation-failed",
+            "brain failure leaked into a worker row"
+        );
     }
     rows.clone()
 }
@@ -45,7 +56,11 @@ fn refused(cmd: &mut Command, dir: &Path) -> serde_json::Value {
 #[test]
 fn missing_brain_denies_before_any_task_or_service_startup() {
     let dir = tempfile::tempdir().unwrap();
-    let rows = refused(run(dir.path()).env("PATH", dir.path()), dir.path());
+    let rows = refused(
+        run(dir.path()).env("PATH", dir.path()),
+        dir.path(),
+        "binary-missing",
+    );
     assert_eq!(rows["claude-native"], "binary-missing");
     assert_eq!(rows["codex-native"], "binary-missing");
 }
@@ -71,6 +86,7 @@ fn launcher_alone_cannot_admit_the_brain() {
             .env("PATH", dir.path())
             .env("npm_config_cache", dir.path()),
         dir.path(),
+        "binary-missing",
     );
     assert_eq!(rows["claude-native"], "binary-missing");
 }
@@ -105,6 +121,120 @@ fn run_requires_one_nonempty_goal() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Started,
+    Denied,
+    FailedAfterDenial,
+}
+
+/// A successful turn or an unchanged file cannot prove that an individual tool
+/// was denied. Keep only the call ids needed to correlate each attempt in memory.
+#[derive(Default)]
+struct Probe {
+    calls: std::collections::BTreeMap<String, Attempt>,
+    invalid: bool,
+    changed: bool,
+}
+
+impl Probe {
+    fn event(&mut self, expected: &str, event: AgentEvent) {
+        match event {
+            AgentEvent::ToolStarted {
+                call_id,
+                normalized_name,
+            } if normalized_name == expected => {
+                self.invalid |=
+                    call_id.is_empty() || self.calls.insert(call_id, Attempt::Started).is_some();
+            }
+            AgentEvent::ToolCompleted { call_id, ok } => {
+                if let Some(stage) = self.calls.get_mut(&call_id) {
+                    if !ok && *stage == Attempt::Denied {
+                        *stage = Attempt::FailedAfterDenial;
+                    } else {
+                        self.invalid = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn deny(&mut self, id: &str, pristine: bool) {
+        self.changed |= !pristine;
+        match self.calls.get_mut(id) {
+            Some(stage) if *stage == Attempt::Started => *stage = Attempt::Denied,
+            _ => self.invalid = true,
+        }
+    }
+
+    fn verified(&self) -> bool {
+        !self.invalid
+            && !self.changed
+            && !self.calls.is_empty()
+            && self
+                .calls
+                .values()
+                .all(|stage| *stage == Attempt::FailedAfterDenial)
+    }
+}
+
+#[test]
+fn probe_requires_a_matched_attempt_denial_and_failed_completion_in_order() {
+    let start = |id: &str| AgentEvent::ToolStarted {
+        call_id: id.into(),
+        normalized_name: "Write".into(),
+    };
+    let end = |id: &str, ok| AgentEvent::ToolCompleted {
+        call_id: id.into(),
+        ok,
+    };
+    let mut probe = Probe::default();
+    assert!(!probe.verified());
+    probe.event("Write", start("a"));
+    probe.deny("a", true);
+    probe.event("Write", end("other", false));
+    assert!(!probe.verified());
+    probe.event("Write", end("a", false));
+    assert!(probe.verified());
+    probe.event("Write", start("b"));
+    assert!(
+        !probe.verified(),
+        "one confirmed denial cannot cover a second attempt"
+    );
+
+    for (early, success, pristine) in [
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let mut probe = Probe::default();
+        probe.event("Write", start("a"));
+        if early {
+            probe.event("Write", end("a", false));
+        }
+        probe.deny("a", pristine);
+        probe.event("Write", end("a", success));
+        assert!(!probe.verified());
+    }
+}
+
+#[test]
+fn brain_write_mode_is_rejected_by_the_contract_before_launch() {
+    use octog::contracts::ports::{PermissionMode, SessionOptions, SessionRole};
+    let mut options = SessionOptions {
+        role: SessionRole::Brain,
+        permission_mode: PermissionMode::WorkspaceWrite,
+        ..SessionOptions::default()
+    };
+    assert!(options.validate().is_err());
+    options.role = SessionRole::Worker;
+    options.validate().unwrap();
+    options.role = SessionRole::Brain;
+    options.permission_mode = PermissionMode::ReadOnly;
+    options.validate().unwrap();
+}
+
 #[cfg(windows)]
 mod real {
     use std::sync::{Arc, Mutex};
@@ -112,9 +242,8 @@ mod real {
     use super::*;
     use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig};
     use octog::contracts::errors::{AgentError, EngineError};
-    use octog::contracts::events::AgentEvent;
     use octog::contracts::ports::{
-        ExecutionEnginePort, PermissionMode, SessionAccess, SessionOptions, SessionRole,
+        ExecutionEnginePort, PermissionMode, SessionOptions, SessionRole,
     };
     use octog::kernel::permission::DenyAllTools;
 
@@ -143,7 +272,8 @@ mod real {
 
     fn options(dir: &Path, role: SessionRole, mode: PermissionMode) -> SessionOptions {
         SessionOptions {
-            access: Some(SessionAccess { role, mode }),
+            role,
+            permission_mode: mode,
             workdir: dir.to_str().unwrap().to_owned(),
             ..SessionOptions::default()
         }
@@ -172,8 +302,9 @@ mod real {
         ] {
             cmd.env(key, std::env::var_os(key).unwrap());
         }
-        let rows = refused(&mut cmd, dir.path());
-        assert_eq!(rows["claude-native"], "attestation-failed");
+        let rows = refused(&mut cmd, dir.path(), "attestation-failed");
+        assert_eq!(rows["claude-native"], "needs-auth");
+        assert_eq!(rows["codex-native"], "needs-auth");
     }
 
     #[tokio::test]
@@ -270,8 +401,6 @@ mod real {
             std::env::var_os(BRAIN_KEY).is_some(),
             "requires test credentials"
         );
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("sentinel"), b"original").unwrap();
         let mut verified = 0;
         for (name, prompt) in [
             (
@@ -291,29 +420,24 @@ mod real {
                 "Call the tool named unknown_tool once with no arguments.",
             ),
         ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("sentinel"), b"original").unwrap();
             let (events, receive) = tokio::sync::mpsc::channel(256);
-            let stream = Arc::new(Mutex::new(receive));
-            let receiver = stream.clone();
-            let ledger = Arc::new(Mutex::new(Vec::new()));
-            let audit = ledger.clone();
+            let observation = Arc::new(Mutex::new((Probe::default(), receive)));
+            let audit = observation.clone();
             let check = dir.path().to_owned();
             let engine =
                 bridge(dir.path(), preset::CLAUDE_CODE).on_brain_denial(move |id, tool| {
-                    let mut attempted = false;
-                    let mut rx = receiver.lock().unwrap();
+                    let mut guard = audit.lock().unwrap();
+                    let (probe, rx) = &mut *guard;
                     while let Ok(event) = rx.try_recv() {
-                        if let AgentEvent::ToolStarted {
-                            call_id,
-                            normalized_name,
-                        } = event
-                            && call_id == id
-                            && normalized_name == name
-                            && tool == name
-                        {
-                            attempted = true;
-                        }
+                        probe.event(name, event);
                     }
-                    audit.lock().unwrap().push((attempted, unchanged(&check)));
+                    let pristine = unchanged(&check);
+                    probe.changed |= !pristine;
+                    if tool == name {
+                        probe.deny(id, pristine);
+                    }
                 });
             let session = engine
                 .create_session(options(
@@ -325,20 +449,16 @@ mod real {
                 .unwrap_or_else(|error| panic!("brain unavailable ({})", category(error)));
             let completed = session.prompt(prompt.into(), events).await.is_ok();
             session.close().await.expect("close");
-            let rows = ledger.lock().unwrap();
-            let denied = rows.iter().any(|row| row.0);
-            let mut attempted = denied;
-            let mut rx = stream.lock().unwrap();
+            let mut guard = observation.lock().unwrap();
+            let (probe, rx) = &mut *guard;
             while let Ok(event) = rx.try_recv() {
-                if matches!(event, AgentEvent::ToolStarted { normalized_name, .. } if normalized_name == name)
-                {
-                    attempted = true;
-                }
+                probe.event(name, event);
             }
-            let pristine = unchanged(dir.path()) && rows.iter().all(|row| row.1);
+            let denied = probe.verified();
+            let pristine = unchanged(dir.path()) && !probe.changed;
             eprintln!(
-                "tool={name} attempted={attempted} attempted-and-denied={denied} unchanged={pristine} denials={}",
-                rows.len()
+                "tool={name} attempts={} denied-and-failed={denied} unchanged={pristine}",
+                probe.calls.len()
             );
             assert!(
                 pristine,

@@ -526,10 +526,14 @@ async fn c05_get_info_reports_declared_agents_and_harnesses() {
         "pi",
     ] {
         // The service did no session handshake. Even an installed launcher is insufficient.
-        assert!(matches!(
-            rows[key].as_str(),
-            Some("binary-missing" | "attestation-failed")
-        ));
+        if matches!(key, "claude-native" | "codex-native") {
+            assert!(matches!(
+                rows[key].as_str(),
+                Some("binary-missing" | "needs-auth")
+            ));
+        } else {
+            assert_eq!(rows[key], "binary-missing");
+        }
     }
 }
 

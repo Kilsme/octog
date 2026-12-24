@@ -14,8 +14,52 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use super::preset::{self, AcpPreset};
 use crate::contracts::errors::{AgentError, EngineError};
 use crate::contracts::harness::ReadinessReason;
+use crate::contracts::ports::{PermissionMode, SessionOptions, SessionRole};
+
+impl AcpPreset {
+    /// Least-privileged mode for a startup probe. No probe needs workspace writes.
+    pub(crate) fn probe_mode(&self) -> PermissionMode {
+        if self.engine_id == preset::CODEX.engine_id {
+            PermissionMode::ReadOnly
+        } else {
+            PermissionMode::Default
+        }
+    }
+
+    /// A mode is meaningful only for its pinned bridge. Never fall back on rejection.
+    pub(super) fn mode_id(&self, mode: PermissionMode) -> Option<&'static str> {
+        match mode {
+            PermissionMode::Default if self.engine_id == preset::CLAUDE_CODE.engine_id => {
+                Some("default")
+            }
+            PermissionMode::ReadOnly if self.engine_id == preset::CODEX.engine_id => {
+                Some("read-only")
+            }
+            PermissionMode::WorkspaceWrite if self.engine_id == preset::CODEX.engine_id => {
+                Some("workspace-write")
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn session_metadata(
+    mode: PermissionMode,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    (mode == PermissionMode::Default).then(|| {
+        serde_json::Map::from_iter([(
+            "claudeCode".to_owned(),
+            serde_json::json!({"options": {
+                "settingSources": [],
+                "settings": {"disableAllHooks": true},
+                "allowDangerouslySkipPermissions": false
+            }}),
+        )])
+    })
+}
 
 fn isolation_error() -> AgentError {
     EngineError::Admission(ReadinessReason::IsolationUnsupported).into()
@@ -78,6 +122,8 @@ pub struct AcpEngineConfig {
     data_dir: PathBuf,
     profile_dir: Option<PathBuf>,
     isolated: bool,
+    service: bool,
+    service_cache: Option<PathBuf>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
     prompt_timeout: Duration,
@@ -94,6 +140,8 @@ impl AcpEngineConfig {
             data_dir: data_dir.into(),
             profile_dir: None,
             isolated: false,
+            service: false,
+            service_cache: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             prompt_timeout: DEFAULT_PROMPT_TIMEOUT,
@@ -241,6 +289,59 @@ impl AcpEngineConfig {
         Ok(())
     }
 
+    /// The service router selects a concrete engine after its caller created the
+    /// default options. Only this trusted construction path may bind that default.
+    pub(super) fn for_service(mut self) -> Self {
+        self.service = true;
+        self
+    }
+
+    pub(super) fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    /// Bind safe defaults after routing. The generic transport has no declarative
+    /// role mapping and cannot host a brain or a worker with an explicit sandbox.
+    pub(super) fn prepare_session(
+        &mut self,
+        engine: &str,
+        options: &mut SessionOptions,
+    ) -> Result<Option<RunDirectory>, AgentError> {
+        let unsupported = || EngineError::Admission(ReadinessReason::ModeUnsupported);
+        let Some(preset) = preset::PRESETS.iter().find(|p| p.engine_id == engine) else {
+            if options.role != SessionRole::Worker
+                || options.permission_mode != PermissionMode::Default
+            {
+                return Err(unsupported().into());
+            }
+            return Ok(None);
+        };
+        if self.service && options.role == SessionRole::Worker {
+            if options.permission_mode == PermissionMode::Default {
+                options.permission_mode = preset.probe_mode();
+            }
+            // Reuse the package cache only, never the credentials or settings of a
+            // persistent profile. An explicitly configured cache takes precedence.
+            let home = self.profile_home(engine_id_suffix(engine));
+            self.service_cache = Some(
+                std::env::var_os("npm_config_cache")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_else(|| {
+                        if cfg!(windows) {
+                            home.join("AppData").join("Local").join("npm-cache")
+                        } else {
+                            home.join(".npm")
+                        }
+                    }),
+            );
+        }
+        preset
+            .mode_id(options.permission_mode)
+            .ok_or_else(unsupported)?;
+        self.isolate(engine).map(Some)
+    }
+
     /// A run session never reuses a profile. Keep the guard until the process tree exits.
     pub(super) fn isolate(&mut self, engine: &str) -> Result<RunDirectory, AgentError> {
         // Restrict the destination names too: env_as otherwise overrides HOME, hooks or
@@ -337,6 +438,9 @@ impl AcpEngineConfig {
             command.env("npm_config_offline", "true");
             command.env("npm_config_ignore_scripts", "true");
             command.env("npm_config_logs_max", "0");
+            if let Some(cache) = &self.service_cache {
+                command.env("npm_config_cache", cache);
+            }
             if engine_id == super::preset::CODEX.engine_id {
                 command.env("CODEX_HOME", profile.join("bridge"));
             }
@@ -580,6 +684,63 @@ mod tests {
         assert_ne!(profile, second.0);
         drop(guard);
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn routed_defaults_preserve_isolation_and_only_reuse_the_package_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        for preset in preset::PRESETS {
+            let mut config = AcpEngineConfig::new(SHELL, dir.path()).for_service();
+            let mut options = SessionOptions::default();
+            let guard = config
+                .prepare_session(preset.engine_id, &mut options)
+                .unwrap()
+                .unwrap();
+            assert_eq!(options.permission_mode, preset.probe_mode());
+            assert!(preset.mode_id(options.permission_mode).is_some());
+            let (command, profile) = config.build_command(preset.engine_id, dir.path()).unwrap();
+            assert_eq!(guard.path(), profile);
+            let cache = env_of(&command, "npm_config_cache").unwrap();
+            assert!(!cache.starts_with(profile));
+            assert_eq!(env_of(&command, "npm_config_offline"), Some("true".into()));
+        }
+    }
+
+    #[test]
+    fn service_defaults_cannot_change_brain_options_or_admit_unknown_bridges() {
+        let config = AcpEngineConfig::new(SHELL, ".");
+        let mut brain = SessionOptions {
+            role: SessionRole::Brain,
+            ..SessionOptions::default()
+        };
+        assert!(
+            config
+                .clone()
+                .for_service()
+                .prepare_session(preset::CODEX.engine_id, &mut brain)
+                .is_err()
+        );
+        assert_eq!(brain.permission_mode, PermissionMode::Default);
+        assert!(
+            config
+                .clone()
+                .prepare_session("acp:other", &mut brain)
+                .is_err()
+        );
+        let mut ordinary = SessionOptions::default();
+        assert!(
+            config
+                .clone()
+                .prepare_session("acp:other", &mut ordinary)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            config
+                .clone()
+                .prepare_session(preset::CODEX.engine_id, &mut ordinary)
+                .is_err()
+        );
     }
 
     fn build(dir: &Path) -> (Command, PathBuf) {

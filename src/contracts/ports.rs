@@ -84,15 +84,6 @@ pub enum PermissionMode {
     WorkspaceWrite,
 }
 
-/// A role cannot be requested without its mandatory mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionAccess {
-    /// Execution role, independent of the harness alias.
-    pub role: SessionRole,
-    /// Must be acknowledged before the session can be used.
-    pub mode: PermissionMode,
-}
-
 /// Parameters for creating a Session.
 ///
 /// Phase 0 keeps this to the minimum set. Phase 1 adds fields according to what the official
@@ -100,8 +91,10 @@ pub struct SessionAccess {
 /// structs are never forwarded through the contract layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOptions {
-    /// Mandatory for declarative runs. Legacy interactive sessions have no run role.
-    pub access: Option<SessionAccess>,
+    /// Assigned by the agent compiler. A bridge cannot change the role.
+    pub role: SessionRole,
+    /// The required permission mode must be acknowledged before admission.
+    pub permission_mode: PermissionMode,
     /// Track the Session belongs to.
     pub track: Track,
     /// Working directory (root path visible to the task).
@@ -153,6 +146,19 @@ impl SystemPromptMode {
 }
 
 impl SessionOptions {
+    /// Validate the compiled declaration before spawning and again at the ACP boundary.
+    pub fn validate(&self) -> Result<(), AgentError> {
+        if self.role == SessionRole::Brain && self.permission_mode == PermissionMode::WorkspaceWrite
+        {
+            return Err(super::errors::EngineError::Admission(
+                super::harness::ReadinessReason::ModeUnsupported,
+            )
+            .into());
+        }
+        self.validate_direct_mcp_mounts()
+            .map_err(AgentError::Permission)
+    }
+
     /// Rejects every direct MCP mount that is not statically declared read-only and local.
     ///
     /// Fail-closed: `SideEffecting` and `Unproven` servers are rejected at wiring time, before an
@@ -187,7 +193,10 @@ impl SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
-            access: None,
+            // The default task engine uses explicit approval. A brain is always assigned
+            // explicitly at compilation, independently of the engine's aliases.
+            role: SessionRole::Worker,
+            permission_mode: PermissionMode::Default,
             track: Track::Chat,
             workdir: ".".to_string(),
             effort: EffortTier::Low,

@@ -247,11 +247,12 @@ impl Harnesses {
             Some(ReadinessStatus::Ready) if matches!(self, Self::Run(_)) => Ok(()),
             status => {
                 let reason = match status {
-                    Some(ReadinessStatus::NotReady(reason)) => *reason,
-                    _ => ReadinessReason::AttestationFailed,
+                    Some(ReadinessStatus::NotReady(reason)) => reason.as_str(),
+                    None => ReadinessReason::BinaryMissing.as_str(),
+                    Some(ReadinessStatus::Ready) => "no run admission",
                 };
                 Err(StorageError::PreconditionFailed {
-                    reason: format!("harness unavailable: {}", reason.as_str()),
+                    reason: format!("harness unavailable: {reason}"),
                 })
             }
         }

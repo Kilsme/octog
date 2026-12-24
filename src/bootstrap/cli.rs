@@ -58,12 +58,16 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         }
         // Never pass a user goal into an unverified session.
         drop(goal);
-        if let Some((info, reason)) = run_preflight(&PathBuf::from(root)) {
+        if let Some(refusal) = run_preflight(&PathBuf::from(root)) {
             println!(
                 "{}",
-                serde_json::json!({"configured_harnesses": info.configured_harnesses})
+                serde_json::json!({"configured_harnesses": refusal.info.configured_harnesses})
             );
-            eprintln!("Run refused: brain not ready ({})", reason.as_str());
+            eprintln!(
+                "Run refused: brain not ready ({}, {})",
+                refusal.bridge,
+                refusal.reason.as_str()
+            );
         } else {
             eprintln!("Run refused: cannot initialize the agent directory");
         }

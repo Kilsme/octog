@@ -134,6 +134,12 @@ impl AcpEngine {
         })
     }
 
+    /// Mark only engines installed in the existing interactive service router.
+    pub(crate) fn for_service(mut self) -> Self {
+        self.config = self.config.for_service();
+        self
+    }
+
     /// Observe brain denials for the confinement audit. The observer has no authority
     /// to release a call and never receives arguments or model output.
     pub fn on_brain_denial(
@@ -175,11 +181,8 @@ impl ExecutionEnginePort for AcpEngine {
         &self,
         options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
-        // RFC 0006 §2.5: side-effecting or unproven direct MCP mounts are rejected before any
-        // Session is established, even for callers that bypass the Engine router.
-        options
-            .validate_direct_mcp_mounts()
-            .map_err(AgentError::Permission)?;
+        // Enforce the compiled role and direct mounts even for callers bypassing the router.
+        options.validate()?;
         let session = AcpSession::connect(
             self.id,
             self.config.clone(),
@@ -211,6 +214,8 @@ impl ExecutionEnginePort for AcpEngine {
 
 /// Commands the driver task accepts while the connection is live.
 enum Command {
+    /// Driver-owned first command. No session handle can request a later change.
+    SetMode,
     Prompt {
         text: String,
         events: mpsc::Sender<AgentEvent>,
@@ -249,14 +254,8 @@ impl AcpSession {
             }));
         }
 
-        let profile = if let Some(access) = options.access {
-            if !assembly::supported(engine_id, access) {
-                return Err(EngineError::Admission(ReadinessReason::ModeUnsupported).into());
-            }
-            Some(config.isolate(engine_id)?)
-        } else {
-            None
-        };
+        let mut options = options;
+        let profile = config.prepare_session(engine_id, &mut options)?;
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready: HandshakeSlot = Arc::new(Mutex::new(Some(ready_tx)));
@@ -429,12 +428,11 @@ struct DriverState {
 impl DriverState {
     /// Run sessions accept no evidence or permission requests before mode acknowledgement.
     fn accepts(&self, id: &str) -> bool {
-        self.options.access.is_none()
-            || (!id.is_empty()
-                && self
-                    .session_id
-                    .lock()
-                    .is_ok_and(|current| current.as_deref() == Some(id)))
+        !id.is_empty()
+            && self
+                .session_id
+                .lock()
+                .is_ok_and(|current| current.as_deref() == Some(id))
     }
 
     /// Pushes one event to the current turn's sink, if any.
@@ -571,11 +569,7 @@ async fn run_session(
     .await;
     match initialized {
         Err(_) => {
-            // A timeout says nothing about *why* the agent stayed silent; its stderr often does.
-            let stderr = agent.lock().await.stderr_text();
-            if state.options.access.is_none() && !stderr.is_empty() {
-                warn!(engine = engine_id, stderr = %stderr, "agent stderr before the handshake timed out");
-            }
+            // Bridge stderr may contain credentials.
             report_handshake(
                 ready,
                 Err(AgentError::Timeout {
@@ -602,12 +596,11 @@ async fn run_session(
             return Ok(());
         }
         Ok(Ok(response)) => {
-            debug!(engine = engine_id, agent = ?response.agent_info, "acp handshake completed");
-            // The handshake is the only place the agent's capabilities are known; assemble the
-            // session request here so `systemPrompt` goes only to an agent that advertises it.
-            new_session = assembly::new_session_request(
+            debug!(engine = engine_id, "acp handshake completed");
+            new_session = assembly::session_request(
                 &state.options,
                 &response.agent_capabilities.session_capabilities,
+                state.config.is_isolated(),
             );
         }
     }
@@ -623,50 +616,51 @@ async fn run_session(
             );
             return Ok(());
         }
-        Ok(Err(error)) if state.options.access.is_some() => {
-            let reason = if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
-                ReadinessReason::NeedsAuth
-            } else if error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS {
-                ReadinessReason::IsolationUnsupported
-            } else {
-                ReadinessReason::AttestationFailed
-            };
-            report_handshake(ready, Err(EngineError::Admission(reason).into()));
-            return Ok(());
-        }
         Ok(Err(error)) => {
-            let early = agent.lock().await.early_exit_error(engine_id).await;
-            report_handshake(
-                ready,
-                Err(startup_failed(
-                    engine_id,
-                    format!(
-                        "{}; session/new also failed: {error}",
-                        failure_reason(&early)
-                    ),
-                )),
-            );
+            let failure = match error.code {
+                agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                    EngineError::Admission(ReadinessReason::NeedsAuth).into()
+                }
+                agent_client_protocol::ErrorCode::INVALID_PARAMS => {
+                    EngineError::Admission(ReadinessReason::IsolationUnsupported).into()
+                }
+                _ => startup_failed(engine_id, "session creation failed".to_string()),
+            };
+            report_handshake(ready, Err(failure));
             return Ok(());
         }
         Ok(Ok(response)) => response.session_id.0.to_string(),
     };
 
-    if let Some(access) = state.options.access {
-        let mode = assembly::set_mode(&session_id, access.mode);
-        if let Err(error) = require_mode(handshake, cx.send_request(mode).block_task()).await {
-            report_handshake(ready, Err(error));
-            return Ok(());
-        }
-    }
-    *state
-        .session_id
-        .lock()
-        .expect("session id lock is not poisoned") = Some(session_id.clone());
-    info!(engine = engine_id, session = %session_id, "acp session created");
-    report_handshake(ready, Ok(session_id.clone()));
-
-    while let Some(command) = commands.recv().await {
+    // Bootstrap the driver internally. connect() is awaiting this handshake and
+    // cannot enqueue a command on a session handle that does not exist yet.
+    let mut command = Command::SetMode;
+    loop {
         match command {
+            Command::SetMode => {
+                if state.config.is_isolated() {
+                    let Some(mode) = assembly::set_mode(engine_id, &session_id, &state.options)
+                    else {
+                        report_handshake(
+                            ready,
+                            Err(EngineError::Admission(ReadinessReason::ModeUnsupported).into()),
+                        );
+                        return Ok(());
+                    };
+                    if let Err(error) =
+                        require_mode(handshake, cx.send_request(mode).block_task()).await
+                    {
+                        report_handshake(ready, Err(error));
+                        return Ok(());
+                    }
+                }
+                *state
+                    .session_id
+                    .lock()
+                    .expect("session id lock is not poisoned") = Some(session_id.clone());
+                info!(engine = engine_id, "acp session created");
+                report_handshake(ready, Ok(session_id.clone()));
+            }
             Command::Prompt {
                 text,
                 events,
@@ -691,6 +685,10 @@ async fn run_session(
                 break;
             }
         }
+        let Some(next) = commands.recv().await else {
+            break;
+        };
+        command = next;
     }
     Ok(())
 }
@@ -739,8 +737,8 @@ async fn serve_prompt(
                         session_id: session_id.to_string(),
                     }));
                 }
-                None => {
-                    // Every handle is gone, so nobody is left to read this turn's result.
+                None | Some(Command::SetMode) => {
+                    // Losing the owner or attempting a mid-turn change ends the session.
                     closed = true;
                     break Err(AgentError::SessionClosed {
                         session_id: session_id.to_string(),
@@ -915,10 +913,7 @@ async fn handle_permission_request(
 
     // Native ACP calls never inherit the worker's grant or an interactive approval.
     // Governed orchestration tools are handled separately by the tool executor.
-    let brain = state
-        .options
-        .access
-        .is_some_and(|access| access.role == SessionRole::Brain);
+    let brain = state.options.role == SessionRole::Brain;
     let handler: &dyn PermissionHandler = if brain {
         &DenyAllTools
     } else {
@@ -1066,7 +1061,7 @@ mod tests {
 
     #[tokio::test]
     async fn brain_denies_native_tools_even_with_a_permissive_worker_policy() {
-        use crate::contracts::ports::{PermissionMode, SessionAccess};
+        use crate::contracts::ports::PermissionMode;
         struct Allow;
         #[async_trait]
         impl PermissionHandler for Allow {
@@ -1085,10 +1080,8 @@ mod tests {
             workdir: ".".into(),
             track: Track::Chat,
             options: SessionOptions {
-                access: Some(SessionAccess {
-                    role: SessionRole::Brain,
-                    mode: PermissionMode::Default,
-                }),
+                role: SessionRole::Brain,
+                permission_mode: PermissionMode::Default,
                 ..SessionOptions::default()
             },
             session_id: Arc::new(Mutex::new(None)),
@@ -1124,7 +1117,7 @@ mod tests {
             assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
         }
         assert_eq!(*audit.lock().unwrap(), names);
-        state.options.access.as_mut().unwrap().role = SessionRole::Worker;
+        state.options.role = SessionRole::Worker;
         let response = handle_permission_request(&state, call("Read")).await;
         assert_eq!(
             serde_json::to_value(response).unwrap(),

@@ -15,29 +15,20 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeRequest, SystemPrompt, SystemPromptMode, TextContent,
 };
 
-use crate::contracts::ports::{
-    PermissionMode, SessionAccess, SessionOptions, SessionRole, SystemPromptMode as SpecMode,
-};
+use crate::contracts::ports::{SessionOptions, SystemPromptMode as SpecMode};
 
-/// Reject mismatched bridge/role pairs before spawning a process.
-pub(super) fn supported(engine: &str, access: SessionAccess) -> bool {
-    match access.mode {
-        PermissionMode::Default => engine == super::preset::CLAUDE_CODE.engine_id,
-        PermissionMode::ReadOnly => engine == super::preset::CODEX.engine_id,
-        PermissionMode::WorkspaceWrite => {
-            engine == super::preset::CODEX.engine_id && access.role == SessionRole::Worker
-        }
-    }
-}
-
-/// The mode is selected once, after session/new, before publishing the session id.
-pub(super) fn set_mode(session_id: &str, mode: PermissionMode) -> SetSessionModeRequest {
-    let id = match mode {
-        PermissionMode::Default => "default",
-        PermissionMode::ReadOnly => "read-only",
-        PermissionMode::WorkspaceWrite => "workspace-write",
-    };
-    SetSessionModeRequest::new(session_id.to_owned(), id)
+/// Derive the wire id from the preset and the immutable session options together.
+pub(super) fn set_mode(
+    engine: &str,
+    session_id: &str,
+    options: &SessionOptions,
+) -> Option<SetSessionModeRequest> {
+    options.validate().ok()?;
+    let preset = super::preset::PRESETS
+        .iter()
+        .find(|preset| preset.engine_id == engine)?;
+    let id = preset.mode_id(options.permission_mode)?;
+    Some(SetSessionModeRequest::new(session_id.to_owned(), id))
 }
 
 /// Builds the `session/new` request for `options` against the agent's advertised session
@@ -46,20 +37,19 @@ pub fn new_session_request(
     options: &SessionOptions,
     capabilities: &SessionCapabilities,
 ) -> NewSessionRequest {
+    session_request(options, capabilities, true)
+}
+
+/// Generic ACP transports do not receive built-in bridge extensions.
+pub(super) fn session_request(
+    options: &SessionOptions,
+    capabilities: &SessionCapabilities,
+    isolated: bool,
+) -> NewSessionRequest {
     let mut request = NewSessionRequest::new(PathBuf::from(&options.workdir))
         .mcp_servers(options.mcp_servers.iter().map(mcp_server).collect());
-    if options
-        .access
-        .is_some_and(|access| access.mode == PermissionMode::Default)
-    {
-        request = request.meta(serde_json::Map::from_iter([(
-            "claudeCode".to_owned(),
-            serde_json::json!({"options": {
-                "settingSources": [],
-                "settings": {"disableAllHooks": true},
-                "allowDangerouslySkipPermissions": false
-            }}),
-        )]));
+    if isolated && let Some(meta) = super::config::session_metadata(options.permission_mode) {
+        request = request.meta(meta);
     }
     if let Some(spec) = &options.system_prompt
         && let Some(prompt) = system_prompt(spec, capabilities)
@@ -109,8 +99,19 @@ pub fn system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contracts::ports::{DirectMcpAccess, DirectMcpServer};
+    use crate::contracts::ports::{DirectMcpAccess, DirectMcpServer, PermissionMode, SessionRole};
     use crate::contracts::skills::SkillRef;
+
+    #[test]
+    fn generic_transports_do_not_receive_preset_metadata() {
+        let request = session_request(&options(), &capabilities(None), false);
+        assert!(
+            serde_json::to_value(request)
+                .unwrap()
+                .get("_meta")
+                .is_none()
+        );
+    }
 
     #[test]
     fn run_requests_only_encode_admitted_modes_and_isolate_settings() {
@@ -121,24 +122,18 @@ mod tests {
             (PermissionMode::ReadOnly, "read-only"),
             (PermissionMode::WorkspaceWrite, "workspace-write"),
         ] {
-            let access = SessionAccess {
-                role: SessionRole::Worker,
-                mode,
-            };
+            options.role = SessionRole::Worker;
+            options.permission_mode = mode;
+            options.validate().unwrap();
+            let first = set_mode(CLAUDE_CODE.engine_id, "sid", &options);
+            let second = set_mode(CODEX.engine_id, "sid", &options);
+            assert_eq!(first.is_some(), mode == PermissionMode::Default);
+            assert_eq!(second.is_some(), mode != PermissionMode::Default);
+            assert!(set_mode("acp:other", "sid", &options).is_none());
             assert_eq!(
-                supported(CLAUDE_CODE.engine_id, access),
-                mode == PermissionMode::Default
-            );
-            assert_eq!(
-                supported(CODEX.engine_id, access),
-                mode != PermissionMode::Default
-            );
-            assert!(!supported("acp:other", access));
-            assert_eq!(
-                serde_json::to_value(set_mode("sid", mode)).unwrap(),
+                serde_json::to_value(first.or(second).unwrap()).unwrap(),
                 serde_json::json!({"sessionId":"sid","modeId":expected})
             );
-            options.access = Some(access);
             let new =
                 serde_json::to_value(new_session_request(&options, &capabilities(None))).unwrap();
             if mode == PermissionMode::Default {
@@ -153,13 +148,17 @@ mod tests {
                 assert!(new.get("_meta").is_none());
             }
         }
-        assert!(!supported(
-            CODEX.engine_id,
-            SessionAccess {
-                role: SessionRole::Brain,
-                mode: PermissionMode::WorkspaceWrite
-            }
+        options.role = SessionRole::Brain;
+        options.permission_mode = PermissionMode::WorkspaceWrite;
+        assert!(matches!(
+            options.validate(),
+            Err(crate::contracts::errors::AgentError::Engine(
+                crate::contracts::errors::EngineError::Admission(
+                    crate::contracts::harness::ReadinessReason::ModeUnsupported
+                )
+            ))
         ));
+        assert!(set_mode(CODEX.engine_id, "sid", &options).is_none());
     }
 
     fn options() -> SessionOptions {
