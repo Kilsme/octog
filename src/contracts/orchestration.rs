@@ -554,6 +554,21 @@ pub trait StandingAuthorizationStore: Send + Sync {
 pub trait AgentResolver: Send + Sync {
     /// The spec of `agent`, or `None` when no such peer is declared.
     fn resolve(&self, agent: &str) -> Option<AgentSpec>;
+
+    /// Whether the root agent may call `sys_session_create` (RFC §1.1: `spawn: true`
+    /// registers the tool). `spawn` is a root-only field, so this is a property of the
+    /// caller's directory, never of the peer being started.
+    fn root_may_spawn(&self) -> bool {
+        false
+    }
+
+    /// Every declared agent, ordered by name.
+    ///
+    /// Read-only directory view backing `sys_session_get_info`. The default returns nothing,
+    /// so a resolver that only answers by name keeps working.
+    fn list(&self) -> Vec<AgentSpec> {
+        Vec::new()
+    }
 }
 
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).

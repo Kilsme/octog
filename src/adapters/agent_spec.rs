@@ -26,6 +26,14 @@ impl AgentResolver for AgentDirectory {
     fn resolve(&self, agent: &str) -> Option<AgentSpec> {
         self.peers.get(agent).cloned()
     }
+
+    fn root_may_spawn(&self) -> bool {
+        self.spec.spawn
+    }
+
+    fn list(&self) -> Vec<AgentSpec> {
+        self.peers.values().cloned().collect()
+    }
 }
 
 /// A compiled agent directory: the root spec and every `agents/<name>/config.yaml`.

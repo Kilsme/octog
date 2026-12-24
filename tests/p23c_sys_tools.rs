@@ -1,0 +1,647 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! P23-C `sys_*` tools through the production composition root (Issue #11 C-5, C-22, C-23).
+//!
+//! Every call goes through `Composition::tool_executor()`, the governed executor the service
+//! uses: PermissionHandler -> `operations(Executing)` -> `SystemToolRouter` -> orchestrator.
+//! Nothing here calls the orchestrator directly, so the tests prove production wiring, not
+//! library behaviour.
+
+use std::sync::Arc;
+
+use octog::bootstrap::composition_root::{ToolGovernance, build_persistent_with_governance};
+use octog::bootstrap::config::Config;
+use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
+use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
+use octog::kernel::policy::NamedPolicy;
+use octog::kernel::policy_scope::ToolExecutionScope;
+use octog::kernel::policy_scope::with_tool_scope;
+use octog::kernel::tool_registry::InternalToolRegistry;
+use octog::runtime::orchestration::{register_sys_tools, shell_command_is_write_class, tool_names};
+use tokio_util::sync::CancellationToken;
+
+type Executor = Arc<dyn ToolExecutor>;
+
+struct Runtime {
+    _temp: tempfile::TempDir,
+    pool: sqlx::SqlitePool,
+    tasks: Arc<octog::adapters::storage::sqlite::ledger::SqliteTaskLedger>,
+    tools: Executor,
+}
+
+/// Builds the production composition with a named policy that allows exactly `tools`.
+async fn runtime(tools: &[&str]) -> Runtime {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let config = Config::new(temp.path());
+    let governance =
+        ToolGovernance::new().with_policy(NamedPolicy::new("test", tools.iter().copied()));
+    let (composition, _publisher) = build_persistent_with_governance(&config, governance)
+        .await
+        .expect("composition");
+    let tools: Executor = composition.tool_executor().expect("tool executor").clone();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        config
+            .database_path()
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    ))
+    .await
+    .expect("pool");
+    let tasks =
+        Arc::new(octog::adapters::storage::sqlite::ledger::SqliteTaskLedger::new(pool.clone()));
+    Runtime {
+        _temp: temp,
+        pool,
+        tasks,
+        tools,
+    }
+}
+
+async fn seed(rt: &Runtime, id: &str, status: TaskStatus, attempt: &str) {
+    rt.tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new(id),
+            status,
+            created_at_millis: 0,
+        })
+        .await
+        .expect("seed task");
+    let session = format!("session-{attempt}");
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES (?, 0)")
+        .bind(&session)
+        .execute(&rt.pool)
+        .await
+        .expect("session");
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+         VALUES (?, ?, ?, 'test', 0)",
+    )
+    .bind(attempt)
+    .bind(id)
+    .bind(&session)
+    .execute(&rt.pool)
+    .await
+    .expect("attempt");
+}
+
+fn scope(task: &str, attempt: &str) -> Arc<ToolExecutionScope> {
+    Arc::new(ToolExecutionScope::new(
+        TaskId::new(task),
+        AttemptId::new(attempt),
+        SessionId::new("session-".to_string() + attempt),
+        Track::Task,
+        ".".to_string(),
+        "snap".to_string(),
+        None,
+        CancellationToken::new(),
+    ))
+}
+
+async fn call(
+    rt: &Runtime,
+    task: &str,
+    attempt: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> octog::contracts::ports::ToolCallOutcome {
+    with_tool_scope(
+        scope(task, attempt),
+        rt.tools.execute(&ToolCallRequest {
+            call_id: "call".to_string(),
+            normalized_name: tool.to_string(),
+            arguments_json: arguments.to_string(),
+        }),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!("tool {tool} must produce an outcome through the governed path: {error}")
+    })
+}
+
+async fn status(rt: &Runtime, id: &str) -> TaskStatus {
+    rt.tasks.get(&TaskId::new(id)).await.unwrap().status
+}
+
+fn body(outcome: &octog::contracts::ports::ToolCallOutcome) -> serde_json::Value {
+    serde_json::from_str(&outcome.output_json).expect("tool output is JSON")
+}
+
+/// Every `sys_*` call is ledgered with its Task / Attempt before it runs, and a call the
+/// policy does not allow is denied with no `Executing` row (C-22 first clause).
+#[tokio::test]
+async fn c22_sys_calls_are_ledgered_and_denied_without_policy() {
+    let rt = runtime(&[tool_names::SESSION_GET_INFO]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+
+    let outcome = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_GET_INFO,
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(outcome.ok);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE tool_name = 'sys_session_get_info'
+         AND task_id = 'parent' AND attempt_id = 'a1' AND status = 'Succeeded'",
+    )
+    .fetch_one(&rt.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 1,
+        "the sys_* call must be ledgered with its Task/Attempt"
+    );
+
+    // `sys_read_inbox` is registered but not allowed by the policy: denied before the ledger.
+    let denied = with_tool_scope(
+        scope("parent", "a1"),
+        rt.tools.execute(&ToolCallRequest {
+            call_id: "call".to_string(),
+            normalized_name: tool_names::READ_INBOX.to_string(),
+            arguments_json: "{}".to_string(),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        denied,
+        Err(octog::contracts::errors::ToolError::Denied { .. })
+    ));
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE tool_name = 'sys_read_inbox'")
+            .fetch_one(&rt.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows, 0,
+        "a denied call must not reach the ledger or the tool"
+    );
+}
+
+/// The registry holds exactly the seven P0 tools, all Task-Track-only (RFC §1.5).
+#[test]
+fn c05_registry_holds_the_seven_sys_tools() {
+    let mut registry = InternalToolRegistry::new();
+    register_sys_tools(&mut registry);
+    let names: Vec<&str> = registry
+        .list()
+        .iter()
+        .map(|spec| spec.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        tool_names::ALL,
+        "the seven P0 tools, ordered by name"
+    );
+    for spec in registry.list() {
+        assert!(
+            spec.allows_track(Track::Task),
+            "{} must be Task-Track-only",
+            spec.name
+        );
+        assert!(
+            !spec.allows_track(Track::Chat),
+            "{} must not be a chat tool",
+            spec.name
+        );
+    }
+}
+
+/// An unregistered `sys_` name never reaches the MCP proxy or the orchestrator.
+#[tokio::test]
+async fn c23_unknown_sys_name_is_refused_by_the_router() {
+    let rt = runtime(&["sys_*"]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let outcome = call(&rt, "parent", "a1", "sys_merge_pr", serde_json::json!({})).await;
+    assert!(!outcome.ok);
+}
+
+/// Write-class detection is conservative: only a provable read-only leading program passes.
+#[test]
+fn c22_shell_write_class_detection_is_conservative() {
+    for read_only in ["ls -la", "cat README.md", "rg -n foo src", "pwd", "echo hi"] {
+        assert!(
+            !shell_command_is_write_class(read_only),
+            "{read_only} is read-only"
+        );
+    }
+    for write in [
+        "rm -rf out",
+        "git push --force",
+        "ls && rm x",
+        "cat a > b",
+        "echo `id`",
+        "echo $(id)",
+        "",
+        "touch x",
+        "C:\\Windows\\System32\\cmd.exe /c dir",
+    ] {
+        assert!(
+            shell_command_is_write_class(write),
+            "{write} is write-class"
+        );
+    }
+}
+
+/// `sys_session_get_history` addresses only descendants: the caller's own Task and a Task
+/// outside its subtree are refused before any event is read.
+#[tokio::test]
+async fn c05_history_is_restricted_to_descendants() {
+    let rt = runtime(&[tool_names::SESSION_GET_HISTORY]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let own = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_GET_HISTORY,
+        serde_json::json!({ "task_id": "parent" }),
+    )
+    .await;
+    assert!(!own.ok, "the caller's own Task is not addressable");
+    let stranger = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_GET_HISTORY,
+        serde_json::json!({ "task_id": "stranger" }),
+    )
+    .await;
+    assert!(
+        !stranger.ok,
+        "a Task outside the subtree is not addressable"
+    );
+}
+
+/// `sys_session_create` refuses an undeclared agent and a `config_path` custom sub-agent
+/// (RFC §1.5), with no child created.
+#[tokio::test]
+async fn c05_session_create_refuses_unknown_agent_and_config_path() {
+    let rt = runtime(&[tool_names::SESSION_CREATE]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let unknown = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_CREATE,
+        serde_json::json!({ "agent": "ghost", "title": "t", "message": "m" }),
+    )
+    .await;
+    assert!(!unknown.ok);
+    let config_path = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_CREATE,
+        serde_json::json!({ "agent": "reviewer", "title": "t", "message": "m", "config_path": "x.yaml" }),
+    )
+    .await;
+    assert!(
+        !config_path.ok,
+        "config_path has no representation and is rejected"
+    );
+    let children: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks")
+        .fetch_one(&rt.pool)
+        .await
+        .unwrap();
+    assert_eq!(children, 0, "a refused create must leave no child");
+}
+
+/// `sys_cancel_task` writes `Cancelled` only when the stop evidence is confirmed. A child
+/// that was never dispatched has nothing alive, so it is cancelled; an already terminal
+/// Task is left untouched (C-09 / C-18 rule through the tool path).
+#[tokio::test]
+async fn c09_cancel_writes_terminal_only_after_stop_evidence() {
+    let rt = runtime(&[tool_names::CANCEL_TASK, tool_names::SESSION_CREATE]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let created = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_CREATE,
+        serde_json::json!({ "agent": "reviewer", "title": "worker", "message": "m" }),
+    )
+    .await;
+    // No agent directory is configured: the create is refused, so seed the child directly.
+    assert!(!created.ok);
+    rt.tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new("parent-worker"),
+            status: TaskStatus::Queued,
+            created_at_millis: 0,
+        })
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO subtasks (task_id, parent_task_id, parent_attempt_id, root_task_id, title, agent, purpose, snapshot_hash, prompt, created_at_millis)
+         VALUES ('parent-worker', 'parent', 'a1', 'parent', 'worker', 'reviewer', 'implement', 'snap', 'm', 0)",
+    )
+    .execute(&rt.pool)
+    .await
+    .unwrap();
+
+    let cancelled = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::CANCEL_TASK,
+        serde_json::json!({ "task_id": "parent-worker" }),
+    )
+    .await;
+    assert!(cancelled.ok);
+    assert_eq!(body(&cancelled)["outcome"], "cancelled");
+    assert_eq!(status(&rt, "parent-worker").await, TaskStatus::Cancelled);
+
+    let again = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::CANCEL_TASK,
+        serde_json::json!({ "task_id": "parent-worker" }),
+    )
+    .await;
+    assert_eq!(body(&again)["outcome"], "already-terminal");
+}
+
+const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
+const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
+/// An agent directory with one spawnable `worker` peer, plus the TOML that declares it.
+fn agent_directory() -> (tempfile::TempDir, String) {
+    let dir = tempfile::TempDir::new().expect("agent dir");
+    let root = dir.path().join("agents");
+    std::fs::create_dir_all(root.join("worker")).expect("mkdir");
+    std::fs::write(dir.path().join("config.yaml"), ROOT_YAML).expect("root yaml");
+    std::fs::write(root.join("worker/config.yaml"), WORKER_YAML).expect("worker yaml");
+    let toml = format!(
+        "[agent_defaults]\nagent_dir = \"{}\"\n",
+        dir.path().display().to_string().replace('\\', "/")
+    );
+    (dir, toml)
+}
+
+async fn runtime_with_agents(tools: &[&str]) -> (Runtime, tempfile::TempDir) {
+    let (agents, toml) = agent_directory();
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let config = Config::new(temp.path())
+        .with_signal_sources_toml(&toml)
+        .expect("config");
+    let governance =
+        ToolGovernance::new().with_policy(NamedPolicy::new("test", tools.iter().copied()));
+    let (composition, _publisher) = build_persistent_with_governance(&config, governance)
+        .await
+        .expect("composition");
+    let tools: Executor = composition.tool_executor().expect("tool executor").clone();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        config
+            .database_path()
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    ))
+    .await
+    .expect("pool");
+    let tasks =
+        Arc::new(octog::adapters::storage::sqlite::ledger::SqliteTaskLedger::new(pool.clone()));
+    (
+        Runtime {
+            _temp: temp,
+            pool,
+            tasks,
+            tools,
+        },
+        agents,
+    )
+}
+
+/// `sys_session_send` creates the child slot with the declared agent's harness and charges
+/// the parent Attempt quota; the 7th send is refused (C-01 / C-03 through production wiring).
+#[tokio::test]
+async fn c05_session_send_creates_child_through_production_wiring() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let mut child_id = String::new();
+    for attempt in 1..=6 {
+        let outcome = call(
+            &rt,
+            "parent",
+            "a1",
+            tool_names::SESSION_SEND,
+            serde_json::json!({ "agent": "worker", "title": "review", "message": "m" }),
+        )
+        .await;
+        assert!(outcome.ok, "send {attempt} must succeed");
+        let value = body(&outcome);
+        assert_eq!(value["engine_id"], "codex-native");
+        assert_eq!(
+            value["quota_used"], attempt,
+            "each send charges the parent Attempt"
+        );
+        child_id = value["child_task_id"].as_str().unwrap().to_string();
+    }
+    assert_eq!(status(&rt, &child_id).await, TaskStatus::Queued);
+    let seventh = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "worker", "title": "other", "message": "m" }),
+    )
+    .await;
+    assert!(
+        !seventh.ok,
+        "the 7th dispatch of one parent Attempt is refused"
+    );
+}
+
+/// `sys_session_create` starts a child from an operator-admitted agent id, shares the quota
+/// with `sys_session_send`, and reports the worker as queued for the scheduler.
+#[tokio::test]
+async fn c05_session_create_starts_a_declared_agent() {
+    let (rt, _agents) =
+        runtime_with_agents(&[tool_names::SESSION_CREATE, tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let sent = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "worker", "title": "a", "message": "m" }),
+    )
+    .await;
+    assert_eq!(body(&sent)["quota_used"], 1);
+    let created = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_CREATE,
+        serde_json::json!({ "agent": "worker", "title": "b", "message": "m" }),
+    )
+    .await;
+    assert!(created.ok);
+    let value = body(&created);
+    assert_eq!(
+        value["quota_used"], 2,
+        "create shares the dispatch quota with send (D5)"
+    );
+    assert_eq!(value["engine_id"], "codex-native");
+    assert_eq!(value["worker_start"], "queued");
+    let child = value["child_task_id"].as_str().unwrap();
+    assert_eq!(status(&rt, child).await, TaskStatus::Queued);
+}
+
+/// `sys_session_get_info` reports every declared agent and the harness it resolves to.
+#[tokio::test]
+async fn c05_get_info_reports_declared_agents_and_harnesses() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_GET_INFO]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let outcome = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_GET_INFO,
+        serde_json::json!({}),
+    )
+    .await;
+    let value = body(&outcome);
+    assert_eq!(value["spawnable_agents"], serde_json::json!(["worker"]));
+    assert_eq!(value["configured_harnesses"][0]["harness"], "codex-native");
+}
+
+/// `sys_session_get_history` returns the real event history of a descendant.
+#[tokio::test]
+async fn c05_history_returns_descendant_events() {
+    let (rt, _agents) =
+        runtime_with_agents(&[tool_names::SESSION_SEND, tool_names::SESSION_GET_HISTORY]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let sent = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "worker", "title": "hist", "message": "m" }),
+    )
+    .await;
+    let child = body(&sent)["child_task_id"].as_str().unwrap().to_string();
+    // The child was created `Queued`: its creation is the first event of its own history.
+    sqlx::query("INSERT INTO task_events (task_id, seq, kind, payload, created_at) VALUES (?, 1, 'child_created', '{}', 0)")
+        .bind(&child)
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    let history = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_GET_HISTORY,
+        serde_json::json!({ "task_id": child }),
+    )
+    .await;
+    assert!(history.ok);
+    let events = body(&history);
+    assert_eq!(events[0]["kind"], "child_created");
+}
+
+/// C-22: a read-only shell command runs through the governed boundary and returns output.
+#[tokio::test]
+async fn c22_read_only_shell_command_runs() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::OS_SHELL]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let command = "echo octog-shell-ok";
+    let outcome = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::OS_SHELL,
+        serde_json::json!({ "command": command }),
+    )
+    .await;
+    assert!(outcome.ok, "a read-only command runs");
+    let value = body(&outcome);
+    assert!(value["ok"].as_bool().unwrap());
+    assert!(value["stdout"].as_str().unwrap().contains("octog-shell-ok"));
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE tool_name = 'sys_os_shell' AND status = 'Succeeded'",
+    )
+    .fetch_one(&rt.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "the shell command is ledgered");
+}
+
+/// C-22 / C-23: a write-class command is denied with zero execution when the caller runs
+/// under a read-only purpose, even if the policy allows the tool.
+#[tokio::test]
+async fn c23_write_class_shell_is_denied_under_read_only_purpose() {
+    let (rt, _agents) =
+        runtime_with_agents(&[tool_names::OS_SHELL, tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let sent = call(
+        &rt,
+        "parent",
+        "a1",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "worker", "title": "reviewer", "message": "m" }),
+    )
+    .await;
+    let reviewer = body(&sent)["child_task_id"].as_str().unwrap().to_string();
+    // The child runs as a reviewer: `review` is read-only.
+    sqlx::query("UPDATE subtasks SET purpose = 'review' WHERE task_id = ?")
+        .bind(&reviewer)
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    // The child already exists (Queued): move it to Running and give it an Attempt so it
+    // can issue a tool call of its own.
+    sqlx::query("UPDATE tasks SET status = 'running' WHERE id = ?")
+        .bind(&reviewer)
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    let session = "session-r1";
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES (?, 0)")
+        .bind(session)
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+         VALUES ('r1', ?, ?, 'test', 0)",
+    )
+    .bind(&reviewer)
+    .bind(session)
+    .execute(&rt.pool)
+    .await
+    .unwrap();
+
+    let marker = std::env::temp_dir().join(format!("octog-c23-{}.txt", std::process::id()));
+    let write = format!("echo pwned > \"{}\"", marker.display());
+    let outcome = call(
+        &rt,
+        &reviewer,
+        "r1",
+        tool_names::OS_SHELL,
+        serde_json::json!({ "command": write }),
+    )
+    .await;
+    assert!(
+        !outcome.ok,
+        "a write-class command under `review` is denied"
+    );
+    assert!(
+        !marker.exists(),
+        "a denied command must have zero side effects"
+    );
+    let _ = std::fs::remove_file(&marker);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE tool_name = 'sys_os_shell' AND task_id = ? AND status = 'Succeeded'",
+    )
+    .bind(&reviewer)
+    .fetch_one(&rt.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0, "the denied command never ran");
+}

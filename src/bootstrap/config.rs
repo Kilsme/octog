@@ -83,6 +83,7 @@ pub struct Config {
     notification_policy: NotificationPolicyConfig,
     evolution: Option<EvolutionSettings>,
     workspace_plugin_paths: Vec<PathBuf>,
+    agent_dir: Option<PathBuf>,
 }
 
 /// Plain settings of one `[[signal_sources]]` entry; concrete adapters are built only by the
@@ -232,6 +233,7 @@ impl Config {
             notification_policy: NotificationPolicyConfig::default(),
             evolution: None,
             workspace_plugin_paths: Vec::new(),
+            agent_dir: None,
         }
     }
 
@@ -263,6 +265,8 @@ impl Config {
     /// evolution error by the parser that owns those tables, not by the signal-source parsers.
     pub fn with_signal_sources_toml(mut self, input: &str) -> Result<Self, ConfigError> {
         self.evolution = evolution_from_toml(input)?;
+        self.workspace_plugin_paths = agent_defaults_from_toml(input)?;
+        self.agent_dir = agent_dir_from_toml(input)?;
         self.signal_sources = signal_sources_from_toml(input)?;
         self.notification_policy = notification_policy_from_toml(input)?;
         self.resolve_evolution_paths()?;
@@ -347,6 +351,7 @@ impl Config {
             signal_sources_file_evolution(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let workspace_plugin_paths =
             agent_defaults_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
+        let agent_dir = agent_dir_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let (signal_sources, notification_policy) =
             signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
@@ -422,6 +427,7 @@ impl Config {
             notification_policy,
             evolution,
             workspace_plugin_paths,
+            agent_dir,
         };
         config.resolve_evolution_paths()?;
         Ok(config)
@@ -436,6 +442,13 @@ impl Config {
     /// (RFC 0006 §2.6 item 3, source priority 2). Paths are kept exactly as written.
     pub fn workspace_plugin_paths(&self) -> &[PathBuf] {
         &self.workspace_plugin_paths
+    }
+
+    /// Agent directory declared by `[agent_defaults] agent_dir` (RFC 0006 §1.1), the source
+    /// of the peers `sys_session_send` / `sys_session_create` may start. `None` when no
+    /// directory is declared: the tools stay registered but refuse every spawn.
+    pub fn agent_dir(&self) -> Option<&Path> {
+        self.agent_dir.as_deref()
     }
 
     /// SQLite database path: `${data_dir}/octog.db`.
@@ -897,6 +910,11 @@ pub fn agent_defaults_from_toml(input: &str) -> Result<Vec<PathBuf>, ConfigError
         let Some((key, value)) = line.split_once('=') else {
             return Err(agent_defaults_error("entry", "expected field = value"));
         };
+        // `agent_dir` is parsed by `agent_dir_from_toml`; it is accepted here so the table
+        // tolerates both keys.
+        if key.trim() == "agent_dir" {
+            continue;
+        }
         if key.trim() != "workspace_plugin_paths" {
             return Err(agent_defaults_error("field", "unknown field"));
         }
@@ -937,6 +955,63 @@ pub(super) fn agent_defaults_from_file(path: Option<&OsStr>) -> Result<Vec<PathB
     let input =
         String::from_utf8(bytes).map_err(|_| agent_defaults_error("file", "must be UTF-8"))?;
     agent_defaults_from_toml(&input)
+}
+
+/// Parses `[agent_defaults] agent_dir = "<dir>"` from the settings file.
+///
+/// The agent directory is where the declared peers a `sys_session_*` tool may start live
+/// (RFC 0006 §1.1). The key is optional; when absent no peer is spawnable and every
+/// `sys_session_send` / `sys_session_create` is refused as an unknown agent. The directory
+/// itself is validated by the composition root when the orchestrator is built, not here.
+pub fn agent_dir_from_toml(input: &str) -> Result<Option<PathBuf>, ConfigError> {
+    let mut agent_dir = None;
+    let mut inside = false;
+    for logical in logical_lines(input) {
+        let line = logical.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            inside = line == "[agent_defaults]";
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(agent_defaults_error("entry", "expected field = value"));
+        };
+        if key.trim() != "agent_dir" {
+            continue;
+        }
+        if agent_dir.is_some() {
+            return Err(agent_defaults_error("field", "duplicate field"));
+        }
+        let end = quoted_string_end(value.trim())
+            .ok_or_else(|| agent_defaults_error("agent_dir", "expected a quoted path"))?;
+        match parse_raw_value(&value.trim()[..end]) {
+            Some(RawValue::String(text)) if !text.trim().is_empty() => {
+                agent_dir = Some(PathBuf::from(text));
+            }
+            _ => {
+                return Err(agent_defaults_error(
+                    "agent_dir",
+                    "expected a non-empty path",
+                ));
+            }
+        }
+    }
+    Ok(agent_dir)
+}
+
+pub(super) fn agent_dir_from_file(path: Option<&OsStr>) -> Result<Option<PathBuf>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path).map_err(|_| agent_defaults_error("file", "cannot be read"))?;
+    let input =
+        String::from_utf8(bytes).map_err(|_| agent_defaults_error("file", "must be UTF-8"))?;
+    agent_dir_from_toml(&input)
 }
 
 fn agent_defaults_error(field: &'static str, reason: &'static str) -> ConfigError {

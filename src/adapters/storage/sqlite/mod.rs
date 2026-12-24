@@ -25,6 +25,10 @@ use sqlx::{
 
 use crate::contracts::errors::StorageError;
 
+/// The SQLite connection pool type, re-exported so the composition root can pass a pool to
+/// the storage adapters without naming the storage driver itself (spec §3.2 item 5).
+pub type Pool = SqlitePool;
+
 /// Opens a SQLite pool with the mandatory WAL and fail-fast write-transaction configuration.
 ///
 /// Write transactions must use [`begin_immediate`]; `busy_timeout` protects ordinary blocking

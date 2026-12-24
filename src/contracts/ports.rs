@@ -336,7 +336,7 @@ pub struct CreateTaskRequest {
 }
 
 /// A Task event with its database-assigned sequence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StoredTaskEvent {
     /// Event sequence, monotonically increasing within one Task.
     pub seq: u64,
@@ -386,6 +386,15 @@ pub trait TaskRepository: Send + Sync {
     ) -> Result<Option<StoredTaskEvent>, StorageError> {
         let _ = task_id;
         Ok(None)
+    }
+
+    /// Every event of a Task in sequence order.
+    ///
+    /// Read-only history for the owning runtime. The default returns no events, so adapters
+    /// that do not persist events keep working; adapters that do override it.
+    async fn events(&self, task_id: &TaskId) -> Result<Vec<StoredTaskEvent>, StorageError> {
+        let _ = task_id;
+        Ok(Vec::new())
     }
 
     /// Lists Tasks ordered by creation time and id.
