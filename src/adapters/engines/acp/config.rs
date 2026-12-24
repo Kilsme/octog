@@ -43,6 +43,7 @@ pub struct AcpEngineConfig {
     handshake_timeout: Duration,
     shutdown_grace: Duration,
     prompt_timeout: Duration,
+    vendor: Option<String>,
 }
 
 impl AcpEngineConfig {
@@ -57,7 +58,19 @@ impl AcpEngineConfig {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             prompt_timeout: DEFAULT_PROMPT_TIMEOUT,
+            vendor: None,
         }
+    }
+
+    /// Declares the model vendor this harness serves (RFC 0006 D7).
+    pub fn vendor(mut self, vendor: Option<String>) -> Self {
+        self.vendor = vendor;
+        self
+    }
+
+    /// The declared model vendor, if any.
+    pub fn vendor_value(&self) -> Option<&str> {
+        self.vendor.as_deref()
     }
 
     /// Appends one command-line argument.

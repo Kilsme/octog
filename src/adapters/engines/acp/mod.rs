@@ -149,6 +149,10 @@ impl ExecutionEnginePort for AcpEngine {
         self.id
     }
 
+    fn vendor(&self) -> &str {
+        self.config.vendor_value().unwrap_or("")
+    }
+
     async fn create_session(
         &self,
         options: SessionOptions,

@@ -195,7 +195,7 @@ impl WorktreeStateValidator for GitWorktreeAdapter {
     }
 }
 
-fn run_git(root: &Path, arguments: &[&str]) -> Result<(), StorageError> {
+pub(super) fn run_git(root: &Path, arguments: &[&str]) -> Result<(), StorageError> {
     git_output(root, arguments).map(|_| ())
 }
 

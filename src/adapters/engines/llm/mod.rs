@@ -42,7 +42,7 @@ use crate::contracts::ports::{
 };
 use crate::kernel::tool_name::normalize_tool_call;
 
-use self::config::LlmEngineConfig;
+use self::config::{LlmEngineConfig, ProviderKind};
 use self::stream::{CompleteToolCall, SseDecoder, SseLine, ToolCallBuffer, parse_delta};
 
 /// Longest provider error message quoted back in an error, in characters.
@@ -106,6 +106,15 @@ impl ModelProviderEngine {
 impl ExecutionEnginePort for ModelProviderEngine {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The wire dialect names the vendor only for OpenAI itself; a "compatible" endpoint is
+    /// some other vendor octog cannot name, so it stays undeclared rather than guessed.
+    fn vendor(&self) -> &str {
+        match self.config.provider_kind() {
+            ProviderKind::OpenAi => "openai",
+            ProviderKind::OpenAiCompatible => "",
+        }
     }
 
     async fn create_session(

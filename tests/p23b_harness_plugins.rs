@@ -173,6 +173,64 @@ fn plugin_shadowing_a_builtin_name_is_quarantined() {
     assert!(row(&loaded, &by_alias).reason.contains("`codex-native`"));
 }
 
+/// RFC 0006 D7 (P23-C C-15): a plugin may declare its model vendor; a declared vendor is a
+/// non-blank string, and the built-in presets carry theirs.
+#[test]
+fn plugin_manifest_declares_an_optional_model_vendor() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let user = dir.path().join("user/plugins");
+    write_plugin(
+        dir.path(),
+        "user/plugins",
+        "v",
+        "id: acp:v\ntransport: acp-stdio\ncommand: v\nvendor: acme\n",
+    );
+    write_plugin(
+        dir.path(),
+        "user/plugins",
+        "s",
+        "id: acp:s\ntransport: acp-stdio\ncommand: s\n",
+    );
+    let loaded = load(&discovery(Some(&user)));
+    let by_id = |id: &str| {
+        loaded
+            .list()
+            .into_iter()
+            .find(|descriptor| descriptor.id == id)
+            .unwrap_or_else(|| panic!("no descriptor {id}"))
+    };
+    assert_eq!(by_id("acp:v").vendor.as_deref(), Some("acme"));
+    assert_eq!(by_id("acp:s").vendor, None, "vendor is optional");
+    let empty = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "e",
+        "id: acp:e\ntransport: acp-stdio\ncommand: e\nvendor: \"\"\n",
+    );
+    assert_eq!(
+        octog::adapters::engines::acp::plugin::parse_manifest(empty.to_str().unwrap()).unwrap_err(),
+        "vendor must not be empty"
+    );
+    let listed = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "l",
+        "id: acp:l\ntransport: acp-stdio\ncommand: l\nvendor: [a]\n",
+    );
+    assert_eq!(
+        octog::adapters::engines::acp::plugin::parse_manifest(listed.to_str().unwrap())
+            .unwrap_err(),
+        "vendor must be a string"
+    );
+    let builtins: Vec<(String, Option<String>)> =
+        octog::adapters::engines::acp::descriptor::builtins()
+            .into_iter()
+            .map(|descriptor| (descriptor.id, descriptor.vendor))
+            .collect();
+    assert!(builtins.contains(&("acp:claude-code".to_string(), Some("anthropic".to_string()))));
+    assert!(builtins.contains(&("acp:codex".to_string(), Some("openai".to_string()))));
+}
+
 /// Review P2: the same path named twice under one source is parsed once, not audited as a
 /// self-conflict.
 #[test]

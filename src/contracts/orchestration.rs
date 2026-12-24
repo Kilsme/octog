@@ -623,6 +623,8 @@ pub struct LaunchCommand {
     pub arguments: Vec<String>,
     /// Host variables copied into the child, by name.
     pub env_allowlist: Vec<String>,
+    /// Model vendor the harness serves (RFC 0006 D7); `None` when the registry does not say.
+    pub vendor: Option<String>,
 }
 
 /// Identity of one spawned worker.
@@ -660,6 +662,117 @@ pub trait WorktreeRecordStore: Send + Sync {
 
     /// Deletes the record. Only called after the worktree was removed.
     async fn delete(&self, child_task_id: &TaskId) -> Result<(), StorageError>;
+}
+
+/// An immutable review snapshot of one Task's worktree (RFC 0006 §2.6 item 2, C-13).
+///
+/// The snapshot is a detached worktree at the implementer's `HEAD` when the review starts. A
+/// reviewer works in it, never in the implementer's worktree, so later edits cannot change
+/// what is under review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewSnapshot {
+    /// Snapshot identifier, unique per creation.
+    pub snapshot_id: String,
+    /// Implementer Task the snapshot was taken from.
+    pub task_id: TaskId,
+    /// Commit the snapshot is pinned to.
+    pub commit_sha: String,
+    /// SHA-256 of the diff against the snapshot's base commit.
+    pub diff_digest: String,
+    /// Commit the diff is taken against.
+    pub base_commit: String,
+    /// Absolute path of the detached reviewer worktree.
+    pub worktree_path: String,
+    /// Model vendor of the implementer (RFC D7).
+    pub implementer_vendor: Option<String>,
+}
+
+/// The result a reviewer binds to one snapshot (RFC 0006 §2.6 item 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewResult {
+    /// Snapshot the result is about.
+    pub snapshot_id: String,
+    /// Commit the reviewer saw; must equal the snapshot's `commit_sha`.
+    pub commit_sha: String,
+    /// Diff digest the reviewer saw; must equal the snapshot's `diff_digest`.
+    pub diff_digest: String,
+    /// Engine the reviewer ran on.
+    pub reviewer_engine_id: String,
+    /// Model vendor of the reviewer (RFC D7).
+    pub reviewer_vendor: Option<String>,
+    /// Whether the change is accepted.
+    pub accepted: bool,
+    /// Operator who released the same-vendor warning, when one was required.
+    pub vendor_release_by: Option<String>,
+}
+
+/// Why a review result was not applied.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReviewRefusal {
+    /// Persistence failed.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// No snapshot exists under that id.
+    #[error("review snapshot `{0}` does not exist")]
+    UnknownSnapshot(String),
+    /// The result describes another commit or diff than the snapshot: it is stale and must
+    /// not be applied to the version under review.
+    #[error("review result does not match snapshot `{snapshot_id}` (commit or diff changed)")]
+    StaleResult {
+        /// Snapshot the result was bound to.
+        snapshot_id: String,
+    },
+    /// The implementer's worktree moved on after the snapshot; the result applies to the old
+    /// version only.
+    #[error("implementer worktree changed after snapshot `{0}`")]
+    ImplementerMovedOn(String),
+    /// Reviewer and implementer run on the same model vendor: the operator must release it.
+    #[error("same model vendor `{vendor}` reviewed itself; operator release required")]
+    VendorReleaseRequired {
+        /// The shared vendor.
+        vendor: String,
+    },
+    /// A result was already bound to this snapshot.
+    #[error("snapshot `{0}` already has a review result")]
+    AlreadyReviewed(String),
+}
+
+/// Persistence of review snapshots and their bound results (migration `0019`).
+#[async_trait]
+pub trait ReviewSnapshotRepository: Send + Sync {
+    /// Records a new snapshot.
+    async fn create(&self, snapshot: ReviewSnapshot) -> Result<(), StorageError>;
+
+    /// Loads one snapshot.
+    async fn get(&self, snapshot_id: &str) -> Result<Option<ReviewSnapshot>, StorageError>;
+
+    /// The newest snapshot of one Task.
+    async fn latest_of_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ReviewSnapshot>, StorageError>;
+
+    /// Binds one result to its snapshot; a second result for a snapshot is refused.
+    async fn bind(&self, result: ReviewResult) -> Result<(), ReviewRefusal>;
+
+    /// The result bound to one snapshot, when there is one.
+    async fn result_of(&self, snapshot_id: &str) -> Result<Option<ReviewResult>, StorageError>;
+}
+
+/// Creates immutable review snapshots of a Task worktree (RFC 0006 §2.6 item 2).
+#[async_trait]
+pub trait ReviewSnapshots: Send + Sync {
+    /// The `HEAD` commit of a worktree, or an error when it is not a Git worktree.
+    async fn head_of(&self, workdir: &str) -> Result<String, StorageError>;
+
+    /// Creates a detached worktree of `task_id`'s worktree at its current `HEAD` and returns
+    /// the snapshot identity (commit, diff digest against `base`).
+    async fn snapshot(
+        &self,
+        task_id: &TaskId,
+        workdir: &str,
+        base: &str,
+    ) -> Result<ReviewSnapshot, StorageError>;
 }
 
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).

@@ -27,6 +27,7 @@ pub mod retention_orchestration_api;
 pub mod retention_orchestration_audit;
 pub mod retention_orchestration_host;
 pub mod retention_orchestration_http;
+pub mod review;
 
 pub mod background_track;
 pub mod service_lifecycle;
