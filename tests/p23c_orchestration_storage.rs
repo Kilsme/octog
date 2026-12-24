@@ -7,17 +7,21 @@
 
 use octog::adapters::storage::sqlite::ledger::{SqliteStartupReconciliation, SqliteTaskLedger};
 use octog::adapters::storage::sqlite::orchestration::{
-    SqliteAgentInbox, SqliteParentWaitRepository, SqliteSubTaskRepository,
+    SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
+    SqliteSubTaskRepository,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use octog::contracts::orchestration::{
     AgentInbox, CreateChildOutcome, CreateChildRefusal, CreateChildRequest, DeliveryOutcome,
     DispatchRecord, DispatchRefusal, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository,
-    ParkOutcome, Purpose, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
+    ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict, StopVerdictReason,
+    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
 use octog::contracts::ports::{CreateTaskRequest, StartupReconciliation, TaskRepository};
 use sqlx::SqlitePool;
+use std::future::Future;
+use std::pin::Pin;
 use tempfile::TempDir;
 
 async fn pool() -> (SqlitePool, TempDir) {
@@ -83,6 +87,121 @@ fn lineage(child: &str, parent: &str, attempt: &str, title: &str, agent: &str) -
         snapshot_hash: "hash".to_string(),
         prompt: format!("do {title}"),
     }
+}
+
+fn evidence(operation: &str, pid: u32, start: &str, tree: &str) -> ProcessEvidence {
+    ProcessEvidence {
+        operation_id: OperationId::new(operation),
+        pid,
+        process_start: start.to_string(),
+        tree_snapshot: tree.to_string(),
+        recorded_at_millis: 1,
+    }
+}
+
+fn probe(
+    alive: &[(&str, u32, &str)],
+) -> octog::adapters::storage::sqlite::orchestration::ProcessProbe {
+    let alive: Vec<(u32, String)> = alive
+        .iter()
+        .map(|(_, pid, start)| (*pid, (*start).to_string()))
+        .collect();
+    std::sync::Arc::new(move |pid, start| {
+        let alive = alive.clone();
+        Box::pin(async move {
+            if start == "fault" {
+                Err(())
+            } else {
+                Ok(alive.contains(&(pid, start)))
+            }
+        }) as Pin<Box<dyn Future<Output = Result<bool, ()>> + Send>>
+    })
+}
+
+fn faulting_probe() -> octog::adapters::storage::sqlite::orchestration::ProcessProbe {
+    std::sync::Arc::new(|_pid, _start| {
+        Box::pin(async { Err(()) }) as Pin<Box<dyn Future<Output = Result<bool, ()>> + Send>>
+    })
+}
+
+/// C-18: the SQLite verdict mapping is fail-closed — TreeGone is the only Confirmed path,
+/// any recorded identity alive keeps the tree Alive, and a probe fault never confirms.
+#[tokio::test]
+async fn c18_stop_evidence_verdict_mapping() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "child-c18", "running").await;
+    seed_attempt(&pool, "child-c18", "att-c18", false).await;
+    sqlx::query("INSERT INTO operations (id, task_id, status, args_hash, created_at, attempt_id) VALUES ('op', 'child-c18', 'executing', 'hash', 0, 'att-c18')")
+        .execute(&pool)
+        .await
+        .expect("seed operation");
+    let evidence_store = SqliteProcessStopEvidence::new(pool.clone(), probe(&[]));
+    let child = TaskId::new("child-c18");
+
+    // No recorded spawn: nothing was started, so nothing can be alive.
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::TreeGone
+    );
+    assert_eq!(
+        evidence_store.is_stopped(&child).await.unwrap(),
+        StopVerdict::Confirmed
+    );
+
+    // Root gone, descendant gone: whole tree confirmed.
+    evidence_store
+        .record(child.clone(), evidence("op", 10, "root-start", "[]"))
+        .await
+        .expect("record root");
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::TreeGone
+    );
+
+    // A descendant alive with its recorded identity: first alive PID is reported.
+    let alive =
+        SqliteProcessStopEvidence::new(pool.clone(), probe(&[("op", 11, "descendant-start")]));
+    evidence_store
+        .record(
+            child.clone(),
+            evidence("op", 10, "root-start", "[[11,\"descendant-start\"]]"),
+        )
+        .await
+        .expect("record tree");
+    assert_eq!(
+        alive.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::TrackedProcessAlive { pid: 11 }
+    );
+    assert_eq!(alive.is_stopped(&child).await.unwrap(), StopVerdict::Alive);
+
+    // Empty recorded identity: the worker died before its handle was recorded.
+    evidence_store
+        .record(child.clone(), evidence("op", 10, "", "[]"))
+        .await
+        .expect("record empty identity");
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::NoIdentity
+    );
+    assert_eq!(
+        evidence_store.is_stopped(&child).await.unwrap(),
+        StopVerdict::Unconfirmed
+    );
+
+    // Probe fault: the tree state is unknown and never confirmed.
+    let fault = SqliteProcessStopEvidence::new(pool.clone(), faulting_probe());
+    evidence_store
+        .record(child.clone(), evidence("op", 10, "root-start", "[]"))
+        .await
+        .expect("record fault");
+    assert_eq!(
+        fault.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::ProbeFault
+    );
+    assert_eq!(
+        fault.is_stopped(&child).await.unwrap(),
+        StopVerdict::Unconfirmed
+    );
 }
 
 /// C-01: the stored lineage round-trips the snapshot hash and the prompt the child runs on.

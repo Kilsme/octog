@@ -1183,9 +1183,11 @@ impl StandingAuthorizationStore for SqliteStandingAuthorizationStore {
     }
 }
 
-/// Live process probe: `(pid, process_start) -> alive`.
-pub type ProcessProbe =
-    Arc<dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+/// Live process probe: `(pid, process_start) -> alive`, or a fault when the probe itself
+/// cannot determine the answer (I/O error, timeout). Faults fail closed as `ProbeFault`.
+pub type ProcessProbe = Arc<
+    dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = Result<bool, ()>> + Send>> + Send + Sync,
+>;
 
 /// SQLite process-stop evidence adapter.
 #[derive(Clone)]
@@ -1301,8 +1303,12 @@ impl ProcessStopEvidence for SqliteProcessStopEvidence {
         let mut members = vec![(evidence.pid, evidence.process_start.clone())];
         members.extend(tree);
         for (pid, start) in members {
-            if (self.probe)(pid, start).await {
-                return Ok(StopVerdictReason::TrackedProcessAlive { pid });
+            match (self.probe)(pid, start).await {
+                Err(()) => return Ok(StopVerdictReason::ProbeFault),
+                Ok(true) => {
+                    return Ok(StopVerdictReason::TrackedProcessAlive { pid });
+                }
+                Ok(false) => {}
             }
         }
         Ok(StopVerdictReason::TreeGone)
