@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: ACP 会话约束与就绪类别"
+title: "RFC 0057: ACP 会话约束与就绪类别"
 description: "提案：让 RFC 0006 §2.6 的强制 set_mode、配置隔离与 brain 角色拒绝在 ACP adapter 中可实现、可验证；扩展就绪失败类别；把 brain 约束表述为 octog 权限执行点的拒绝，并以真实桥探针验证。"
 ---
 
-[English](0000-acp-session-confinement-and-readiness.en.md) | 简体中文
+[English](0057-acp-session-confinement-and-readiness.en.md) | 简体中文
 
 - Proposal Name: `acp_session_confinement_and_readiness`
 - Start Date: 2026-12-24
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#57](https://github.com/octog/octog/pull/57)
 - Tracking Issue: [octog/octog#12](https://github.com/octog/octog/issues/12)（P23-D，合同 v3）
 - 修订：[RFC 0006](0006-phase23-declarative-agent-orchestration.md) §1.4、§2.6 第 4 条、§2.8 T2
 

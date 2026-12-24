@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: ACP session confinement and readiness categories"
+title: "RFC 0057: ACP session confinement and readiness categories"
 description: "Proposal: make the mandatory set_mode, configuration isolation and brain-role denial of RFC 0006 §2.6 enforceable and verifiable in the ACP adapter, extend the readiness failure categories, and state brain confinement as denial at the octog Permission Enforcement Point verified by a real-bridge probe."
 ---
 
-English | [简体中文](0000-acp-session-confinement-and-readiness.md)
+English | [简体中文](0057-acp-session-confinement-and-readiness.md)
 
 - Proposal Name: `acp_session_confinement_and_readiness`
 - Start Date: 2026-12-24
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#57](https://github.com/octog/octog/pull/57)
 - Tracking Issue: [octog/octog#12](https://github.com/octog/octog/issues/12) (P23-D, contract v3)
 - Amends: [RFC 0006](0006-phase23-declarative-agent-orchestration.en.md) §1.4, §2.6 item 4, §2.8 T2
 

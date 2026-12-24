@@ -166,7 +166,7 @@ turns “trigger one brain turn” into “re-enqueue once per notification”.
   (`claude-native`, `codex-native`, `opencode-native`, `cursor-native`, `hermes-native`, `antigravity-native`, `pi`).
   The boolean is only the compatible surface; octog returns a structured status with a machine-readable reason, and
   `false` must map to a concrete failure category (`"binary-missing"` / `"needs-auth"` / `"version-too-low"`, extended by
-  RFC 0000 with `"mode-unsupported"` / `"isolation-unsupported"` / `"attestation-failed"`). A failed
+  RFC 0057 with `"mode-unsupported"` / `"isolation-unsupported"` / `"attestation-failed"`). A failed
   readiness probe only makes that harness unselectable; it does not fail `AgentSpec` static validation. The brain's own
   harness is not among the 7 keys; if the brain is not ready, `octog run` fails immediately.
 - A single bad plugin is quarantined (load error recorded, skipped) and does not affect other harnesses.
@@ -326,7 +326,7 @@ Gate 0's MCP stdio stub proves protocol reachability only; it does not prove a d
      the codex bridge with `set_mode(read-only | workspace-write)`. Both bridges auto-approve in their default mode, so
      `set_mode` is mandatory; a bridge whose internal auto-approval cannot be disabled is barred from the unattended
      auto-merge path and triggers a start-up warning. The brain additionally loses write tools and the bare shell: per
-     RFC 0000 this is enforced as denial at the octog Permission Enforcement Point for brain sessions, verified by a
+     RFC 0057 this is enforced as denial at the octog Permission Enforcement Point for brain sessions, verified by a
      real-bridge probe, because ACP has no tool-removal request.
    - **Configuration isolation**: `env_clear` does not cover user-level config files or hooks. The claude bridge must
      set `_meta.claudeCode.options.settingSources: []` and disable hooks; the codex bridge must use an isolated
@@ -366,8 +366,8 @@ difference outside the whitelist fails T1.
 - **T1 Acceptance diff whitelist**: `git diff --no-index <upstream>/examples/polly <octog>/examples/polly` touches only the keys in
   §2.7; `octog agents validate examples/polly` passes (8 YAML files + 3 `SKILL.md`).
 - **T2 Start-up and readiness**: `sys_session_get_info.configured_harnesses` returns the 7 agreed keys; installed
-  claude-code/codex are `true` only after `set_mode` and configuration isolation succeed (RFC 0000 D-T2a/b) and, for brain
-  use, the confinement probe passes (RFC 0000 D-T2c); the others report `false` / `"binary-missing"` / `"needs-auth"` /
+  claude-code/codex are `true` only after `set_mode` and configuration isolation succeed (RFC 0057 D-T2a/b) and, for brain
+  use, the confinement probe passes (RFC 0057 D-T2c); the others report `false` / `"binary-missing"` / `"needs-auth"` /
   `"version-too-low"` / `"mode-unsupported"` / `"isolation-unsupported"` / `"attestation-failed"`;
   when the brain is not ready, `octog run` fails immediately.
 - **T3 Dispatch and inbox**: `sys_session_send` creates a child Task and an independent worktree; the parent turn may end
