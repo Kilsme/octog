@@ -150,7 +150,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 - 就绪报告：`sys_session_get_info.configured_harnesses` 返回 7 个约定键
   （`claude-native`、`codex-native`、`opencode-native`、`cursor-native`、`hermes-native`、`antigravity-native`、`pi`）。
   布尔值只是兼容表层；octog 侧返回结构化状态与机器可读原因，`false` 必须能映射到具体失败类别
-  （`"binary-missing"` / `"needs-auth"` / `"version-too-low"`）。就绪探测失败只使对应 harness 不可选，
+  （`"binary-missing"` / `"needs-auth"` / `"version-too-low"`，RFC 0000 扩展 `"mode-unsupported"` /
+  `"isolation-unsupported"` / `"attestation-failed"`）。就绪探测失败只使对应 harness 不可选，
   不使 `AgentSpec` 静态校验失败。brain 自身的 harness 不在这 7 个键里；brain 不就绪时 `octog run` 直接失败。
 - 单个坏 plugin 被隔离拒绝（记录 load error、跳过），不影响其他 harness。
 - 引擎能力按引擎声明：`systemPrompt` 的 `override`（claude）与 `append`（codex）分别进能力声明，不假定公共模式。
@@ -271,7 +272,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
    - **octog 是唯一放行/合入权威**：桥内 `auto` 模式不会转发 `session/request_permission`，不产生有效票据。
      启动时禁止 `auto` / `yolo` / `bypassPermissions` / `agent` / `agent-full-access`；claude 桥显式 `set_mode(default)`，
      codex 桥显式 `set_mode(read-only | workspace-write)`。两桥默认模式均自动放行，必须显式 `set_mode`；
-     若某桥无法关闭内部自动审批，禁止该桥进入无人值守自动合入路径并在启动期告警。brain 额外禁用写类工具与裸 shell。
+     若某桥无法关闭内部自动审批，禁止该桥进入无人值守自动合入路径并在启动期告警。brain 额外禁用写类工具与裸 shell：
+     按 RFC 0000，这实现为 octog 权限执行点对 brain 会话的拒绝，并以真实桥探针验证，因为 ACP 没有移除工具的请求。
    - **配置隔离**：`env_clear` 不覆盖用户级配置文件与 hooks。claude 桥必须设置
      `_meta.claudeCode.options.settingSources: []` 并禁用 hooks；codex 桥必须使用独立 `CODEX_HOME` 与最小 config
      （权限模式只能经 ACP `set_mode` 设置，不能靠 config）。隔离后 `base_url` 与凭据均须由 octog 显式白名单注入。
@@ -305,8 +307,10 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 - **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7 的键内；
   `octog agents validate examples/polly` 通过（8 个 YAML + 3 个 `SKILL.md`）。
-- **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 7 个约定键，已装 claude-code/codex 为 `true`，
-  其余报 `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"`；brain 不就绪时 `octog run` 直接失败。
+- **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 7 个约定键，已装 claude-code/codex 只有在
+  `set_mode` 与配置隔离成功（RFC 0000 D-T2a/b）后、且作为 brain 使用时约束探针通过（RFC 0000 D-T2c）后为 `true`；
+  其余报 `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"` / `"mode-unsupported"` /
+  `"isolation-unsupported"` / `"attestation-failed"`；brain 不就绪时 `octog run` 直接失败。
 - **T3 派发与收件箱**：`sys_session_send` 创建子 Task 与独立 worktree；返回句柄后父 turn 可结束；完成后父经
   `sys_read_inbox` 收到结构化结果；`review` / `explore` 只读约束生效。
 - **T4 并发治理与配额**：同一父 Task 下两个子 Task，一个进 ASK 不冻结兄弟、不吊销兄弟 token；`spawn_bounds`
