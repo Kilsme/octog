@@ -1744,21 +1744,9 @@ mod monitoring_tests {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use async_trait::async_trait;
-    use tokio::sync::mpsc;
-
-    use super::*;
-    use crate::contracts::errors::{AgentError, ToolError};
-    use crate::contracts::events::AgentEvent;
-    use crate::contracts::models::EffortTier;
-    use crate::contracts::ports::{
-        AgentSession, SessionOptions, ToolCallOutcome, ToolCallRequest, ToolExecutor,
-    };
-    use crate::contracts::signals::{SignalRepository, SignalSourceId};
+#[cfg(test)]
+mod agent_wait_tests {
+    use super::{DEFAULT_ASK_TIMEOUT_MILLIS, StorageError, agent_wait_timeouts};
 
     #[test]
     fn agent_wait_defaults_apply_only_to_the_parent() {
@@ -1781,6 +1769,23 @@ mod tests {
             ));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::contracts::errors::{AgentError, ToolError};
+    use crate::contracts::events::AgentEvent;
+    use crate::contracts::models::EffortTier;
+    use crate::contracts::ports::{
+        AgentSession, SessionOptions, ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    };
+    use crate::contracts::signals::{SignalRepository, SignalSourceId};
 
     struct ProbeTool {
         calls: AtomicUsize,
