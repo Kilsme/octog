@@ -229,24 +229,23 @@ the Windows rebuild output-directory practice.
 ### 4. Ingest external signals (optional)
 
 With `OCTOG_SIGNAL_SOURCES_FILE` set, octog reads signal sources, the Notification Policy and the evolution
-config from one UTF-8 TOML file. The file is parsed strictly: unknown keys, missing keys and type
+config from one UTF-8 YAML file. The file is parsed strictly: unknown keys, missing keys and type
 errors are rejected before startup.
 
-```toml
-[[signal_sources]]
-id = "inbox-dir"
-kind = "directory"
-root = "/var/lib/octog/inbox"
+```yaml
+signal_sources:
+  - id: inbox-dir
+    kind: directory
+    root: /var/lib/octog/inbox
 
-[[signal_sources]]
-id = "upstream-feed"
-kind = "feed"
-feed_url = "https://example.com/updates.xml"
-urgency = "urgent"
+  - id: upstream-feed
+    kind: feed
+    feed_url: https://example.com/updates.xml
+    urgency: urgent
 
-[notification_policy]
-threshold = 60
-cooldown_secs = 300
+notification_policy:
+  threshold: 60
+  cooldown_secs: 300
 ```
 
 > [!NOTE]
@@ -288,7 +287,7 @@ bootstrap/      config loading, composition root (the only wiring point)
   on a violation.
 - **Controlled evolution (RFC 0268)**: Skill Tier writes, Tool offline tool validation in Docker and
   Core core changes (a Runtime-owned worktree, four cargo gates, then human approval) are assembled
-  only when `[evolution]` is configured. The Runtime contains no `git merge` / `git push` path;
+  only when `evolution` is configured. The Runtime contains no `git merge` / `git push` path;
   a human merges after approval.
 
 ---

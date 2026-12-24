@@ -12,7 +12,7 @@ semantics follow [PROJECT_SPEC.md](PROJECT_SPEC.md), and production HTTP behavio
 | Surface | Entry point | Notes |
 | --- | --- | --- |
 | Main service environment variables | `OCTOG_*` | Loaded by `Config::from_env` in `src/bootstrap/config.rs` |
-| Signal / Notification Policy / Evolution | TOML file pointed to by `OCTOG_SIGNAL_SOURCES_FILE` | Parsed strictly line by line; unknown keys, missing keys, or type errors are rejected before startup |
+| Signal / Notification Policy / Evolution | YAML file pointed to by `OCTOG_SIGNAL_SOURCES_FILE` | Parsed as one strict YAML document; unknown keys, missing keys, or type errors are rejected before startup |
 | Supervisor | `octog-supervisor run|anchor --config <file>` | Strict `key = value` table; only whole-line `#` / `;` comments are allowed |
 
 See [config/octog.example.env](../config/octog.example.env) for a template. The repository ships no
@@ -61,11 +61,11 @@ Engine rather than silently using an empty key.
 ## Signal, Notification Policy and Evolution file
 
 When `OCTOG_SIGNAL_SOURCES_FILE` is set, octog reads three strict configuration surfaces from a
-single UTF-8 TOML file. The file may contain only some of them; the corresponding capability is
-assembled into the Composition only when its `[evolution…]` table is present, and it still has no
+single UTF-8 YAML file. The file may contain only some of them; the corresponding capability is
+assembled into the Composition only when its `evolution` mapping is present, and it still has no
 HTTP entry point.
 
-### `[[signal_sources]]`
+### `signal_sources`
 
 | Field | Applies to kind | Semantics |
 | --- | --- | --- |
@@ -79,17 +79,17 @@ HTTP entry point.
 Unknown fields are not treated as extension points; using fields from the wrong kind also rejects
 startup.
 
-### `[notification_policy]`
+### `notification_policy`
 
 All fields are optional, but once present they are validated per RFC 0246: `threshold`,
 `min_delta`, `normal_delta`, `urgent_delta`, `dismiss_penalty`, `cooldown_secs`, `daily_quota`,
-`priority_cap`, plus `start`, `end`, and `utc_offset` under `[notification_policy.quiet_hours]`.
+`priority_cap`, plus `start`, `end`, and `utc_offset` under `notification_policy.quiet_hours`.
 Times and UTC offsets must use the specified formats, and the offset range is bounded. A malformed
 quiet gate fails before the watcher starts.
 
-### `[evolution]`
+### `evolution`
 
-The full contract for `[evolution]`, `[evolution.tool]`, and `[evolution.core]` is fixed by
+The full contract for `evolution`, `evolution.tool`, and `evolution.core` is fixed by
 RFC 0268. Key runtime rules:
 
 - All four root paths must be relative to `OCTOG_DATA_DIR` and must resolve strictly inside the data

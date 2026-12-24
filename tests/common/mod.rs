@@ -10,6 +10,8 @@
 
 #![allow(dead_code)]
 
+pub mod settings;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -155,6 +157,19 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
             continue;
         };
         let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let expects_continue = headers.lines().any(|line| {
+            let Some((name, value)) = line.split_once(':') else {
+                return false;
+            };
+            name.trim().eq_ignore_ascii_case("expect")
+                && value.trim().eq_ignore_ascii_case("100-continue")
+        });
+        if expects_continue {
+            stream
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .ok()?;
+        }
         let length = headers
             .lines()
             .find_map(|line| {

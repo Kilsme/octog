@@ -108,7 +108,7 @@ can use these routes.
 The following capabilities can be assembled into the Composition through configuration, but have
 no production HTTP entry point and no HTTP caller:
 
-- SignalMonitor and `[[signal_sources]]`: read Feed or directory signals into Notification Policy
+- SignalMonitor and `signal_sources`: read Feed or directory signals into Notification Policy
   and the Notice ledger.
 - Evolution Skill (Skill writes), Tool (Docker tool validation), and Core (core-change Worktree +
   cargo gates).

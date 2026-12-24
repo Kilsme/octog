@@ -368,29 +368,43 @@ async fn c09_cancel_writes_terminal_only_after_stop_evidence() {
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
-/// An agent directory with one spawnable `worker` peer, plus the TOML that declares it.
-fn agent_directory() -> (tempfile::TempDir, String) {
+/// An agent directory with one spawnable `worker` peer, plus the YAML that declares it.
+///
+/// `with_grant` controls whether the YAML also declares the standing authorization; C-11 needs
+/// the directory declared and the grant absent, which cannot be produced by editing lines of a
+/// YAML document.
+fn agent_directory(with_grant: bool) -> (tempfile::TempDir, String) {
     let dir = tempfile::TempDir::new().expect("agent dir");
     let root = dir.path().join("agents");
     std::fs::create_dir_all(root.join("worker")).expect("mkdir");
     std::fs::write(dir.path().join("config.yaml"), ROOT_YAML).expect("root yaml");
     std::fs::write(root.join("worker/config.yaml"), WORKER_YAML).expect("worker yaml");
-    let toml = format!(
-        "[agent_defaults]\nagent_dir = \"{}\"\n\
-         standing_authorization_purpose = \"implement\"\n\
-         standing_authorization_tools = [\"sys_session_send\", \"sys_session_create\"]\n\
-         standing_authorization_ttl_secs = 3600\n",
-        dir.path().display().to_string().replace('\\', "/")
+    let agent_dir = dir.path().display().to_string().replace('\\', "/");
+    let grant = if with_grant {
+        concat!(
+            "  standing_authorization_purpose: implement\n",
+            "  standing_authorization_tools:\n",
+            "    - sys_session_send\n",
+            "    - sys_session_create\n",
+            "  standing_authorization_ttl_secs: 3600\n",
+        )
+    } else {
+        ""
+    };
+    let yaml = format!(
+        concat!("agent_defaults:\n", "  agent_dir: '{dir}'\n", "{grant}"),
+        dir = agent_dir,
+        grant = grant
     );
-    (dir, toml)
+    (dir, yaml)
 }
 
 async fn runtime_with_agents(tools: &[&str]) -> (Runtime, tempfile::TempDir) {
     // The directory guard must outlive the composition build: it holds the agent files.
-    let (agents, toml) = agent_directory();
+    let (agents, yaml) = agent_directory(true);
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config = Config::new(temp.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let governance =
         ToolGovernance::new().with_policy(NamedPolicy::new("test", tools.iter().copied()));
@@ -719,15 +733,9 @@ async fn c23_read_only_child_cannot_spawn_an_implement_child() {
 async fn c11_no_operator_grant_means_no_dispatch() {
     let temp = tempfile::TempDir::new().expect("temp dir");
     // The directory guard must outlive the composition build: it holds the agent files.
-    let (agent_dir_guard, toml) = agent_directory();
-    // Strip the authorization keys: the directory is declared, the grant is not.
-    let toml: String = toml
-        .lines()
-        .filter(|line| !line.contains("standing_authorization"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (agent_dir_guard, yaml) = agent_directory(false);
     let config = Config::new(temp.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     assert!(config.standing_authorization().is_none());
     let governance =

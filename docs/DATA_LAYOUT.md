@@ -20,8 +20,8 @@ default data directory is `~/.octog/workspace` under the platform home.
 | `tools/registry.json` | Evolution Tool, configurable | Registry of digests of validated tool directories | Do not hand-edit digests or bypass validation results |
 | `worktrees/` | Evolution Core, configurable | Core Worktree root | Retention cleanup only handles safe terminal states; inspect manually suspended or abnormal content first |
 
-Relative paths such as `skills/` can be adjusted through `[evolution]` configuration but must remain
-inside `OCTOG_DATA_DIR`; this table uses the default conventional names. When `[evolution]` is not
+Relative paths such as `skills/` can be adjusted through `evolution` configuration but must remain
+inside `OCTOG_DATA_DIR`; this table uses the default conventional names. When `evolution` is not
 configured, these paths are not created.
 
 ## SQLite table groups
