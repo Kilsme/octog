@@ -137,6 +137,15 @@ pub(super) fn parse_delta(payload: &str, reasoning_field: Option<&str>) -> Resul
     let value: Value = serde_json::from_str(payload)
         .map_err(|error| format!("malformed stream chunk: {error}"))?;
 
+    if let Some(message) = value
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+    {
+        return Err(format!("the provider reported an error in the stream: {message}"));
+    }
+
     // A usage-only chunk has an empty `choices` array; that is legal, not an error.
     let Some(choice) = value
         .get("choices")
