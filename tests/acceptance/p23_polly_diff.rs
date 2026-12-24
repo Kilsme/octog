@@ -6,6 +6,8 @@
 //! cargo build --locked --bin octog
 //! rustc --edition=2024 -D warnings tests/acceptance/p23_polly_diff.rs -o target/p23_polly_diff
 //! target/p23_polly_diff <upstream-root> target/debug/octog
+//! rustc --edition=2024 --test tests/acceptance/p23_polly_diff.rs -o target/p23_polly_tests
+//! target/p23_polly_tests
 //!
 //! This local acceptance script reads the upstream Git objects without fetching or running
 //! upstream code. The checkout must contain the same bytes as the pinned objects.
@@ -150,6 +152,23 @@ fn expected_yaml(source: &str) -> String {
     yaml
 }
 
+fn references_pin(readme: &str) -> bool {
+    readme.contains(&format!("`{PIN}`"))
+        && readme.contains(&format!(
+            "https://github.com/omnigent-ai/omnigent/tree/{PIN}/{POLLY}"
+        ))
+}
+
+#[test]
+fn stale_upstream_link_cannot_hide_behind_the_correct_commit() {
+    let readme = fs::read_to_string(Path::new(POLLY).join("README.md")).unwrap();
+    assert!(references_pin(&readme));
+    let stale_link = readme.replace(&format!("/tree/{PIN}/"), "/tree/main/");
+    assert!(!references_pin(&stale_link));
+    let stale_label = readme.replace(&format!("`{PIN}`"), "`main`");
+    assert!(!references_pin(&stale_label));
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [repo, binary] = args.as_slice() else {
@@ -172,9 +191,7 @@ fn main() {
     assert!(actual.remove("README.md"), "missing fixture metadata");
     assert!(actual == pinned, "unexpected or missing fixture files");
     assert!(
-        fs::read_to_string(local.join("README.md"))
-            .unwrap()
-            .contains(PIN),
+        references_pin(&fs::read_to_string(local.join("README.md")).unwrap()),
         "fixture metadata must identify the upstream commit"
     );
 
