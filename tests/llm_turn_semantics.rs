@@ -20,7 +20,7 @@ mod common;
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use common::{FakeProvider, Reply};
@@ -144,32 +144,80 @@ async fn a_cancel_stops_only_the_turn_it_was_issued_for() {
 }
 
 #[tokio::test]
-async fn cancellation_and_timeout_apply_while_reading_an_error_body() {
-    let provider =
-        FakeProvider::start(vec![Reply::PartialStatus(503), Reply::PartialStatus(503)]).await;
-    let engine = engine_at(&provider, Duration::from_secs(1));
+async fn cancelling_an_error_body_read_promptly_releases_the_turn() {
+    let (flushed, received) = oneshot::channel();
+    let provider = FakeProvider::start(vec![
+        Reply::PartialStatus {
+            status: 503,
+            flushed,
+        },
+        Reply::Sse(vec![text_frame("after")]),
+    ])
+    .await;
+    let engine = engine_at(&provider, Duration::from_secs(5));
     let session = engine.create_session(options()).await.expect("session");
 
     let (tx_first, _rx_first) = mpsc::channel(8);
-    let prompt = session.prompt("first".to_string(), tx_first);
-    let cancel = async {
-        // Wait for the response headers to arrive and the client to enter the body read.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        session.cancel().await.expect("cancel is idempotent");
-    };
-    let (result, ()) = tokio::join!(prompt, cancel);
+    let mut prompt = session.prompt("first".to_string(), tx_first);
+    tokio::select! {
+        result = &mut prompt => panic!("turn ended before the partial response: {result:?}"),
+        sent = received => sent.expect("provider flushed the partial response"),
+    }
+    // Keep polling while the client processes the headers and waits for the missing byte.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut prompt)
+            .await
+            .is_err(),
+        "the incomplete response must still be pending"
+    );
+
+    let started = Instant::now();
+    session.cancel().await.expect("cancel the stalled turn");
+    let result = prompt.await;
+    let elapsed = started.elapsed();
     assert!(
         matches!(result, Err(AgentError::Cancelled)),
         "a cancelled error-body read must report Cancelled, got {result:?}"
     );
-
-    // The second prompt proves the slot is free and the deadline is retained by the transport.
-    let (tx_second, _rx_second) = mpsc::channel(8);
-    let started = Instant::now();
-    let result = session.prompt("second".to_string(), tx_second).await;
     assert!(
-        matches!(result, Err(AgentError::Timeout { .. })),
-        "an incomplete error body must report Timeout, got {result:?}"
+        elapsed < Duration::from_secs(1),
+        "the turn took {elapsed:?} to finish after cancellation"
+    );
+
+    let (tx_second, _rx_second) = mpsc::channel(8);
+    let answer = session
+        .prompt("second".to_string(), tx_second)
+        .await
+        .expect("the session must accept a new turn after cancellation");
+    assert_eq!(answer, "after");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["messages"],
+        json!([{"role": "user", "content": "second"}]),
+        "the cancelled turn must not enter the next request"
+    );
+}
+
+#[tokio::test]
+async fn timeout_while_reading_an_error_body_preserves_the_request_deadline() {
+    let (flushed, mut received) = oneshot::channel();
+    let provider = FakeProvider::start(vec![Reply::PartialStatus {
+        status: 503,
+        flushed,
+    }])
+    .await;
+    let engine = engine_at(&provider, Duration::from_secs(1));
+    let session = engine.create_session(options()).await.expect("session");
+    let (tx, _rx) = mpsc::channel(8);
+    let started = Instant::now();
+    let result = session.prompt("first".to_string(), tx).await;
+    received
+        .try_recv()
+        .expect("provider flushed the partial response before timeout");
+    assert!(
+        matches!(result, Err(AgentError::Timeout { millis: 1_000 })),
+        "an incomplete error body must preserve the one-second timeout, got {result:?}"
     );
     assert!(
         started.elapsed() >= Duration::from_secs(1),

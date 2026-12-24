@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 /// One scripted reply.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Reply {
     /// An SSE stream, one `data:` frame per element, terminated by `[DONE]`.
     Sse(Vec<String>),
@@ -30,11 +31,11 @@ pub enum Reply {
     SseSplit { frames: Vec<String>, bytes: usize },
     /// An error status with a JSON body.
     Status(u16, String),
-    /// An error status whose declared body never completes, so the client is stuck reading it.
-    PartialStatus(u16),
-    /// Write an error status, then keep the connection open without completing the declared body.
-    /// Returning instead would close the socket and turn the stalled body read into a completed
-    /// short response on some runtimes.
+    /// Signal after flushing the headers and one body byte, then stall without closing the socket.
+    PartialStatus {
+        status: u16,
+        flushed: oneshot::Sender<()>,
+    },
     /// Accept the connection and never answer, so the client can only time out.
     Hang,
 }
@@ -119,8 +120,8 @@ async fn serve(
         Reply::Status(status, body) => {
             write_response(&mut stream, status, "application/json", &body).await;
         }
-        Reply::PartialStatus(status) => {
-            write_partial_response(&mut stream, status).await;
+        Reply::PartialStatus { status, flushed } => {
+            write_partial_response(&mut stream, status, flushed).await;
         }
         Reply::Hang => {
             // Keep the connection open without writing: the only way out is the client's timeout.
@@ -187,12 +188,14 @@ async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str,
 }
 
 /// Writes an error header whose body is declared but never completed.
-async fn write_partial_response(stream: &mut TcpStream, status: u16) {
+async fn write_partial_response(stream: &mut TcpStream, status: u16, flushed: oneshot::Sender<()>) {
     let head = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{"
     );
-    let _ = stream.write_all(head.as_bytes()).await;
-    let _ = stream.flush().await;
+    if stream.write_all(head.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        return;
+    }
+    let _ = flushed.send(());
     // Keep the connection open: the client must be able to leave without waiting for the rest,
     // and a socket close must not decide whether the read counts as a timeout.
     let _ = tokio::time::sleep(std::time::Duration::from_secs(30)).await;
