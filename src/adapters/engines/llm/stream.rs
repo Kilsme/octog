@@ -143,7 +143,9 @@ pub(super) fn parse_delta(payload: &str, reasoning_field: Option<&str>) -> Resul
         .and_then(Value::as_str)
         .filter(|message| !message.is_empty())
     {
-        return Err(format!("the provider reported an error in the stream: {message}"));
+        return Err(format!(
+            "the provider reported an error in the stream: {message}"
+        ));
     }
 
     // A usage-only chunk has an empty `choices` array; that is legal, not an error.
