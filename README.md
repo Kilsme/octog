@@ -21,6 +21,133 @@ octog is an **Agent Runtime** written in Rust: it owns the execution lifecycle, 
 
 ---
 
+## How octog runs your agents
+
+```mermaid
+flowchart TB
+    %% 1. Human Governance
+    subgraph Humans ["Humans — set direction & priorities • grant standing authority & budgets • approve what ships"]
+        H["Operator<br/>CLI / API • agent_defaults • Release Gate"]
+    end
+
+    %% 2. Declarative Agent Definition
+    subgraph Definitions ["Declarative Agent Definition — configuration over code • skills over hardcoding"]
+        direction LR
+        AS["AgentSpec<br/>YAML • agent identity • engine • model<br/>capabilities • orchestration policy"]
+        SC["SkillCatalog<br/>SKILL.md • reusable instructions<br/>expertise • workflows"]
+    end
+
+    %% 3. Octog Orchestrator
+    subgraph Orchestrator ["Octog Orchestrator — Root Task coordinates work • selects engines • manages child Tasks"]
+        O["Root Task / Brain<br/>sys_session_send • sys_session_create<br/>sys_read_inbox • child Task lifecycle<br/>WaitingChildren • fencing"]
+    end
+
+    H <-->|"CLI / API & Notice Inbox<br/>track • approve • steer"| O
+    Definitions --> O
+
+    %% 4. Intake and Execution
+    subgraph Middle [" "]
+        direction LR
+
+        subgraph Intake ["Intake — Triggers & Signals"]
+            direction TB
+            I1["CLI<br/>octog run"]
+            I2["GitHub<br/>Issues / PRs"]
+            I3["SignalWatcher<br/>Outbox"]
+            I4["Timers<br/>sys_timer_set"]
+        end
+
+        subgraph Workflow ["Execution Workflow — same guarded steps, in order, every run"]
+            direction LR
+
+            subgraph DoWork ["Child Tasks do the work"]
+                direction TB
+                W1["Claude Code (ACP)<br/>isolated worktree"]
+                W2["Codex (ACP)<br/>isolated worktree"]
+                W3["Other Harnesses<br/>manifest • ACP / MCP launcher"]
+                W4["ModelProviderEngine<br/>OpenAI-compatible APIs<br/>streaming • tool calling"]
+            end
+
+            subgraph Verify ["Verify and review"]
+                direction TB
+                V1["Build, test & architecture checks<br/>cargo test • clippy • archcheck<br/>octog-eval L0 / L1 gates"]
+                V2["Reviewer Child Task<br/>immutable diff snapshot<br/>cross-vendor review"]
+            end
+
+            subgraph MergeGate ["Merge gate"]
+                direction TB
+                M1["Pull Request<br/>created by an agent<br/>no merge tool in orchestrator"]
+                M2["Human approval<br/>Drift Check • Operation Ledger audit"]
+            end
+
+            DoWork --> Verify --> MergeGate
+        end
+    end
+
+    I1 -->|"Create / Wake Task"| O
+    I2 -->|"Create / Wake Task"| O
+    I3 -->|"Signal / Wake"| O
+    I4 -->|"Scheduled Wake"| O
+
+    O -->|"Dispatch • BEGIN IMMEDIATE<br/>spawn_bounds • resource checks"| DoWork
+    O -->|"Snapshot & vendor check"| Verify
+    O -->|"Audit & approval gate"| MergeGate
+
+    MergeGate -.->|"Feedback / Follow-up signal"| I3
+
+    %% 5. Context and Persistence
+    subgraph ContextLayer ["Context & Persistence Layer — read before each Attempt • write back after"]
+        direction LR
+
+        subgraph RepoCtx ["Repository & Agent Context"]
+            R1["AGENTS.md • Repository documentation<br/>AgentSpec (YAML) • SkillCatalog (Markdown)<br/>Architecture & project conventions"]
+        end
+
+        subgraph SharedCtx ["Shared Execution Context"]
+            C1["Worktree<br/>isolated task workspace"]
+            C2["MCP Tools<br/>internal & external capabilities"]
+        end
+
+        subgraph DurableState ["Durable State & Evidence"]
+            S1["Task State & Events<br/>Parent-Addressed Inbox<br/>Outbox"]
+            S2["Operation Ledger<br/>Side-effect tracking • Audit"]
+            S3["SQLite<br/>Atomic state transitions<br/>event & outbox persistence"]
+            S4["Recovery<br/>Crash recovery • reconciliation<br/>unknown side effects"]
+        end
+    end
+
+    Workflow --- ContextLayer
+
+    R1 -.-> DoWork
+    C1 <--> DoWork
+    C2 <--> DoWork
+    DoWork <--> S1
+    Verify <--> S2
+    S1 <--> S3
+    S2 <--> S3
+    S3 --> S4
+    S4 -->|"Resume / reconcile"| O
+
+    %% Styling
+    classDef humanStyle fill:#0b1f2a,stroke:#0b1f2a,color:#ffffff,font-weight:bold
+    classDef orchStyle fill:#4f737d,stroke:#3d5a62,color:#ffffff,font-weight:bold
+    classDef definitionStyle fill:#fff0d1,stroke:#e7ae32,color:#263238
+    classDef wfStyle fill:#fff8e7,stroke:#f0c674,stroke-dasharray:5 5,color:#333333
+    classDef boxStyle fill:#ffffff,stroke:#d9d9d9,color:#222222
+    classDef pillStyle fill:#f4f4f4,stroke:#cccccc,color:#222222
+    classDef ctxStyle fill:#eef3f4,stroke:#b8c7cc,color:#222222
+
+    class Humans,H humanStyle
+    class Orchestrator,O orchStyle
+    class Definitions,AS,SC definitionStyle
+    class Workflow wfStyle
+    class Intake,DoWork,Verify,MergeGate boxStyle
+    class I1,I2,I3,I4,W1,W2,W3,W4,V1,V2,M1,M2 pillStyle
+    class ContextLayer,RepoCtx,SharedCtx,DurableState,R1,C1,C2,S1,S2,S3,S4 ctxStyle
+
+    style Middle fill:none,stroke:none
+```
+
 ## Why octog?
 
 octog lets you:
