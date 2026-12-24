@@ -23,8 +23,8 @@ use crate::contracts::orchestration::{
     CreateChildRefusal, CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal,
     DispatchReservation, InboxDelivery, InboxEntry, InboxKind, ParentWait, ParentWaitRepository,
     ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StandingAuthorization,
-    StandingAuthorizationStore, StopVerdict, SubTaskLineage, SubTaskRepository, TimeoutOutcome,
-    WakeOutcome,
+    StandingAuthorizationStore, StopVerdict, StopVerdictReason, SubTaskLineage, SubTaskRepository,
+    TimeoutOutcome, WakeOutcome,
 };
 
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
@@ -1183,9 +1183,11 @@ impl StandingAuthorizationStore for SqliteStandingAuthorizationStore {
     }
 }
 
-/// Live process probe: `(pid, process_start) -> alive`.
-pub type ProcessProbe =
-    Arc<dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+/// Live process probe: `(pid, process_start) -> alive`, or a fault when the probe itself
+/// cannot determine the answer (I/O error, timeout). Faults fail closed as `ProbeFault`.
+pub type ProcessProbe = Arc<
+    dyn Fn(u32, String) -> Pin<Box<dyn Future<Output = Result<bool, ()>> + Send>> + Send + Sync,
+>;
 
 /// SQLite process-stop evidence adapter.
 #[derive(Clone)]
@@ -1277,22 +1279,38 @@ impl ProcessStopEvidence for SqliteProcessStopEvidence {
     }
 
     async fn is_stopped(&self, child_task_id: &TaskId) -> Result<StopVerdict, StorageError> {
+        Ok(self.verdict_reason(child_task_id).await?.verdict())
+    }
+
+    async fn verdict_reason(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<StopVerdictReason, StorageError> {
+        // Every recorded (pid, start) pair must be gone. A PID that is alive with a different
+        // start identity was reused by an unrelated process and does not count as alive; a
+        // PID alive with the recorded identity does. An empty recorded identity means the
+        // worker died before its handle was recorded: its stop is unconfirmed, never
+        // confirmed (C-18).
         let Some(evidence) = self.evidence(child_task_id).await? else {
             // No recorded spawn: nothing was ever started, so nothing can be alive.
-            return Ok(StopVerdict::Confirmed);
+            return Ok(StopVerdictReason::TreeGone);
         };
-        // Every recorded (pid, start) pair must be gone. A PID that is alive with a different
-        // start time was reused by an unrelated process and does not count as alive; a PID
-        // alive with the recorded start time does.
         let tree: Vec<(u32, String)> =
             serde_json::from_str(&evidence.tree_snapshot).unwrap_or_default();
+        if evidence.process_start.is_empty() {
+            return Ok(StopVerdictReason::NoIdentity);
+        }
         let mut members = vec![(evidence.pid, evidence.process_start.clone())];
         members.extend(tree);
         for (pid, start) in members {
-            if (self.probe)(pid, start).await {
-                return Ok(StopVerdict::Unconfirmed);
+            match (self.probe)(pid, start).await {
+                Err(()) => return Ok(StopVerdictReason::ProbeFault),
+                Ok(true) => {
+                    return Ok(StopVerdictReason::TrackedProcessAlive { pid });
+                }
+                Ok(false) => {}
             }
         }
-        Ok(StopVerdict::Confirmed)
+        Ok(StopVerdictReason::TreeGone)
     }
 }

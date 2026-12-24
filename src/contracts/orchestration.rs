@@ -521,15 +521,27 @@ pub trait AgentResolver: Send + Sync {
 }
 
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).
+///
+/// Scope: local workers only — processes octog spawns on the same host. Remote-worker
+/// termination proof is out of scope in Phase 23. The identity is an opaque, platform-tagged
+/// start marker compared only for equality (Linux: boot id + process start time; Windows:
+/// process creation date), so a reused PID never matches the recorded worker. Descendant
+/// identities are collected while the worker runs (periodic snapshots), so a process that was
+/// reparented before the stop request is still tracked; a descendant that escaped the snapshot
+/// between two collections (for example via `setsid` on Unix) cannot be seen, which the
+/// implementing step may narrow with a child subreaper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessEvidence {
     /// Operation the worker runs under.
     pub operation_id: OperationId,
     /// Worker PID recorded at spawn.
     pub pid: u32,
-    /// Process start time recorded at spawn (PID reuse detection).
+    /// Platform-tagged start identity recorded at spawn, compared only for equality
+    /// (PID reuse detection). Empty means the worker died before its handle was recorded;
+    /// such a worker has no identity and its stop is unconfirmed, never confirmed.
     pub process_start: String,
     /// Process-tree snapshot recorded at spawn, as a canonical JSON array of `pid:start` pairs.
+    /// Refreshed while the worker runs so descendants spawned later are covered.
     pub tree_snapshot: String,
     /// Epoch-millisecond time the evidence was recorded.
     pub recorded_at_millis: u64,
@@ -538,10 +550,49 @@ pub struct ProcessEvidence {
 /// Verdict of a stop-evidence check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopVerdict {
-    /// The whole tree is confirmed gone by PID + start time.
+    /// The whole tree is confirmed gone by PID + start identity: no tracked process is
+    /// present with its recorded identity, no new descendant of one exists, and on Unix
+    /// the process group is empty.
     Confirmed,
-    /// Part of the tree is still alive, or the evidence cannot be obtained.
+    /// Part of the tree is still alive. A partially alive tree is alive, never stopped.
+    Alive,
+    /// Evidence is missing or ambiguous: the recorded identity is empty, a probe failed or
+    /// timed out, or the root identity was reused before the descendants were known. Treated
+    /// exactly like [`StopVerdict::Alive`] for gating: only a probe fault distinguishes it,
+    /// and neither state authorizes reclamation.
     Unconfirmed,
+}
+
+/// Why a stop-evidence check returned its verdict (C-18 reporting contract).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopVerdictReason {
+    /// Every recorded `(pid, start identity)` pair is gone.
+    TreeGone,
+    /// A tracked process was found alive with its recorded identity.
+    TrackedProcessAlive {
+        /// The PID found alive with its recorded identity.
+        pid: u32,
+    },
+    /// The recorded identity is empty: the worker died before its handle was recorded.
+    NoIdentity,
+    /// A probe call failed or timed out; the tree state is unknown.
+    ProbeFault,
+    /// The root identity was reused before the descendants were known.
+    RootIdentityReused,
+}
+
+impl StopVerdictReason {
+    /// The verdict this reason belongs to.
+    #[must_use]
+    pub fn verdict(&self) -> StopVerdict {
+        match self {
+            Self::TreeGone => StopVerdict::Confirmed,
+            Self::TrackedProcessAlive { .. } => StopVerdict::Alive,
+            Self::NoIdentity | Self::ProbeFault | Self::RootIdentityReused => {
+                StopVerdict::Unconfirmed
+            }
+        }
+    }
 }
 
 /// Stop-evidence store and probe (RFC §3.3). Scope: local workers only.
@@ -560,9 +611,21 @@ pub trait ProcessStopEvidence: Send + Sync {
         child_task_id: &TaskId,
     ) -> Result<Option<ProcessEvidence>, StorageError>;
 
-    /// Probes the live process table: confirmed only when every `(pid, start)` pair of the
-    /// recorded tree is gone. A reused PID does not count as stopped.
+    /// Probes the live process table: confirmed only when every `(pid, start identity)` pair
+    /// of the recorded tree is gone. A reused PID does not count as stopped.
+    ///
+    /// Never evidence of a stop: a cancel request, its acknowledgement, a timeout, the exit
+    /// status of a kill command, or a reused PID on its own. Only [`StopVerdict::Confirmed`]
+    /// authorizes writing the terminal state, deleting the worktree and releasing locks and
+    /// tickets; [`StopVerdict::Alive`] and [`StopVerdict::Unconfirmed`] keep the child's
+    /// execution operation `Executing` and move the Task to `NeedsHumanCheck`.
     async fn is_stopped(&self, child_task_id: &TaskId) -> Result<StopVerdict, StorageError>;
+
+    /// The same probe with the machine-readable reason for the verdict (C-18 reporting).
+    async fn verdict_reason(
+        &self,
+        child_task_id: &TaskId,
+    ) -> Result<StopVerdictReason, StorageError>;
 }
 
 /// Error of the `sys_*` orchestration tools.
