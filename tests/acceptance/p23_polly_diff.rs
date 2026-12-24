@@ -153,10 +153,8 @@ fn expected_yaml(source: &str) -> String {
 }
 
 fn references_pin(readme: &str) -> bool {
-    readme.contains(&format!("`{PIN}`"))
-        && readme.contains(&format!(
-            "https://github.com/omnigent-ai/omnigent/tree/{PIN}/{POLLY}"
-        ))
+    let link = format!("https://github.com/omnigent-ai/omnigent/tree/{PIN}/{POLLY}");
+    readme.contains(&format!("`{PIN}`")) && readme.split_whitespace().any(|word| word == link)
 }
 
 #[test]
@@ -167,6 +165,11 @@ fn stale_upstream_link_cannot_hide_behind_the_correct_commit() {
     assert!(!references_pin(&stale_link));
     let stale_label = readme.replace(&format!("`{PIN}`"), "`main`");
     assert!(!references_pin(&stale_label));
+    let other_directory = readme.replace(
+        &format!("/{PIN}/{POLLY}"),
+        &format!("/{PIN}/{POLLY}-backup"),
+    );
+    assert!(!references_pin(&other_directory));
 }
 
 fn main() {
