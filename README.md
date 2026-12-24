@@ -22,7 +22,7 @@ octog is an **Agent Runtime** written in Rust: it owns the execution lifecycle, 
 ---
 
 ## How octog runs your agents
-![octog agent architecture](docs/assets/octog-agent-arch.png)
+![octog agent architecture](docs/assets/pic/octog-agent-arch.png)
 
 
 ## Why octog?
