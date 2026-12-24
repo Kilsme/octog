@@ -4,8 +4,6 @@
 
 ### YAML is all your agents need.
 
-**Configuration over code. Skills over hardcoding. Agents over frameworks.**
-
 > 用 YAML 声明 Agent。配置优于代码，技能优于硬编码，Agent 优于框架。
 
 ### Rust 原生的 Personal Agent Runtime
