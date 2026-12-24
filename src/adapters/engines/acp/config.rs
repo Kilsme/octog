@@ -360,6 +360,8 @@ fn is_launchable(candidate: &Path) -> bool {
 /// PATH lookup prefers suffixed launchers because npm ships an extensionless `npx` shell
 /// script beside `npx.cmd`; explicit paths keep the caller's spelling first.
 fn launchable(path: &Path, prefer_suffixes: bool) -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    let _ = prefer_suffixes;
     #[cfg(windows)]
     let candidates = if path.extension().is_none() {
         let bare = path.to_path_buf();
