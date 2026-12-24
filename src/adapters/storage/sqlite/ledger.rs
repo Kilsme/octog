@@ -354,6 +354,24 @@ impl TaskRepository for SqliteTaskLedger {
         }))
     }
 
+    async fn events(&self, task_id: &TaskId) -> Result<Vec<StoredTaskEvent>, StorageError> {
+        let events = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT seq, kind, payload FROM task_events WHERE task_id = ? ORDER BY seq",
+        )
+        .bind(task_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(events
+            .into_iter()
+            .map(|(seq, kind, payload)| StoredTaskEvent {
+                seq: u64::try_from(seq).unwrap_or(u64::MAX),
+                kind,
+                payload,
+            })
+            .collect())
+    }
+
     async fn attempt_session(
         &self,
         task_id: &TaskId,

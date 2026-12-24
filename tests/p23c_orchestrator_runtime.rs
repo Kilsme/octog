@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use octog::adapters::storage::sqlite::orchestration::{
-    SqliteAgentInbox, SqliteParentWaitRepository, SqliteSubTaskRepository,
+    SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
+    SqliteSubTaskRepository,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::agent_spec::{
@@ -98,6 +99,10 @@ async fn harness(quota: u32) -> Harness {
             Arc::new(SqliteParentWaitRepository::new(pool.clone())),
             tasks.clone(),
             agents,
+            Arc::new(SqliteProcessStopEvidence::new(
+                pool.clone(),
+                Arc::new(|_pid, _start| Box::pin(async { Ok(false) })),
+            )),
             clock,
         )
         .with_quota_limit(quota),
@@ -237,35 +242,62 @@ fn orchestrator_subtasks(
     )
 }
 
-/// C-23 / boundary: an undeclared agent and a peer without `spawn` are denied before any
-/// persistence; the quota is not consumed.
+/// Boundary: an undeclared agent is denied before any persistence and consumes no quota.
+/// Every declared peer is addressable by `sys_session_send`: `spawn` is a root-only flag
+/// about the caller's right to `sys_session_create`, not a property of the peer (RFC §1.1).
 #[tokio::test]
-async fn unknown_and_non_spawnable_agents_are_denied_without_side_effects() {
+async fn unknown_agents_are_denied_and_declared_peers_are_addressable() {
     let h = harness(6).await;
     seed(&h, "parent", TaskStatus::Running, "att").await;
-    for agent in ["ghost", "nospawn"] {
-        let outcome = call(
-            &h,
-            "parent",
-            "att",
-            tool_names::SESSION_SEND,
-            serde_json::json!({ "agent": agent, "title": "t", "message": "go" }),
-        )
-        .await;
-        assert!(!outcome.ok, "{agent} must be denied");
-    }
-    let children: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(children, 0);
+    let ghost = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "ghost", "title": "t", "message": "go" }),
+    )
+    .await;
+    assert!(!ghost.ok, "an undeclared agent must be denied");
     let used: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(used), 0) FROM dispatch_quota")
         .fetch_one(&h.pool)
         .await
         .unwrap();
     assert_eq!(used, 0, "a denied send must not consume quota");
-}
 
+    // The test resolver sets `spawn: false` on this peer, as a real peer always is.
+    let peer = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_SEND,
+        serde_json::json!({ "agent": "nospawn", "title": "t", "message": "go" }),
+    )
+    .await;
+    assert!(
+        peer.ok,
+        "a declared peer is addressable regardless of the root-only spawn flag"
+    );
+
+    // `sys_session_create` is gated by the root agent's `spawn`, which the test resolver
+    // leaves at the default (`false`): refused before any child is created.
+    let create = call(
+        &h,
+        "parent",
+        "att",
+        tool_names::SESSION_CREATE,
+        serde_json::json!({ "agent": "reviewer", "title": "c", "message": "go" }),
+    )
+    .await;
+    assert!(
+        !create.ok,
+        "sys_session_create requires the root agent to declare spawn: true"
+    );
+    let children: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subtasks WHERE title = 'c'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(children, 0);
+}
 /// C-05: a child failure wakes the parked parent; a second outcome of the same batch is
 /// deduplicated by the inbox key and produces no second wake.
 #[tokio::test]

@@ -43,6 +43,10 @@ use crate::adapters::storage::sqlite::ledger::{
 };
 use crate::adapters::storage::sqlite::notices::SqliteNoticeRepository;
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
+use crate::adapters::storage::sqlite::orchestration::{
+    LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
+    SqliteSubTaskRepository,
+};
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
 use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
@@ -57,6 +61,7 @@ use crate::contracts::harness::{
     HarnessReadiness, PluginLoadResult, ReadinessReason, ReadinessStatus,
 };
 use crate::contracts::notices::NoticeRepository;
+use crate::contracts::orchestration::AgentResolver;
 use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, StartupReconciliation,
     ToolExecutor, ToolOperationLedger,
@@ -73,6 +78,7 @@ use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
+use crate::runtime::orchestration::{SubTaskOrchestrator, SystemToolRouter, register_sys_tools};
 use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory,
 };
@@ -791,10 +797,18 @@ async fn build_persistent_with_registry(
         NamedPolicyPermissionHandler::new(governance.policies().to_vec()),
     );
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
+    // item 5): every call still passes the PermissionHandler and gets its `Executing` row
+    // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
+    let orchestration = Arc::new(build_orchestration(config, &pool));
+    let upstream = Arc::new(SystemToolRouter::new(
+        orchestration,
+        Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
+    ));
     let governed_executor: Arc<dyn ToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
         permission_handler.clone(),
         Arc::new(operation_ledger.clone()) as Arc<dyn ToolOperationLedger>,
-        Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
+        upstream,
     ));
     let registry = match registry {
         Some(registry) => registry,
@@ -1026,7 +1040,7 @@ async fn build_persistent_with_registry(
         InteractiveTrack::new(
             routed_engine,
             workdir,
-            InternalToolRegistry::new(),
+            internal_tool_registry(),
             governed_executor.clone(),
         )
         .with_background_track(background_track.clone()),
@@ -1041,6 +1055,56 @@ async fn build_persistent_with_registry(
     Ok((composition, publisher))
 }
 
+/// The production `SubTaskOrchestrator` over the SQLite orchestration stores.
+///
+/// The agent directory comes from `[agent_defaults] agent_dir`; when it is configured but
+/// cannot be loaded, startup fails rather than silently offering no spawnable peer. The
+/// process-stop probe is the local one (C-18); on Windows it conservatively keeps a live PID
+/// alive, so a cancel of a live worker is reported unconfirmed there.
+fn build_orchestration(
+    config: &Config,
+    pool: &crate::adapters::storage::sqlite::Pool,
+) -> SubTaskOrchestrator<
+    SqliteSubTaskRepository,
+    SqliteAgentInbox,
+    SqliteParentWaitRepository,
+    SqliteTaskLedger,
+> {
+    let agents: Arc<dyn AgentResolver> = match config.agent_dir() {
+        Some(dir) => Arc::new(AgentDirectory::load(dir).unwrap_or_else(|error| {
+            panic!("agent directory {} is invalid: {error}", dir.display())
+        })),
+        None => Arc::new(NoAgents),
+    };
+    SubTaskOrchestrator::new(
+        Arc::new(SqliteSubTaskRepository::new(pool.clone())),
+        Arc::new(SqliteAgentInbox::new(pool.clone())),
+        Arc::new(SqliteParentWaitRepository::new(pool.clone())),
+        Arc::new(SqliteTaskLedger::new(pool.clone())),
+        agents,
+        Arc::new(SqliteProcessStopEvidence::new(
+            pool.clone(),
+            LocalProcessProbe::boxed(),
+        )),
+        Arc::new(system_epoch_millis),
+    )
+}
+
+/// The agent resolver used when no agent directory is declared: nothing is spawnable.
+struct NoAgents;
+
+impl AgentResolver for NoAgents {
+    fn resolve(&self, _agent: &str) -> Option<crate::contracts::agent_spec::AgentSpec> {
+        None
+    }
+}
+
+/// The internal tool registry with the seven `sys_*` tools registered.
+fn internal_tool_registry() -> InternalToolRegistry {
+    let mut registry = InternalToolRegistry::new();
+    register_sys_tools(&mut registry);
+    registry
+}
 /// Adapts the Engine router to [`ExecutionEnginePort`] for the assembled tracks and Orchestrator.
 struct RouterEngine {
     selector: Arc<EngineSelector>,
