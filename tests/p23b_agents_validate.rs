@@ -102,6 +102,32 @@ fn single_agent_without_skills_validates_while_runtime_holds_lease() {
 }
 
 #[test]
+fn absolute_launcher_is_ready_without_path() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let launcher = std::env::current_exe().unwrap();
+    let plugin = format!(
+        "id: acp:worker\ntransport: acp-stdio\ncommand: '{}'\naliases: [custom]\n",
+        launcher.display()
+    );
+    write(
+        dir,
+        "project/config.yaml",
+        &ROOT.replace("claude-sdk", "custom"),
+    );
+    write(dir, "user/plugins/default/plugin.yaml", &plugin);
+    let (out, err) = run(validate(dir).env("OCTOG_HOME", "user").env("PATH", dir), 0);
+    assert!(out.contains("custom -> acp:worker (ready)"), "{out}");
+    assert!(err.is_empty(), "{err}");
+    let (out, err) = run(
+        validate(dir).env("OCTOG_HOME", "user").env_remove("PATH"),
+        0,
+    );
+    assert!(out.contains("custom -> acp:worker (ready)"), "{out}");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
 fn usage_errors_do_not_start_the_service_and_no_arguments_still_use_service_config() {
     let tmp = TempDir::new().unwrap();
     let (_, err) = run(&mut octog(tmp.path()), 2);

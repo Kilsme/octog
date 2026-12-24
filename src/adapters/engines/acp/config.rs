@@ -290,8 +290,13 @@ fn engine_id_suffix(engine_id: &str) -> &str {
 /// `CreateProcessW` appends only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would
 /// report a perfectly installed agent as missing (spec §5.2).
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    resolve_executable_in(command, &path)
+    match std::env::var_os("PATH") {
+        Some(path) => resolve_executable_in(command, &path),
+        None if names_a_path(command.trim()) => {
+            resolve_executable_in(command, std::ffi::OsStr::new(""))
+        }
+        None => None,
+    }
 }
 
 /// [`resolve_executable`] with the search path given by the caller.
