@@ -2,6 +2,10 @@
 
 # octog
 
+### YAML is all your agents need.
+
+**Configuration over code. Skills over hardcoding. Agents over frameworks.**
+
 ### A native Rust Personal Agent Runtime
 
 octog is an **Agent Runtime** written in Rust: it owns the execution lifecycle, permissions, resource locks, human approval, state persistence and crash recovery of agent runs, while agent capabilities come from pluggable Engines — an ACP Engine (external agent processes such as Claude Code and Codex CLI) or a ModelProviderEngine that calls a model directly. It is not a model SDK, and not a wrapper around a coding agent.
