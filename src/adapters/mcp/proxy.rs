@@ -511,7 +511,9 @@ async fn terminate_child_tree(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
-fn kill_process_tree(pid: Option<u32>) -> bool {
+/// Kills a whole process tree; `pub(crate)` so the child worker launcher reuses the one
+/// platform-correct implementation (own process group on Unix, `taskkill /T /F` on Windows).
+pub(crate) fn kill_process_tree(pid: Option<u32>) -> bool {
     #[cfg(unix)]
     {
         use rustix::process::{Pid, Signal};

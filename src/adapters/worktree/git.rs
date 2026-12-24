@@ -7,14 +7,17 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use crate::contracts::{
-    errors::StorageError,
-    ports::{WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator, WorktreeValidation},
+use crate::contracts::errors::StorageError;
+use crate::contracts::models::TaskId;
+use crate::contracts::orchestration::{ChildWorktrees, WorktreeRecord, WorktreeRecordStore};
+use crate::contracts::ports::{
+    WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator, WorktreeValidation,
 };
 
 /// A controller-owned Git Worktree allocation.
@@ -322,5 +325,75 @@ fn validate_branch(branch: &str) -> Result<(), StorageError> {
 fn unavailable(error: std::io::Error) -> StorageError {
     StorageError::Unavailable {
         reason: error.to_string(),
+    }
+}
+
+/// A `GitWorktreeAdapter` bound to a durable record store: the `ChildWorktrees` Port.
+///
+/// Allocation is idempotent per child Task (RFC D6): a recorded allocation is returned as is,
+/// whatever `head` a later caller passes. The branch is derived from the child id, never taken
+/// from untrusted input.
+pub struct GitChildWorktrees {
+    adapter: GitWorktreeAdapter,
+    records: Arc<dyn WorktreeRecordStore>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl GitChildWorktrees {
+    /// Binds a Git adapter to its record store and clock.
+    pub fn new(
+        adapter: GitWorktreeAdapter,
+        records: Arc<dyn WorktreeRecordStore>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        Self {
+            adapter,
+            records,
+            clock,
+        }
+    }
+}
+
+#[async_trait]
+impl ChildWorktrees for GitChildWorktrees {
+    async fn ensure(
+        &self,
+        child_task_id: &TaskId,
+        head: Option<&str>,
+    ) -> Result<String, StorageError> {
+        if let Some(record) = self.records.get(child_task_id).await? {
+            return Ok(record.path);
+        }
+        let branch = format!("octog/child/{}", child_task_id.as_str());
+        let worktree = self
+            .adapter
+            .create_at(child_task_id.as_str(), &branch, head)?;
+        self.records
+            .insert(
+                child_task_id,
+                WorktreeRecord {
+                    path: worktree.path.to_string_lossy().to_string(),
+                    branch,
+                },
+                head.unwrap_or_default(),
+                (self.clock)(),
+            )
+            .await?;
+        Ok(worktree.path.to_string_lossy().to_string())
+    }
+
+    async fn exists(&self, child_task_id: &TaskId) -> Result<bool, StorageError> {
+        Ok(self.records.get(child_task_id).await?.is_some())
+    }
+
+    async fn remove(&self, child_task_id: &TaskId) -> Result<(), StorageError> {
+        let Some(record) = self.records.get(child_task_id).await? else {
+            return Ok(());
+        };
+        self.adapter.remove(&GitWorktree {
+            path: PathBuf::from(&record.path),
+            branch: record.branch,
+        })?;
+        self.records.delete(child_task_id).await
     }
 }

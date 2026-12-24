@@ -571,6 +571,97 @@ pub trait AgentResolver: Send + Sync {
     }
 }
 
+/// A child Task's own Git worktree (RFC 0006 §2.6 item 1 / D6).
+///
+/// The dispatch layer allocates the worktree, idempotently per child Task: the same Task always
+/// resolves to the same directory and branch. Removal is allowed only after the worker's whole
+/// process tree is confirmed stopped (C-18); a caller that cannot prove the stop must not call
+/// [`Self::remove`].
+#[async_trait]
+pub trait ChildWorktrees: Send + Sync {
+    /// The absolute path of the child's worktree, creating it at `head` when it does not exist.
+    async fn ensure(
+        &self,
+        child_task_id: &TaskId,
+        head: Option<&str>,
+    ) -> Result<String, StorageError>;
+
+    /// Whether a worktree exists for the child (recorded in this process's allocation).
+    async fn exists(&self, child_task_id: &TaskId) -> Result<bool, StorageError>;
+
+    /// Removes the child's worktree. Refused while the worktree has uncommitted changes.
+    async fn remove(&self, child_task_id: &TaskId) -> Result<(), StorageError>;
+}
+
+/// Launches and terminates the local worker process of a child Task (RFC 0006 §2.2, C-18).
+///
+/// Only the launcher knows the process identity: the runtime records what it returns and never
+/// guesses a PID. `terminate` only requests the stop; whether the tree is really gone is decided
+/// by [`ProcessStopEvidence`] afterwards, never by the return value of `terminate`.
+#[async_trait]
+pub trait WorkerLauncher: Send + Sync {
+    /// The launcher command of the harness a child runs as, or `None` when unknown.
+    fn command_of(&self, harness_id: &str) -> Option<LaunchCommand>;
+
+    /// Spawns the worker in `workdir` with a cleared environment and records its identity.
+    async fn launch(
+        &self,
+        command: &LaunchCommand,
+        workdir: &str,
+    ) -> Result<LaunchedWorker, StorageError>;
+
+    /// Requests the stop of the worker's whole process tree.
+    async fn terminate(&self, worker: &LaunchedWorker) -> Result<(), StorageError>;
+}
+
+/// The resolved launcher of a harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCommand {
+    /// Executable, resolved to an absolute path.
+    pub executable: String,
+    /// Arguments of the executable.
+    pub arguments: Vec<String>,
+    /// Host variables copied into the child, by name.
+    pub env_allowlist: Vec<String>,
+}
+
+/// Identity of one spawned worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedWorker {
+    /// Process id of the direct child.
+    pub pid: u32,
+    /// Platform-tagged start identity used for PID-reuse detection (C-18).
+    pub process_start: String,
+}
+
+/// Durable record of which worktree a child Task was allocated (migration `0018`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRecord {
+    /// Absolute worktree path.
+    pub path: String,
+    /// Branch checked out in the worktree.
+    pub branch: String,
+}
+
+/// Persistence of [`WorktreeRecord`], one row per child Task.
+#[async_trait]
+pub trait WorktreeRecordStore: Send + Sync {
+    /// The recorded allocation of one child Task.
+    async fn get(&self, child_task_id: &TaskId) -> Result<Option<WorktreeRecord>, StorageError>;
+
+    /// Records the allocation; an existing record for the child is never overwritten.
+    async fn insert(
+        &self,
+        child_task_id: &TaskId,
+        record: WorktreeRecord,
+        base_commit: &str,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError>;
+
+    /// Deletes the record. Only called after the worktree was removed.
+    async fn delete(&self, child_task_id: &TaskId) -> Result<(), StorageError>;
+}
+
 /// Process-stop evidence for one local worker (RFC §3.3, C-18).
 ///
 /// Scope: local workers only — processes octog spawns on the same host. Remote-worker

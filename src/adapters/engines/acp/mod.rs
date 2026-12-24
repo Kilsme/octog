@@ -25,6 +25,7 @@ mod events;
 pub mod plugin;
 pub mod preset;
 mod process;
+pub mod worker;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
