@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
-use crate::contracts::ports::{TaskRepository, TaskTransition};
+use crate::contracts::ports::{ApprovalRepository, TaskRepository, TaskTransition};
 use crate::domain::task_fsm::is_allowed;
 
 /// Observer of Watchdog timeouts.
@@ -30,6 +30,7 @@ pub struct TaskWatchdog {
     interval: Duration,
     timeout: Duration,
     timeout_sink: Option<Arc<dyn TaskTimeoutSink>>,
+    approvals: Option<Arc<dyn ApprovalRepository>>,
 }
 
 impl std::fmt::Debug for TaskWatchdog {
@@ -50,6 +51,7 @@ impl TaskWatchdog {
             interval,
             timeout,
             timeout_sink: None,
+            approvals: None,
         }
     }
 
@@ -59,6 +61,12 @@ impl TaskWatchdog {
     /// payloads.
     pub fn with_timeout_sink(mut self, sink: Arc<dyn TaskTimeoutSink>) -> Self {
         self.timeout_sink = Some(sink);
+        self
+    }
+
+    /// Scan persisted approval deadlines even if the agent configuration changed on restart.
+    pub(crate) fn with_approval_expiry(mut self, approvals: Arc<dyn ApprovalRepository>) -> Self {
+        self.approvals = Some(approvals);
         self
     }
 
@@ -85,6 +93,11 @@ impl TaskWatchdog {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or_default();
+        // Approval waits move to NeedsHumanCheck via their own compare-and-set. They must
+        // never be reported as failed Running tasks through the watchdog timeout sink.
+        if let Some(approvals) = &self.approvals {
+            approvals.expire_overdue(now_millis).await?;
+        }
         let mut timed_out = Vec::new();
         for task in self.repository.list().await? {
             if task.status != TaskStatus::Running {
