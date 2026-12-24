@@ -16,16 +16,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::contracts::errors::ToolError;
+use crate::contracts::errors::{StorageError, ToolError};
+use crate::contracts::models::OperationId;
 use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
-    AgentInbox, AgentResolver, AuthorizationDecision, CreateChildOutcome, CreateChildRefusal,
-    CreateChildRequest, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository,
+    AgentInbox, AgentResolver, AuthorizationDecision, ChildWorktrees, CreateChildOutcome,
+    CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, InboxDelivery,
+    InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
     ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
-    SubTaskLineage, SubTaskRepository, WakeOutcome,
+    SubTaskLineage, SubTaskRepository, WakeOutcome, WorkerLauncher,
 };
 use crate::contracts::ports::{
-    StoredTaskEvent, TaskRepository, TaskTransition, ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    OperationOutcome, StoredTaskEvent, TaskRepository, TaskTransition, ToolCallOutcome,
+    ToolCallRequest, ToolExecutor,
 };
 use crate::kernel::policy_scope::current_tool_scope;
 
@@ -34,6 +37,14 @@ pub const DEFAULT_DISPATCH_QUOTA: u32 = 6;
 
 /// Default parent wait deadline (RFC 0006 §2.4 `ask_timeout`), in milliseconds.
 pub const DEFAULT_ASK_TIMEOUT_MILLIS: u64 = 10 * 60 * 1000;
+
+/// How long a cancel waits for the stop evidence of one worker before reporting it unconfirmed.
+///
+/// A timeout is never evidence of a stop: it only bounds how long the caller waits.
+const STOP_CONFIRMATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Interval between two stop-evidence probes while a cancel waits.
+const STOP_CONFIRMATION_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Clock used for deadlines and timestamps.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -47,6 +58,10 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     agents: Arc<dyn AgentResolver>,
     stops: Arc<dyn ProcessStopEvidence>,
     auth: Arc<dyn StandingAuthorizationStore>,
+    /// Worktree allocation of child Tasks; `None` keeps every child without a worktree.
+    worktrees: Option<Arc<dyn ChildWorktrees>>,
+    /// Local worker launcher; `None` keeps every child `Queued` (no worker is ever started).
+    launcher: Option<Arc<dyn WorkerLauncher>>,
     /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3),
     /// bound to a Task/Attempt the first time that Attempt dispatches. `None` when the
     /// operator declared none: no dispatch is allowed (fail-closed).
@@ -80,6 +95,8 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             agents,
             stops,
             auth,
+            worktrees,
+            launcher,
         } = ports;
         Self {
             subtasks,
@@ -90,6 +107,8 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             stops,
             auth,
             operator_grant: None,
+            worktrees,
+            launcher,
             clock,
             quota_limit: DEFAULT_DISPATCH_QUOTA,
             ask_timeout_millis: DEFAULT_ASK_TIMEOUT_MILLIS,
@@ -268,6 +287,12 @@ pub enum ToolRefusal {
     /// not registered for it (RFC §1.1). `sys_session_send` is not gated by this flag.
     #[error("sys_session_create is not registered: the root agent does not declare spawn: true")]
     SpawnNotRegistered,
+    /// A previous Attempt of the child is still alive (RFC §2.2 two-plane rule).
+    #[error("child {child_task_id} is busy: a previous Attempt is still alive")]
+    Busy {
+        /// Child Task that still has a live Attempt.
+        child_task_id: TaskId,
+    },
     /// Persistence failed.
     #[error(transparent)]
     Storage(#[from] crate::contracts::errors::StorageError),
@@ -494,12 +519,15 @@ where
         Ok(self.tasks.events(&task_id).await?)
     }
 
-    /// Cancels one descendant Task (RFC §1.5 `sys_cancel_task`).
+    /// Cancels one descendant Task and every non-terminal descendant of it (RFC §2.6 item 1,
+    /// `sys_cancel_task`).
     ///
-    /// `Cancelled` is written only after the stop evidence of C-18 is `Confirmed`. With the
-    /// worker alive, or its stop unconfirmed, the Task goes to `NeedsHumanCheck` and its
-    /// Operation row stays `Executing`; a cancel acknowledgement alone never yields
-    /// `Cancelled`.
+    /// Enforcement point: a worker's process tree is stopped first, and `Cancelled` is written
+    /// only when the stop evidence of C-18 is `Confirmed`. A cancel request, its acknowledgement,
+    /// a timeout or a "PID not found" alone never authorizes `Cancelled`. When a stop cannot be
+    /// confirmed, that Task and the Task the operator cancelled both go to `NeedsHumanCheck`,
+    /// their Operation rows stay `Executing` and **no worktree is deleted**. Terminal Tasks are
+    /// left untouched (a sibling's completed work is never rewritten by a cancel).
     pub async fn cancel_task(
         &self,
         parent: &ToolExecutionIdentity,
@@ -514,15 +542,61 @@ where
                 outcome: "already-terminal",
             });
         }
-        let verdict = match self.subtasks.latest_dispatch(&task_id).await? {
+        let outcome = self.cancel_tree(&task_id).await?;
+        Ok(CancelTaskResult { task_id, outcome })
+    }
+
+    /// Stops the worker of `task_id` and of every non-terminal descendant, depth first.
+    ///
+    /// Returns `"cancelled"` when every stop was confirmed, otherwise `"needs-human-check"`.
+    /// A Task whose worker cannot be confirmed stopped goes to `NeedsHumanCheck` and keeps its
+    /// worktree; that failure propagates to the root of the cancel so the operator sees it.
+    async fn cancel_tree(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<&'static str, crate::contracts::errors::StorageError> {
+        let mut confirmed_all = true;
+        for child in self.subtasks.children(task_id).await? {
+            let status = self.tasks.get(&child.task_id).await?.status;
+            if !status.is_terminal() {
+                let outcome = Box::pin(self.cancel_tree(&child.task_id)).await?;
+                if outcome != "cancelled" {
+                    confirmed_all = false;
+                }
+            }
+        }
+        let task = self.tasks.get(task_id).await?;
+        if task.status.is_terminal() {
+            return Ok("cancelled");
+        }
+        let dispatch = self.subtasks.latest_dispatch(task_id).await?;
+        let verdict = match dispatch {
             // Never dispatched: nothing was ever started, so nothing can be alive.
             None => StopVerdict::Confirmed,
-            Some(_) => self.stops.is_stopped(&task_id).await?,
+            Some(_) => {
+                // Request the stop; the verdict below is what authorizes the terminal state.
+                if let Some(worker) = self.stops.evidence(task_id).await?
+                    && let Some(launcher) = &self.launcher
+                {
+                    let _ = launcher
+                        .terminate(&LaunchedWorker {
+                            pid: worker.pid,
+                            process_start: worker.process_start.clone(),
+                        })
+                        .await;
+                }
+                self.await_stop_verdict(task_id).await?
+            }
         };
-        if verdict != StopVerdict::Confirmed {
-            let now = (self.clock)();
+        let now = (self.clock)();
+        if verdict != StopVerdict::Confirmed || !confirmed_all {
+            let reason = if verdict != StopVerdict::Confirmed {
+                "cancel requested but the worker stop is unconfirmed"
+            } else {
+                "a descendant's worker stop is unconfirmed"
+            };
             let payload = serde_json::json!({
-                "reason": "cancel requested but the worker stop is unconfirmed",
+                "reason": reason,
                 "verdict": format!("{verdict:?}"),
             })
             .to_string();
@@ -532,7 +606,7 @@ where
                     from: task.status,
                     to: TaskStatus::NeedsHumanCheck,
                     event_kind: "cancel_unconfirmed".to_string(),
-                    event_payload: payload.clone(),
+                    event_payload: payload,
                     outbox_event_id: format!(
                         "cancel-unconfirmed-{task_id}-{}",
                         task.status.as_str()
@@ -541,29 +615,160 @@ where
                     timestamp_millis: now,
                 })
                 .await?;
-            return Ok(CancelTaskResult {
-                task_id,
-                outcome: "needs-human-check",
-            });
+            // The worktree is kept: its uncommitted state is the evidence a human needs.
+            return Ok("needs-human-check");
         }
-        let now = (self.clock)();
-        let payload = serde_json::json!({ "requested_by": parent.task_id.as_str() }).to_string();
         self.tasks
             .commit_transition(TaskTransition {
                 task_id: task_id.clone(),
                 from: task.status,
                 to: TaskStatus::Cancelled,
                 event_kind: "cancel_confirmed".to_string(),
-                event_payload: payload.clone(),
+                event_payload: serde_json::json!({ "stopped": "confirmed" }).to_string(),
                 outbox_event_id: format!("cancel-confirmed-{task_id}"),
                 outbox_topic: "task.orchestration".to_string(),
                 timestamp_millis: now,
             })
             .await?;
-        Ok(CancelTaskResult {
-            task_id,
-            outcome: "cancelled",
-        })
+        // The dispatch ends with the Task, under its fencing token; the child Attempt is
+        // closed in the same transaction so a later dispatch of the child is not Busy.
+        if let Some(dispatch) = dispatch {
+            self.subtasks
+                .complete_dispatch(
+                    &dispatch.operation_id,
+                    dispatch.fencing_token,
+                    OperationOutcome::Cancelled,
+                    now,
+                )
+                .await?;
+        }
+        // Only a confirmed stop authorizes reclaiming the worktree (RFC §2.6 item 1). A
+        // worktree that cannot be removed (uncommitted changes) is kept, never forced: its
+        // content may be exactly what a human needs to see.
+        if let Some(worktrees) = &self.worktrees
+            && let Err(error) = worktrees.remove(task_id).await
+        {
+            tracing::warn!(
+                task_id = task_id.as_str(),
+                %error,
+                "a cancelled child keeps its worktree: the reclaim was refused"
+            );
+        }
+        let _ = self.on_child_terminal(task_id, TaskStatus::Cancelled).await;
+        Ok("cancelled")
+    }
+
+    /// Polls the stop evidence until `Confirmed` or until the confirmation budget is spent.
+    ///
+    /// A timeout is never evidence: the last verdict observed is returned as is.
+    async fn await_stop_verdict(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<StopVerdict, crate::contracts::errors::StorageError> {
+        let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION_BUDGET;
+        loop {
+            let verdict = self.stops.is_stopped(task_id).await?;
+            if verdict == StopVerdict::Confirmed || tokio::time::Instant::now() >= deadline {
+                return Ok(verdict);
+            }
+            tokio::time::sleep(STOP_CONFIRMATION_POLL).await;
+        }
+    }
+
+    /// Starts the worker of a `Queued` child (RFC §2.2 dispatch).
+    ///
+    /// Order of record: `operations(Executing)` + dispatch mapping (one `BEGIN IMMEDIATE`) ->
+    /// worktree allocation -> spawn -> fenced process evidence. A failure after the spawn
+    /// leaves the Operation `Executing`, which restart reconciliation turns into `Unknown`
+    /// without replay (C-07); the worker is never started twice for the same fencing token.
+    pub async fn spawn_worker(
+        &self,
+        child_task_id: &TaskId,
+        head: Option<&str>,
+    ) -> Result<(), ToolRefusal> {
+        let Some(launcher) = &self.launcher else {
+            return Err(ToolRefusal::Storage(
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: "no worker launcher is configured".to_string(),
+                },
+            ));
+        };
+        let lineage =
+            self.subtasks
+                .lineage(child_task_id)
+                .await?
+                .ok_or(ToolRefusal::NotADescendant {
+                    task_id: child_task_id.as_str().to_string(),
+                })?;
+        let agent = self
+            .agents
+            .resolve(&lineage.agent)
+            .ok_or(ToolRefusal::UnknownAgent {
+                agent: lineage.agent.clone(),
+            })?;
+        let command = launcher.command_of(&agent.executor.config.harness).ok_or(
+            ToolRefusal::UnknownAgent {
+                agent: agent.executor.config.harness.clone(),
+            },
+        )?;
+        let session_id = format!("child-{child_task_id}");
+        let operation_id = OperationId::new(format!("dispatch-{child_task_id}-{}", (self.clock)()));
+        let reservation = self
+            .subtasks
+            .reserve_dispatch(
+                DispatchRecord {
+                    operation_id: operation_id.clone(),
+                    parent_task_id: lineage.parent_task_id.clone(),
+                    parent_attempt_id: lineage.parent_attempt_id.clone(),
+                    child_task_id: child_task_id.clone(),
+                    session_id: session_id.clone(),
+                    engine_id: agent.executor.config.harness.clone(),
+                    fencing_token: (self.clock)(),
+                    seq: 0,
+                },
+                session_id,
+                agent.executor.config.harness.clone(),
+                self.quota_limit,
+                (self.clock)(),
+            )
+            .await
+            .map_err(|refusal| match refusal {
+                DispatchRefusal::Storage(error) => ToolRefusal::Storage(error),
+                DispatchRefusal::Busy { child_task_id } => ToolRefusal::Busy {
+                    child_task_id: TaskId::new(child_task_id.as_str().to_string()),
+                },
+                other => ToolRefusal::Storage(StorageError::PreconditionFailed {
+                    reason: other.to_string(),
+                }),
+            })?;
+        let dispatch = reservation.dispatch;
+        let workdir = match &self.worktrees {
+            Some(worktrees) => worktrees.ensure(child_task_id, head).await?,
+            None => String::new(),
+        };
+        let worker = launcher.launch(&command, &workdir).await?;
+        let committed = self
+            .subtasks
+            .record_worker_evidence(
+                &operation_id,
+                dispatch.fencing_token,
+                ProcessEvidence {
+                    operation_id: operation_id.clone(),
+                    pid: worker.pid,
+                    process_start: worker.process_start.clone(),
+                    tree_snapshot: serde_json::json!([]).to_string(),
+                    recorded_at_millis: (self.clock)(),
+                },
+            )
+            .await?;
+        if committed != crate::contracts::orchestration::FencedWrite::Committed {
+            return Err(ToolRefusal::Storage(
+                crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: "worker evidence was rejected by the fencing token".to_string(),
+                },
+            ));
+        }
+        Ok(())
     }
 
     /// The purpose a dispatched child runs under, decided against the standing
@@ -801,6 +1006,10 @@ pub struct OrchestrationPorts {
     pub stops: Arc<dyn ProcessStopEvidence>,
     /// Binds and decides standing authorizations (RFC §2.3).
     pub auth: Arc<dyn StandingAuthorizationStore>,
+    /// Allocates a worktree per child Task.
+    pub worktrees: Option<Arc<dyn ChildWorktrees>>,
+    /// Starts and stops the local worker process of a child Task.
+    pub launcher: Option<Arc<dyn WorkerLauncher>>,
 }
 
 /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3).

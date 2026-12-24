@@ -24,7 +24,8 @@ use crate::contracts::orchestration::{
     DispatchReservation, FencedWrite, InboxDelivery, InboxEntry, InboxKind, ParentWait,
     ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose,
     StandingAuthorization, StandingAuthorizationStore, StopVerdict, StopVerdictReason,
-    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
+    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome, WorktreeRecord,
+    WorktreeRecordStore,
 };
 use crate::contracts::ports::OperationOutcome;
 
@@ -397,6 +398,48 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             });
         }
 
+        // The child Attempt opens in the same transaction as its dispatch: the two-plane rule
+        // above keys on an open Attempt, so a second dispatch of the same child is Busy from
+        // here on, and a crash before the worker starts leaves a visible open Attempt.
+        let attempt_id = format!("attempt-{}", dispatch.operation_id.as_str());
+        sqlx::query(
+            "INSERT INTO sessions (id, created_at) VALUES (?, ?)
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(&session_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+             VALUES (?, ?, ?, 'dispatch', ?)",
+        )
+        .bind(&attempt_id)
+        .bind(dispatch.child_task_id.as_str())
+        .bind(&session_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
+        let running = sqlx::query(
+            "UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+        )
+        .bind(now)
+        .bind(dispatch.child_task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
+        if running.rows_affected() != 1 {
+            tx.rollback()
+                .await
+                .map_err(unavailable)
+                .map_err(DispatchRefusal::Storage)?;
+            return Err(DispatchRefusal::Busy {
+                child_task_id: dispatch.child_task_id,
+            });
+        }
+
         let used = sqlx::query_scalar::<_, i64>(
             "SELECT used FROM dispatch_quota WHERE parent_task_id = ? AND parent_attempt_id = ?",
         )
@@ -437,6 +480,15 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         let seq = next_seq(&mut tx, &dispatch.parent_task_id)
             .await
             .map_err(DispatchRefusal::Storage)?;
+        write_event(
+            &mut tx,
+            &dispatch.child_task_id,
+            "task.running",
+            r#"{"reason":"dispatch"}"#,
+            now,
+        )
+        .await
+        .map_err(DispatchRefusal::Storage)?;
         let inserted = sqlx::query(
             "INSERT INTO dispatches
              (operation_id, parent_task_id, parent_attempt_id, child_task_id, session_id,
@@ -592,15 +644,28 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             tx.rollback().await.map_err(unavailable)?;
             return Ok(FencedWrite::Rejected);
         }
-        let parent = sqlx::query_scalar::<_, String>(
-            "SELECT parent_task_id FROM dispatches WHERE operation_id = ?",
+        let (parent, child) = sqlx::query_as::<_, (String, String)>(
+            "SELECT parent_task_id, child_task_id FROM dispatches WHERE operation_id = ?",
         )
         .bind(operation_id.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_row)?;
+        // The child Attempt opened by `reserve_dispatch` ends with its dispatch, under the same
+        // token: a later dispatch of the child is no longer Busy, and a late write of the old
+        // Attempt is still fenced out by the token check above.
+        sqlx::query(
+            "UPDATE attempts SET ended_at = ?
+             WHERE id = ? AND ended_at IS NULL",
+        )
+        .bind(now)
+        .bind(format!("attempt-{}", operation_id.as_str()))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
         let payload = serde_json::json!({
             "operation_id": operation_id.as_str(),
+            "child_task_id": child,
             "status": outcome.as_str(),
             "fencing_token": fencing_token,
         })
@@ -1529,5 +1594,65 @@ pub fn process_start(pid: u32) -> Option<String> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+/// SQLite record of child worktree allocations (migration `0018`).
+#[derive(Debug, Clone)]
+pub struct SqliteWorktreeRecordStore {
+    pool: SqlitePool,
+}
+
+impl SqliteWorktreeRecordStore {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl WorktreeRecordStore for SqliteWorktreeRecordStore {
+    async fn get(&self, child_task_id: &TaskId) -> Result<Option<WorktreeRecord>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String)>(
+            "SELECT path, branch FROM child_worktrees WHERE child_task_id = ?",
+        )
+        .bind(child_task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(row.map(|(path, branch)| WorktreeRecord { path, branch }))
+    }
+
+    async fn insert(
+        &self,
+        child_task_id: &TaskId,
+        record: WorktreeRecord,
+        base_commit: &str,
+        timestamp_millis: u64,
+    ) -> Result<(), StorageError> {
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        sqlx::query(
+            "INSERT INTO child_worktrees
+             (child_task_id, path, branch, base_commit, created_at_millis)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(child_task_id.as_str())
+        .bind(&record.path)
+        .bind(&record.branch)
+        .bind(base_commit)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(())
+    }
+
+    async fn delete(&self, child_task_id: &TaskId) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM child_worktrees WHERE child_task_id = ?")
+            .bind(child_task_id.as_str())
+            .execute(&self.pool)
+            .await
+            .map_err(map_row)?;
+        Ok(())
     }
 }

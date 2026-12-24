@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters::agent_spec::AgentDirectory;
 use crate::adapters::engines::acp::config::resolve_executable;
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
+use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
 use crate::adapters::engines::acp::{plugin, preset};
 use crate::adapters::engines::engine_selector::EngineSelector;
 use crate::adapters::engines::llm::ModelProviderEngine;
@@ -45,14 +46,14 @@ use crate::adapters::storage::sqlite::notices::SqliteNoticeRepository;
 use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use crate::adapters::storage::sqlite::orchestration::{
     LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
-    SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
+    SqliteStandingAuthorizationStore, SqliteSubTaskRepository, SqliteWorktreeRecordStore,
 };
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
 use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
 use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use crate::adapters::worktree::core::GitCoreWorktree;
-use crate::adapters::worktree::git::GitWorktreeAdapter;
+use crate::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
 use crate::contracts::agent_spec::AgentSpecError;
 use crate::contracts::errors::AgentError;
@@ -61,7 +62,9 @@ use crate::contracts::harness::{
     HarnessReadiness, PluginLoadResult, ReadinessReason, ReadinessStatus,
 };
 use crate::contracts::notices::NoticeRepository;
-use crate::contracts::orchestration::AgentResolver;
+use crate::contracts::orchestration::{
+    AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
+};
 use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, StartupReconciliation,
     ToolExecutor, ToolOperationLedger,
@@ -802,7 +805,7 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = Arc::new(build_orchestration(config, &pool));
+    let orchestration = Arc::new(build_orchestration(config, &pool, core_inputs.as_ref()));
     let upstream = Arc::new(SystemToolRouter::new(
         orchestration,
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
@@ -1066,6 +1069,7 @@ async fn build_persistent_with_registry(
 fn build_orchestration(
     config: &Config,
     pool: &crate::adapters::storage::sqlite::Pool,
+    core_inputs: Option<&CoreInputs>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -1094,6 +1098,20 @@ fn build_orchestration(
                 LocalProcessProbe::boxed(),
             )),
             auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
+            // A child gets a worktree only when octog runs inside a build-time workspace:
+            // linked worktrees and a missing checkout are refused by the Core preflight, and
+            // without a source checkout no child can be given one.
+            worktrees: core_inputs.map(|inputs| {
+                Arc::new(GitChildWorktrees::new(
+                    GitWorktreeAdapter::new(inputs.source.clone(), inputs.worktree_root.clone()),
+                    Arc::new(SqliteWorktreeRecordStore::new(pool.clone())),
+                    Arc::new(system_epoch_millis),
+                )) as Arc<dyn ChildWorktrees>
+            }),
+            launcher: Some(
+                Arc::new(LocalWorkerLauncher::new(harness_launch_commands(config)))
+                    as Arc<dyn WorkerLauncher>,
+            ),
         },
         Arc::new(system_epoch_millis),
     );
@@ -1117,6 +1135,39 @@ fn build_orchestration(
         });
     }
     orchestrator
+}
+
+/// The launcher command of every resolvable harness (built-in presets and enabled plugins).
+///
+/// Resolution is the same one the engine registry uses, so a child is always started by the
+/// launcher its harness resolves to, never by a separately configured command.
+fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
+    let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
+        Some(path) => config::agent_defaults_from_file(Some(&path))
+            .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))
+            .expect("the agent defaults file was validated at startup"),
+        None => Vec::new(),
+    };
+    let loaded = plugin::load(&plugin::PluginDiscovery {
+        user_level_dir: config::user_plugin_dir(),
+        cli_enabled: config.workspace_plugin_paths().to_vec(),
+        allowlisted,
+    });
+    let plugins = loaded.list();
+    descriptor::builtins()
+        .iter()
+        .chain(plugins.iter())
+        .map(|descriptor| {
+            (
+                descriptor.id.clone(),
+                LaunchCommand {
+                    executable: descriptor.command.clone(),
+                    arguments: descriptor.args.clone(),
+                    env_allowlist: descriptor.env_allowlist.clone(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.
