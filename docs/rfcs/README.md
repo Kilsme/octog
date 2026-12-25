@@ -72,6 +72,7 @@ RFC 保留决策背景、取舍与详细验收契约；规格保留合并后的�
 - [0269-phase22-immutable-process-supervisor.md](0269-phase22-immutable-process-supervisor.md)：Phase 22 不可变进程监督器与单次有界回退契约。
 - [0291-root-package-layout.md](0291-root-package-layout.md)：仓库布局——产品包位于仓库根目录，`crates/` 只保留需要隔离的产品 crate。
 - [0293-product-rename-octog.md](0293-product-rename-octog.md)：产品更名——仓库、crate、二进制、环境变量、Token 与指标统一为 octog，无旧名兼容别名。
+- [0057-acp-session-confinement-and-readiness.md](0057-acp-session-confinement-and-readiness.md)：ACP 会话约束——强制 `set_mode` 与配置隔离作为就绪门，新增三个就绪失败类别，brain 约束实现为 octog 权限执行点拒绝并以真实桥探针验证（修订 RFC 0006 §1.4 / §2.6 / §2.8）。
 - [0006-phase23-declarative-agent-orchestration.md](0006-phase23-declarative-agent-orchestration.md)：Phase 23 提案——目录级 YAML 声明 Agent，子 agent 为持久化子 Task，经 octog 治理链路派发，以只改白名单键的 `examples/polly` 为验收目标。
 - [0015-phase24-evaluation-harness.md](0015-phase24-evaluation-harness.md)：Phase 24 提案——dev-only 评估 Harness，用回归数据集与确定性 L0/L1 grader 产出绑定溯源的不可变证据报告，并采用 fail-closed 结论语义。
 
