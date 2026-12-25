@@ -660,10 +660,15 @@ pub trait ApprovalRepository: Send + Sync {
 
     /// Expires every approval whose persisted deadline has passed (RFC 0006 §2.4, C-10).
     ///
-    /// One `BEGIN IMMEDIATE` transaction: each Task still `WaitingApproval` whose approval
-    /// carries `deadline_at <= now` moves to `NeedsHumanCheck`, the approval becomes
-    /// `expired`, and an `approval_expired` event is appended. A wait whose deadline has not
-    /// passed is untouched, including across a restart. Returns the expired approval ids.
+    /// In one `BEGIN IMMEDIATE` transaction, the adapter must move each Task still in
+    /// `WaitingApproval` with a `requested` approval and `deadline_at <= now_millis` to
+    /// `NeedsHumanCheck` and mark the approval `expired`. For each expiry, it must append
+    /// an `approval_expired` task event and insert one Outbox row in the same transaction.
+    /// The row uses event ID `approval-expired-<approval_id>`, topic `task.approval`, and
+    /// the same payload and timestamp as the task event. Any failure rolls back the entire batch.
+    ///
+    /// Waits with no deadline or a future deadline remain untouched across restarts.
+    /// Returns the expired approval IDs.
     async fn expire_overdue(&self, now_millis: u64) -> Result<Vec<ApprovalId>, StorageError>;
 }
 
