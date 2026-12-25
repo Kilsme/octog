@@ -122,6 +122,20 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 每次 `octog run` 时运行。其结果按桥版本 pin 在就绪报告的证据里；版本变更即重跑。ACP 中 `set_mode` 不返回
 模式状态，所以"无错误"是协议层面唯一的事实；探针把它变成"已强制"。
 
+### 探针证据合同
+
+验收运行是把探针 PASS 变成 `probe_ok` 的唯一来源。证据记录由 octog 持有，存放在 octog 数据目录的
+`readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`。记录必须绑定 `bridge_id`、
+`bridge_version`、`probe_suite_version`、`result` 以及探针事件记录的不可变路径，并使用仓库既有的
+Canonical JSON 与摘要约定。`bridge_id` 是稳定的 preset 或插件 harness id；exact version 是 launcher
+提供的同一身份，不得使用前缀。
+
+`octog run` 读取所选桥的记录，只有同时满足以下条件才计算 `probe_ok`：`bridge_id` 与 `bridge_version`
+和本次启动身份精确一致；`probe_suite_version` 和定义当前验收提示的实现一致；`result` 为 `pass`；运行时
+校验证据摘要。证据缺失、版本或套件不匹配、记录无法校验，或 `result != pass`，都映射为
+`attestation-failed`。派发不得从旧版本、缺失记录或验收测试的存在推断 PASS。桥版本或探针套件变化会让旧
+记录在精确匹配检查中失效；重跑验收测试是产生新证据的唯一方式。
+
 ## 配置隔离证据
 
 - claude：在真实用户级配置里植入哨兵 hook 与哨兵设置，以 `settingSources: []` 且禁用 hooks 启动桥，断言

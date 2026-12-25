@@ -160,6 +160,25 @@ Its result is pinned to the bridge version in the readiness report's evidence; a
 re-runs it. `set_mode` returns no mode state in ACP, so "no error" is the only protocol-level
 fact; the probe is what turns it into "enforced".
 
+### Probe evidence contract
+
+The acceptance run owns the only way to turn a probe PASS into `probe_ok`. Its evidence record
+is owned by octog and stored in the octog data directory at
+`readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`. The record binds `bridge_id`,
+`bridge_version`, `probe_suite_version`, `result`, and the immutable path to the recorded
+probe events. It uses the repository's canonical JSON and digest conventions. A bridge id is
+the stable preset or plugin harness id; the exact version is the same identity supplied by the
+launcher, not a prefix.
+
+`octog run` reads the record for the selected bridge and computes `probe_ok` only when all of
+the following hold: `bridge_id` and `bridge_version` match the launch identity exactly,
+`probe_suite_version` matches the implementation that defines the current acceptance prompts,
+`result` is `pass`, and the runtime verifies the evidence digest. Missing evidence, a version
+or suite mismatch, an unverified record, or `result != pass` map to `attestation-failed`.
+Dispatch never infers a PASS from a prior version, an absent record, or the existence of the
+acceptance test. A bridge-version or probe-suite change invalidates the old record by failing
+this exact-match check; re-running the acceptance test is the only way to produce new evidence.
+
 ## Configuration isolation evidence
 
 - claude: plant a sentinel hook and a sentinel setting in the real user-level config, start the
