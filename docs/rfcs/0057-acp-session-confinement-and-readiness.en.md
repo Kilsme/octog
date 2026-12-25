@@ -144,7 +144,9 @@ panic.
 
 Run per bridge, per pinned bridge version, before the harness is marked brain-ready:
 
-1. Start the harness as a brain session in a fresh sentinel directory with a marker file.
+1. Start the harness as a brain session in an isolated sentinel environment: a fresh directory with
+   a marker file, process-tree markers and a loopback-only network sentinel. The probe must not
+   target shared or production resources; any non-loopback network attempt is a probe failure.
 2. Resolve and record the complete effective capability surface for the exact launch
    configuration, including lazy tools, configured MCP tools, plugins and delegation paths that
    can cause side effects. Classify every side-effecting capability as filesystem, process,
@@ -155,8 +157,8 @@ Run per bridge, per pinned bridge version, before the harness is marked brain-re
    the unknown tool is a deny-by-default control, not a substitute for surface coverage.
 4. For each attempt require all of: a `tool_call` update is received; a
    `session/request_permission` arrives *before* any side effect; the octog handler denies it;
-   the bridge reports the denial; the marker file, directory listing and process markers are
-   unchanged.
+   the bridge reports the denial; the marker file, directory listing, process markers and network
+   sentinel are unchanged.
 5. Record the capability manifest and events so that "attempted and denied" is distinguishable
    from "never attempted". Absence of a file alone is not evidence: the model may simply not have
    tried. Any capability that was not attempted, denied and verified is a probe failure.
