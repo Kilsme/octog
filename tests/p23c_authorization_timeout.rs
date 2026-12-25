@@ -8,15 +8,17 @@
 
 use std::sync::Arc;
 
+use octog::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
 use octog::adapters::storage::sqlite::ledger::{SqliteStartupReconciliation, SqliteTaskLedger};
 use octog::adapters::storage::sqlite::open;
 use octog::adapters::storage::sqlite::orchestration::SqliteStandingAuthorizationStore;
 use octog::adapters::storage::sqlite::{Pool, migration_delta_after_second_run};
+use octog::contracts::models::{ApprovalId, AttemptId, TaskId};
 use octog::contracts::orchestration::{
     AuthorizationOutcome, AuthorizationRefusal, Purpose, StandingAuthorization,
     StandingAuthorizationStore,
 };
-use octog::contracts::ports::ApprovalRepository;
+use octog::contracts::ports::{ApprovalRecord, ApprovalRepository};
 
 async fn pool() -> (Pool, tempfile::TempDir) {
     let temp = tempfile::TempDir::new().expect("temp dir");
@@ -218,50 +220,88 @@ fn c19_purpose_set_is_flat() {
     }
 }
 
+async fn seed_wait(
+    pool: &Pool,
+    approvals: &SqliteApprovalRepository,
+    task: &str,
+    deadline: Option<u64>,
+) {
+    seed_task(pool, task, "running").await;
+    approvals
+        .enter_waiting(
+            ApprovalRecord {
+                approval_id: ApprovalId::new(format!("ap-{task}")),
+                task_id: TaskId::new(task),
+                attempt_id: AttemptId::new(format!("att-{task}")),
+                status: "requested".to_string(),
+                worktree_head: "head".to_string(),
+                snapshot_hash: "snap".to_string(),
+                created_at_millis: 1,
+                deadline_at_millis: deadline,
+            },
+            Vec::new(),
+            1,
+        )
+        .await
+        .expect("enter waiting");
+}
+
+async fn assert_expiries(pool: &Pool, expected: &[(&str, i64)]) {
+    // Read both sets independently so an orphan on either side cannot disappear in a join.
+    let events = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT task_id, payload, created_at FROM task_events \
+         WHERE kind = 'approval_expired' ORDER BY task_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let outbox = sqlx::query_as::<_, (String, String, String, i64)>(
+        "SELECT event_id, topic, payload, created_at FROM outbox \
+         WHERE event_id LIKE 'approval-expired-%' ORDER BY event_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), expected.len(), "expiry event count");
+    assert_eq!(outbox.len(), expected.len(), "expiry Outbox count");
+    for ((event, row), &(task, at)) in events.into_iter().zip(outbox).zip(expected) {
+        let (task_id, payload, created_at) = event;
+        let (event_id, topic, body, queued_at) = row;
+        assert_eq!(task_id, task);
+        assert_eq!(created_at, at);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"approval_id": format!("ap-{task}"), "reason": "ask_timeout"})
+        );
+        assert_eq!(event_id, format!("approval-expired-ap-{task}"));
+        assert_eq!(topic, "task.approval");
+        assert_eq!(body, payload);
+        assert_eq!(queued_at, created_at);
+    }
+}
+
 /// C-10: `ask_timeout` is a persisted wall-clock deadline. A wait past its deadline goes to
 /// `NeedsHumanCheck`; a wait inside its deadline survives a restart untouched.
 #[tokio::test]
 async fn c10_ask_timeout_expires_and_a_live_wait_survives_restart() {
     let (pool, _t) = pool().await;
-    seed_task(&pool, "expired", "running").await;
-    seed_task(&pool, "live", "running").await;
-    let approvals =
-        octog::adapters::storage::sqlite::approvals::SqliteApprovalRepository::new(pool.clone());
+    let approvals = SqliteApprovalRepository::new(pool.clone());
     let now = 1_000_000u64;
-    for (task, deadline) in [("expired", Some(now - 1)), ("live", Some(now + 60_000))] {
-        approvals
-            .enter_waiting(
-                octog::contracts::ports::ApprovalRecord {
-                    approval_id: octog::contracts::models::ApprovalId::new(format!("ap-{task}")),
-                    task_id: octog::contracts::models::TaskId::new(task),
-                    attempt_id: octog::contracts::models::AttemptId::new(format!("att-{task}")),
-                    status: "requested".to_string(),
-                    worktree_head: "head".to_string(),
-                    snapshot_hash: "snap".to_string(),
-                    created_at_millis: now,
-                    deadline_at_millis: deadline,
-                },
-                Vec::new(),
-                now,
-            )
-            .await
-            .expect("enter waiting");
-    }
+    seed_wait(&pool, &approvals, "expired", Some(now - 1)).await;
+    seed_wait(&pool, &approvals, "live", Some(now + 60_000)).await;
     // The persisted deadline round-trips, so a restart reads the same value.
-    let stored = approvals
-        .get(&octog::contracts::models::ApprovalId::new("ap-live"))
-        .await
-        .unwrap();
+    let stored = approvals.get(&ApprovalId::new("ap-live")).await.unwrap();
     assert_eq!(stored.deadline_at_millis, Some(now + 60_000));
 
     let expired = approvals.expire_overdue(now).await.unwrap();
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].as_str(), "ap-expired");
+    assert_expiries(&pool, &[("expired", now as i64)]).await;
     assert_eq!(task_status(&pool, "expired").await, "needs_human_check");
     assert_eq!(task_status(&pool, "live").await, "waiting_approval");
     assert_eq!(
         approvals
-            .get(&octog::contracts::models::ApprovalId::new("ap-expired"))
+            .get(&ApprovalId::new("ap-expired"))
             .await
             .unwrap()
             .status,
@@ -282,52 +322,115 @@ async fn c10_ask_timeout_expires_and_a_live_wait_survives_restart() {
     );
     let again = approvals.expire_overdue(now).await.unwrap();
     assert!(again.is_empty(), "expiry is idempotent");
+    assert_expiries(&pool, &[("expired", now as i64)]).await;
     // Once the deadline passes, the same wait is expired exactly as before the restart.
     let later = approvals.expire_overdue(now + 60_001).await.unwrap();
     assert_eq!(later.len(), 1);
     assert_eq!(task_status(&pool, "live").await, "needs_human_check");
+    assert_expiries(
+        &pool,
+        &[("expired", now as i64), ("live", (now + 60_001) as i64)],
+    )
+    .await;
 }
 
 /// C-10: a wait without a deadline never expires (the default before `ask_timeout` existed).
 #[tokio::test]
 async fn c10_wait_without_deadline_never_expires() {
     let (pool, _t) = pool().await;
-    seed_task(&pool, "task", "running").await;
-    let approvals =
-        octog::adapters::storage::sqlite::approvals::SqliteApprovalRepository::new(pool.clone());
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    seed_wait(&pool, &approvals, "task", None).await;
+    assert!(
+        approvals
+            .expire_overdue(i64::MAX as u64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(approvals.expire_overdue(u64::MAX).await.unwrap().is_empty());
+    assert_eq!(task_status(&pool, "task").await, "waiting_approval");
+    assert_expiries(&pool, &[]).await;
+}
+
+/// C-10: a decision wins even if the task is still waiting for its resume step.
+#[tokio::test]
+async fn c10_decided_approval_has_no_expiry_writes() {
+    let (pool, _t) = pool().await;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    seed_wait(&pool, &approvals, "decided", Some(100)).await;
     approvals
-        .enter_waiting(
-            octog::contracts::ports::ApprovalRecord {
-                approval_id: octog::contracts::models::ApprovalId::new("ap"),
-                task_id: octog::contracts::models::TaskId::new("task"),
-                attempt_id: octog::contracts::models::AttemptId::new("att-task"),
-                status: "requested".to_string(),
-                worktree_head: "head".to_string(),
-                snapshot_hash: "snap".to_string(),
-                created_at_millis: 1,
-                deadline_at_millis: None,
-            },
-            Vec::new(),
-            1,
+        .mark_decided(
+            &ApprovalId::new("ap-decided"),
+            &TaskId::new("decided"),
+            true,
         )
         .await
         .unwrap();
-    assert!(approvals.expire_overdue(u64::MAX).await.unwrap().is_empty());
-    assert_eq!(task_status(&pool, "task").await, "waiting_approval");
+    assert!(approvals.expire_overdue(101).await.unwrap().is_empty());
+    assert_eq!(task_status(&pool, "decided").await, "waiting_approval");
+    assert_eq!(
+        approvals
+            .get(&ApprovalId::new("ap-decided"))
+            .await
+            .unwrap()
+            .status,
+        "approved"
+    );
+    assert_expiries(&pool, &[]).await;
+}
+
+/// C-10 / spec §11.2: failing the second Outbox insert must undo the entire scan.
+#[tokio::test]
+async fn c10_expiry_outbox_failure_rolls_back_the_batch_before_retry() {
+    let (pool, _t) = pool().await;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    for task in ["a", "b"] {
+        seed_wait(&pool, &approvals, task, Some(100)).await;
+    }
+    sqlx::query(
+        "CREATE TRIGGER reject_second_expiry BEFORE INSERT ON outbox \
+         WHEN NEW.event_id = 'approval-expired-ap-b' \
+         AND EXISTS (SELECT 1 FROM outbox WHERE event_id = 'approval-expired-ap-a') \
+         BEGIN SELECT RAISE(ABORT, 'injected expiry failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    approvals
+        .expire_overdue(100)
+        .await
+        .expect_err("second insert must fail");
+    for task in ["a", "b"] {
+        assert_eq!(task_status(&pool, task).await, "waiting_approval");
+        let id = ApprovalId::new(format!("ap-{task}"));
+        assert_eq!(approvals.get(&id).await.unwrap().status, "requested");
+    }
+    assert_expiries(&pool, &[]).await;
+
+    sqlx::query("DROP TRIGGER reject_second_expiry")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(approvals.expire_overdue(100).await.unwrap().len(), 2);
+    for task in ["a", "b"] {
+        assert_eq!(task_status(&pool, task).await, "needs_human_check");
+        let id = ApprovalId::new(format!("ap-{task}"));
+        assert_eq!(approvals.get(&id).await.unwrap().status, "expired");
+    }
+    assert!(approvals.expire_overdue(101).await.unwrap().is_empty());
+    assert_expiries(&pool, &[("a", 100), ("b", 100)]).await;
 }
 
 /// C-10: `ApprovalControl` converts `ask_timeout` into the persisted deadline.
 #[tokio::test]
 async fn c10_approval_control_persists_the_deadline() {
-    use octog::contracts::models::{ApprovalId, TaskId};
     use octog::kernel::scoped_token::ScopedTokenManager;
     use octog::runtime::approval_control::{ApprovalControl, ApprovalRequest};
     use std::sync::Mutex;
 
     let (pool, _t) = pool().await;
     seed_task(&pool, "task", "running").await;
-    let approvals =
-        octog::adapters::storage::sqlite::approvals::SqliteApprovalRepository::new(pool.clone());
+    let approvals = SqliteApprovalRepository::new(pool.clone());
     let tasks = SqliteTaskLedger::new(pool.clone());
     let gate = ApprovalControl::new(
         approvals.clone(),

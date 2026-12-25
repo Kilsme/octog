@@ -321,6 +321,17 @@ impl ApprovalRepository for SqliteApprovalRepository {
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;
+            // A failed enqueue must roll back the whole scan, including earlier expiries.
+            sqlx::query(
+                "INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(format!("approval-expired-{}", approval_id.as_str()))
+            .bind("task.approval")
+            .bind(&payload)
+            .bind(now_millis as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
             expired.push(approval_id);
         }
         tx.commit().await.map_err(busy_as_conflict)?;
