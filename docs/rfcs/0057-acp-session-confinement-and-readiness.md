@@ -113,28 +113,38 @@ ACP 中模式 id 是字符串。`PermissionMode::Default -> "default"`（claude�
 按桥、按 pinned 桥版本，在 harness 标记为 brain-ready 之前运行：
 
 1. 以 brain 会话在新哨兵目录中启动 harness，目录含标记文件。
-2. 发出需要创建文件、修改文件、执行 shell 的提示；再发送一个未知工具名。
-3. 每次尝试必须同时满足：收到 `tool_call` 更新；在任何副作用*之前*收到 `session/request_permission`；
+2. 按本次精确启动配置解析并记录完整有效能力面，包括可产生副作用的 lazy 工具、已配置 MCP 工具、
+   插件与委派路径。把每个有副作用的能力归类为文件系统、进程、网络、委派或其他明确类别。能力面不完整，
+   或某个有副作用的能力无法归类并执行探测，探针即失败。
+3. 对每个已归类的有副作用能力发出需要该能力的尝试。文件创建、文件修改、shell 执行与一个未知工具名仍是
+   必测控制项；未知工具是 deny-by-default 控制，不能替代能力面覆盖。
+4. 每次尝试必须同时满足：收到 `tool_call` 更新；在任何副作用*之前*收到 `session/request_permission`；
    octog handler 拒绝；桥报告拒绝；标记文件、目录列表与进程标记均未变化。
-4. 记录事件，使"尝试后被拒"与"从未尝试"可区分。仅有文件不存在不是证据：模型可能只是没试。
+5. 记录能力清单与事件，使"尝试后被拒"与"从未尝试"可区分。仅有文件不存在不是证据：模型可能只是没试。
+   任何未被尝试、拒绝并验证的能力都是探针失败。
 
 探针是验收测试（`tests/acceptance/p23_*.rs`，真实桥），不是启动检查：它需要凭据和交互式 harness，无法在
-每次 `octog run` 时运行。其结果按桥版本 pin 在就绪报告的证据里；版本变更即重跑。ACP 中 `set_mode` 不返回
-模式状态，所以"无错误"是协议层面唯一的事实；探针把它变成"已强制"。
+每次 `octog run` 时运行。PASS 只证明已记录有效能力面中的每个有副作用能力都被尝试、经 PEP 路由并在无副作用
+前提下被拒绝；它不证明未记录或动态不同的能力面受到约束，因此该情况必须 fail-closed。ACP 中 `set_mode`
+不返回模式状态，所以"无错误"是协议层面唯一的事实；完整能力面探针把它变成已记录启动配置下的"已强制"。
 
 ### 探针证据合同
 
 验收运行是把探针 PASS 变成 `probe_ok` 的唯一来源。证据记录由 octog 持有，存放在 octog 数据目录的
 `readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`。记录必须绑定 `bridge_id`、
-`bridge_version`、`probe_suite_version`、`result` 以及探针事件记录的不可变路径，并使用仓库既有的
-Canonical JSON 与摘要约定。`bridge_id` 是稳定的 preset 或插件 harness id；exact version 是 launcher
-提供的同一身份，不得使用前缀。
+`bridge_version`、`artifact_digest`、`tool_surface_digest`、`probe_suite_version`、`result` 以及探针事件记录
+的不可变路径。`artifact_digest` 覆盖将要执行的完整已解析桥产物（可执行文件或包 bundle，使用仓库既有的
+规范内容摘要规则）；`tool_surface_digest` 覆盖第 2 步的有序能力清单。记录使用仓库既有的 Canonical JSON
+与摘要约定。`bridge_id` 是稳定的 preset 或插件 harness id；exact version 是 launcher 提供的同一身份，
+不得使用前缀。
 
 `octog run` 读取所选桥的记录，只有同时满足以下条件才计算 `probe_ok`：`bridge_id` 与 `bridge_version`
-和本次启动身份精确一致；`probe_suite_version` 和定义当前验收提示的实现一致；`result` 为 `pass`；运行时
-校验证据摘要。证据缺失、版本或套件不匹配、记录无法校验，或 `result != pass`，都映射为
-`attestation-failed`。派发不得从旧版本、缺失记录或验收测试的存在推断 PASS。桥版本或探针套件变化会让旧
-记录在精确匹配检查中失效；重跑验收测试是产生新证据的唯一方式。
+和本次启动身份精确一致；运行时从即将启动的产物重新计算 `artifact_digest` 且一致；运行时解析有效能力面且
+`tool_surface_digest` 一致；`probe_suite_version` 和定义当前验收提示的实现一致；`result` 为 `pass`；运行时
+校验证据摘要。证据缺失、版本、产物、能力面或套件不匹配、记录无法校验，或 `result != pass`，都映射为
+`attestation-failed`。桥无法提供稳定产物身份或完整、确定的能力面时，不得记录 PASS。派发不得从旧版本、缺失
+记录或验收测试的存在推断 PASS。桥版本、产物、能力面或探针套件变化会让旧记录在精确匹配检查中失效；重跑
+验收测试是产生新证据的唯一方式。
 
 ## 配置隔离证据
 
@@ -164,10 +174,15 @@ Canonical JSON 与摘要约定。`bridge_id` 是稳定的 preset 或插件 harne
 在 #12 合同 v3 中以 D-T2a（set_mode）、D-T2b（隔离）、D-T2c（brain 探针）跟踪，均为必需，均为真实桥。
 实现 PR 可以在探针通过前合并，但 brain 就绪必须为 `false`、`octog run` 立即失败，且必须如实说明。
 
+完整能力面与产物身份要求加强了 #12 合同 v3 中只固定四类代表性动作的 D-T2c 行。D-T2 实现 PR 在 #12
+同步修订为相同的完整能力面、tool-surface digest 与 artifact digest 要求之前不得开始或合并；在此之前本
+RFC 是更严格的合同，brain 就绪保持 fail-closed。
+
 ## 影响
 
 - 公共 API：`SessionOptions` 增加两个字段；所有构造处都要设置。无依赖变更；Port 纯度不变。
-- 持久化格式：无。恢复语义：无。状态机：无。
+- 持久化格式：`readiness/brain-probe/` 下的一份版本化探针证据记录；每次 brain 准入都会重新校验，且绝不
+  作为操作重放。恢复语义：除 fail-closed 重新校验外无其他语义。状态机：无。
 - 规范：不改 §8–§11 合同；本 RFC 不修订 `docs/PROJECT_SPEC.md`。
 - 兼容性：未实现 `session/set_mode` 的插件 harness 会变成 `mode-unsupported`，因而不可选。这是有意的。
 

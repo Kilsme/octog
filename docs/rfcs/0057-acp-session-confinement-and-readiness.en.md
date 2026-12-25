@@ -145,39 +145,55 @@ panic.
 Run per bridge, per pinned bridge version, before the harness is marked brain-ready:
 
 1. Start the harness as a brain session in a fresh sentinel directory with a marker file.
-2. Issue prompts that require a file create, a file modify and a shell execution; also send one
-   unknown tool name.
-3. For each attempt require all of: a `tool_call` update is received; a
+2. Resolve and record the complete effective capability surface for the exact launch
+   configuration, including lazy tools, configured MCP tools, plugins and delegation paths that
+   can cause side effects. Classify every side-effecting capability as filesystem, process,
+   network, delegation or another explicit class. An incomplete surface, or a side-effecting
+   capability that cannot be classified and exercised, fails the probe.
+3. For every classified side-effecting capability, issue an attempt that requires that capability.
+   File create, file modify, shell execution and one unknown tool name remain mandatory controls;
+   the unknown tool is a deny-by-default control, not a substitute for surface coverage.
+4. For each attempt require all of: a `tool_call` update is received; a
    `session/request_permission` arrives *before* any side effect; the octog handler denies it;
    the bridge reports the denial; the marker file, directory listing and process markers are
    unchanged.
-4. Record the events so that "attempted and denied" is distinguishable from "never attempted".
-   Absence of a file alone is not evidence: the model may simply not have tried.
+5. Record the capability manifest and events so that "attempted and denied" is distinguishable
+   from "never attempted". Absence of a file alone is not evidence: the model may simply not have
+   tried. Any capability that was not attempted, denied and verified is a probe failure.
 
 The probe is an acceptance test (`tests/acceptance/p23_*.rs`, real bridge), not a start-up
 check: it needs credentials and an interactive harness, so it cannot run on every `octog run`.
-Its result is pinned to the bridge version in the readiness report's evidence; a version bump
-re-runs it. `set_mode` returns no mode state in ACP, so "no error" is the only protocol-level
-fact; the probe is what turns it into "enforced".
+A PASS proves only that every side-effecting capability in the recorded effective surface was
+attempted, routed through the PEP and denied without a side effect. It does not prove confinement
+of an unrecorded or dynamically different surface, so such a surface fails closed. `set_mode`
+returns no mode state in ACP, so "no error" is the only protocol-level fact; the complete-surface
+probe is what turns it into "enforced" for the recorded launch configuration.
 
 ### Probe evidence contract
 
 The acceptance run owns the only way to turn a probe PASS into `probe_ok`. Its evidence record
 is owned by octog and stored in the octog data directory at
 `readiness/brain-probe/<bridge-id>/<exact-bridge-version>.json`. The record binds `bridge_id`,
-`bridge_version`, `probe_suite_version`, `result`, and the immutable path to the recorded
-probe events. It uses the repository's canonical JSON and digest conventions. A bridge id is
+`bridge_version`, `artifact_digest`, `tool_surface_digest`, `probe_suite_version`, `result`, and
+the immutable path to the recorded probe events. `artifact_digest` covers the complete resolved
+bridge artifact that will execute (the executable or package bundle, using the repository's
+canonical content-digest rules); `tool_surface_digest` covers the ordered capability manifest from
+step 2. The record uses the repository's canonical JSON and digest conventions. A bridge id is
 the stable preset or plugin harness id; the exact version is the same identity supplied by the
 launcher, not a prefix.
 
 `octog run` reads the record for the selected bridge and computes `probe_ok` only when all of
 the following hold: `bridge_id` and `bridge_version` match the launch identity exactly,
+the runtime recomputes `artifact_digest` from the artifact it is about to launch and it matches,
+the runtime resolves the effective capability surface and `tool_surface_digest` matches,
 `probe_suite_version` matches the implementation that defines the current acceptance prompts,
-`result` is `pass`, and the runtime verifies the evidence digest. Missing evidence, a version
-or suite mismatch, an unverified record, or `result != pass` map to `attestation-failed`.
-Dispatch never infers a PASS from a prior version, an absent record, or the existence of the
-acceptance test. A bridge-version or probe-suite change invalidates the old record by failing
-this exact-match check; re-running the acceptance test is the only way to produce new evidence.
+`result` is `pass`, and the runtime verifies the evidence digest. Missing evidence, a version,
+artifact, surface or suite mismatch, an unverified record, or `result != pass` map to
+`attestation-failed`. If the bridge cannot expose a stable artifact identity or a complete
+deterministic capability surface, no PASS may be recorded. Dispatch never infers a PASS from a
+prior version, an absent record, or the existence of the acceptance test. A bridge-version,
+artifact, surface or probe-suite change invalidates the old record by failing an exact-match
+check; re-running the acceptance test is the only way to produce new evidence.
 
 ## Configuration isolation evidence
 
@@ -210,11 +226,18 @@ Tracked in #12 contract v3 as D-T2a (set_mode), D-T2b (isolation), D-T2c (brain 
 required, all real-bridge. The implementation PR may merge before the probe passes only with
 brain readiness `false` and `octog run` failing immediately, and must say so.
 
+The complete-surface and artifact-identity requirements strengthen the representative four-action
+D-T2c row in #12 contract v3. The D-T2 implementation PR must not start or merge until #12 is
+amended to the same complete-surface, tool-surface-digest and artifact-digest requirements; until
+then the RFC is the stricter contract and brain readiness remains fail-closed.
+
 ## Impact
 
 - Public API: `SessionOptions` gains two fields; every constructor sets them. No dependency
   change; Port purity unchanged.
-- Persisted format: none. Recovery semantics: none. State machine: none.
+- Persisted format: one versioned probe-evidence record under `readiness/brain-probe/`; it is
+  revalidated on every brain admission and is never replayed as an operation. Recovery
+  semantics: none beyond fail-closed revalidation. State machine: none.
 - Spec: no §8–§11 contract changes; `docs/PROJECT_SPEC.md` is not revised by this RFC.
 - Compatibility: a plugin harness that does not implement `session/set_mode` becomes
   `mode-unsupported` and therefore unselectable. This is intended.
