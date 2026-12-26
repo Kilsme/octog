@@ -58,7 +58,7 @@ use crate::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
 use crate::adapters::worktree::snapshot::GitReviewSnapshots;
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
 use crate::contracts::agent_spec::AgentSpecError;
-use crate::contracts::errors::AgentError;
+use crate::contracts::errors::{AgentError, StorageError};
 use crate::contracts::events::DomainEvent;
 use crate::contracts::harness::{PluginLoadResult, ReadinessReason, ReadinessStatus};
 use crate::contracts::notices::NoticeRepository;
@@ -74,6 +74,7 @@ use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::tool_registry::InternalToolRegistry;
+use crate::runtime::approval_control::ApprovalControl;
 use crate::runtime::background_track::{BackgroundTrack, TaskRunner, TaskSpec};
 use crate::runtime::evolution_core::{CorePipeline, CorePolicy, EvolutionMetrics};
 use crate::runtime::evolution_skill::{Clock, SkillPipeline};
@@ -82,7 +83,8 @@ use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
 use crate::runtime::operation_review_host::OperationReviewHostService;
 use crate::runtime::orchestration::{
-    OperatorGrant, OrchestrationPorts, SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
+    DEFAULT_ASK_TIMEOUT_MILLIS, OperatorGrant, OrchestrationPorts, SubTaskOrchestrator,
+    SystemToolRouter, register_sys_tools,
 };
 use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory,
@@ -254,6 +256,7 @@ pub struct Composition {
     /// blocks Session creation (the sink is best-effort by design).
     events: mpsc::Receiver<DomainEvent>,
     task_ledger: Option<SqliteTaskLedger>,
+    approval_control: Option<ApprovalControl<SqliteApprovalRepository, SqliteTaskLedger>>,
     operation_ledger: Option<SqliteOperationLedger>,
     outbox: Option<SqliteOutbox>,
     reconciliation: Option<SqliteStartupReconciliation>,
@@ -399,6 +402,13 @@ impl Composition {
     /// Durable Task ledger, when persistence was wired.
     pub fn task_ledger(&self) -> Option<&SqliteTaskLedger> {
         self.task_ledger.as_ref()
+    }
+
+    /// The persistent approval gate for agent turns, independent of the Core pipeline.
+    pub fn approval_control(
+        &self,
+    ) -> Option<&ApprovalControl<SqliteApprovalRepository, SqliteTaskLedger>> {
+        self.approval_control.as_ref()
     }
 
     /// Durable operations ledger, when persistence was wired.
@@ -558,6 +568,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         fallback,
         events: event_rx,
         task_ledger: None,
+        approval_control: None,
         operation_ledger: None,
         outbox: None,
         reconciliation: None,
@@ -834,6 +845,18 @@ async fn build_persistent_with_registry(
     // must fail startup before migration or reconciliation changes any persisted Task or
     // approval (reconciliation prunes approvals of Tasks it suspends).
     let core_inputs = preflight_core(config, core_source_override)?;
+    let directory = config
+        .agent_dir()
+        .map(AgentDirectory::load)
+        .transpose()
+        .map_err(|_| StorageError::InvalidConfiguration {
+            reason: "invalid agent directory; check it with octog agents validate".to_string(),
+        })?;
+    let timeouts = agent_wait_timeouts(
+        directory
+            .as_ref()
+            .and_then(|dir| dir.spec.guardrails.ask_timeout),
+    )?;
     let pool = open(&config.database_path()).await?;
     migration_delta_after_second_run(&pool).await?;
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
@@ -842,12 +865,22 @@ async fn build_persistent_with_registry(
         NamedPolicyPermissionHandler::new(governance.policies().to_vec()),
     );
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    // Use the same validated declaration and launcher descriptors for D7 and dispatch.
+    let commands = harness_launch_commands(config);
+    let root_vendor = directory.as_ref().and_then(|agent| {
+        commands
+            .iter()
+            .find(|(id, _)| id == &agent.spec.executor.config.harness)
+            .and_then(|(_, command)| command.vendor.clone())
+    });
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = Arc::new(build_orchestration(config, &pool, core_inputs.as_ref()));
+    let orchestration =
+        build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
+            .with_ask_timeout_millis(timeouts.parent_millis);
     let upstream = Arc::new(SystemToolRouter::new(
-        orchestration,
+        Arc::new(orchestration),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
     ));
     let governed_executor: Arc<dyn ToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
@@ -915,6 +948,15 @@ async fn build_persistent_with_registry(
     // Validate all rows through grouped predicates and parse each status at
     // startup. Subsequent readiness probes read at most one task.
     task_ledger.task_summary(&[]).await?;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    composition.approval_control = Some(
+        ApprovalControl::new(
+            approvals.clone(),
+            task_ledger.clone(),
+            Arc::new(std::sync::Mutex::new(ScopedTokenManager::new())),
+        )
+        .with_ask_timeout_millis(timeouts.approval_millis),
+    );
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let watchdog_feed = TaskWatchdogFeed::new(64);
     let watchdog = Arc::new(
@@ -923,6 +965,7 @@ async fn build_persistent_with_registry(
             Duration::from_secs(5),
             Duration::from_secs(300),
         )
+        .with_approval_expiry(Arc::new(approvals))
         .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
     );
     let health_ledger = task_ledger.clone();
@@ -1112,7 +1155,7 @@ async fn build_persistent_with_registry(
                 inputs.worktree_root.join("reviews"),
                 // The implementer vendor is the vendor of the harness the root agent runs on;
                 // it is recorded per snapshot so D7 compares what actually ran.
-                root_harness_vendor(config),
+                root_vendor,
             )),
             Arc::new(SqliteReviewSnapshotRepository::new(
                 pool.clone(),
@@ -1121,6 +1164,29 @@ async fn build_persistent_with_registry(
         ))));
     }
     Ok((composition, publisher))
+}
+
+struct AgentWaitTimeouts {
+    parent_millis: u64,
+    approval_millis: Option<u64>,
+}
+
+/// With no agent setting, the parent still has a bounded wait but approvals do not expire.
+fn agent_wait_timeouts(seconds: Option<u64>) -> Result<AgentWaitTimeouts, StorageError> {
+    let approval_millis = seconds
+        .map(|seconds| {
+            seconds
+                .checked_mul(1_000)
+                .filter(|millis| i64::try_from(*millis).is_ok())
+                .ok_or_else(|| StorageError::InvalidConfiguration {
+                    reason: "guardrails.ask_timeout exceeds the supported duration".to_string(),
+                })
+        })
+        .transpose()?;
+    Ok(AgentWaitTimeouts {
+        parent_millis: approval_millis.unwrap_or(DEFAULT_ASK_TIMEOUT_MILLIS),
+        approval_millis,
+    })
 }
 
 /// The production `SubTaskOrchestrator` over the SQLite orchestration stores.
@@ -1133,17 +1199,16 @@ fn build_orchestration(
     config: &Config,
     pool: &crate::adapters::storage::sqlite::Pool,
     core_inputs: Option<&CoreInputs>,
+    directory: Option<AgentDirectory>,
+    commands: Vec<(String, LaunchCommand)>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
     SqliteParentWaitRepository,
     SqliteTaskLedger,
 > {
-    let (agents, root_harness): (Arc<dyn AgentResolver>, String) = match config.agent_dir() {
-        Some(dir) => {
-            let directory = AgentDirectory::load(dir).unwrap_or_else(|error| {
-                panic!("agent directory {} is invalid: {error}", dir.display())
-            });
+    let (agents, root_harness): (Arc<dyn AgentResolver>, String) = match directory {
+        Some(directory) => {
             let harness = directory.spec.executor.config.harness.clone();
             (Arc::new(directory), harness)
         }
@@ -1171,10 +1236,7 @@ fn build_orchestration(
                     Arc::new(system_epoch_millis),
                 )) as Arc<dyn ChildWorktrees>
             }),
-            launcher: Some(
-                Arc::new(LocalWorkerLauncher::new(harness_launch_commands(config)))
-                    as Arc<dyn WorkerLauncher>,
-            ),
+            launcher: Some(Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>),
             baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
                 pool.clone(),
             ))),
@@ -1235,20 +1297,6 @@ fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
             )
         })
         .collect()
-}
-
-/// The model vendor of the harness the root agent resolves to (RFC D7), when declared.
-fn root_harness_vendor(config: &Config) -> Option<String> {
-    let root_harness = match config.agent_dir() {
-        Some(dir) => AgentDirectory::load(dir)
-            .ok()
-            .map(|directory| directory.spec.executor.config.harness.clone())?,
-        None => return None,
-    };
-    harness_launch_commands(config)
-        .into_iter()
-        .find(|(id, _)| *id == root_harness)
-        .and_then(|(_, command)| command.vendor)
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.
@@ -1686,6 +1734,33 @@ mod monitoring_tests {
         let events = ledger.events(&b.task_id).await.unwrap();
         assert_eq!(events.len(), 3);
         assert!(events.iter().all(|event| event.kind != "task.timeout"));
+    }
+}
+
+#[cfg(test)]
+mod agent_wait_tests {
+    use super::{DEFAULT_ASK_TIMEOUT_MILLIS, StorageError, agent_wait_timeouts};
+
+    #[test]
+    fn agent_wait_defaults_apply_only_to_the_parent() {
+        let defaults = agent_wait_timeouts(None).unwrap();
+        assert_eq!(defaults.parent_millis, DEFAULT_ASK_TIMEOUT_MILLIS);
+        assert_eq!(defaults.approval_millis, None);
+        for (seconds, millis) in [(0, 0), (2, 2_000), (86_400, 86_400_000)] {
+            let configured = agent_wait_timeouts(Some(seconds)).unwrap();
+            assert_eq!(configured.parent_millis, millis);
+            assert_eq!(configured.approval_millis, Some(millis));
+        }
+    }
+
+    #[test]
+    fn agent_wait_rejects_unrepresentable_durations() {
+        for value in [i64::MAX as u64 / 1_000 + 1, u64::MAX] {
+            assert!(matches!(
+                agent_wait_timeouts(Some(value)),
+                Err(StorageError::InvalidConfiguration { .. })
+            ));
+        }
     }
 }
 

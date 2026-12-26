@@ -268,6 +268,19 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     /// or non-Running Task is reported as the storage conflict or not-found it is, never as a
     /// missing approval. In-process tokens are revoked only after the durable commit succeeds.
     pub async fn request(&self, request: ApprovalRequest) -> Result<(), ApprovalError> {
+        // A signed epoch-millisecond deadline must never wrap to a time in the past.
+        let deadline_at_millis = self
+            .ask_timeout_millis
+            .map(|timeout| {
+                request
+                    .now_millis
+                    .checked_add(timeout)
+                    .filter(|deadline| i64::try_from(*deadline).is_ok())
+                    .ok_or_else(|| StorageError::PreconditionFailed {
+                        reason: "approval deadline exceeds the supported timestamp range".into(),
+                    })
+            })
+            .transpose()?;
         let approval = ApprovalRecord {
             approval_id: request.approval_id.clone(),
             task_id: request.task_id.clone(),
@@ -276,10 +289,7 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             worktree_head: request.worktree_head,
             snapshot_hash: request.snapshot_hash,
             created_at_millis: request.now_millis,
-            // The deadline is persisted with the approval so it keeps counting across restarts.
-            deadline_at_millis: self
-                .ask_timeout_millis
-                .map(|timeout| request.now_millis.saturating_add(timeout)),
+            deadline_at_millis,
         };
         self.approvals
             .enter_waiting(approval, request.revoked_tokens, request.now_millis)
@@ -327,6 +337,21 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             return Err(ApprovalError::Lock(LockError::Cancelled {
                 task_id: approval.task_id.to_string(),
             }));
+        }
+        // A late decision cannot beat the next watchdog scan. Recheck under the task
+        // guard so a concurrent retry of an already recorded decision stays idempotent.
+        if approval
+            .deadline_at_millis
+            .is_some_and(|at| now_millis >= at)
+            && matches!(approval.status.as_str(), "requested" | "expired")
+        {
+            self.expire_overdue(now_millis).await?;
+            let current = self.approvals.get(approval_id).await?;
+            if matches!(current.status.as_str(), "requested" | "expired") {
+                return Err(ApprovalError::Expired {
+                    approval_id: approval_id.to_string(),
+                });
+            }
         }
         let decision = self
             .approvals

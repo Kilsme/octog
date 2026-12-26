@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
 use crate::contracts::ports::{
-    TaskRecord, TaskRepository, TaskTransition, TaskTransitionOutcome, WatchdogRepository,
+    ApprovalRepository, TaskRecord, TaskRepository, TaskTransition, TaskTransitionOutcome,
+    WatchdogRepository,
 };
 use crate::domain::task_fsm::is_allowed;
 
@@ -43,6 +44,7 @@ pub struct TaskWatchdog {
     interval: Duration,
     timeout: Duration,
     timeout_sink: Option<Arc<dyn TaskTimeoutSink>>,
+    approvals: Option<Arc<dyn ApprovalRepository>>,
 }
 
 impl std::fmt::Debug for TaskWatchdog {
@@ -66,6 +68,7 @@ impl TaskWatchdog {
             interval,
             timeout,
             timeout_sink: None,
+            approvals: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl TaskWatchdog {
             interval,
             timeout,
             timeout_sink: None,
+            approvals: None,
         }
     }
 
@@ -92,6 +96,12 @@ impl TaskWatchdog {
         self
     }
 
+    /// Scan persisted approval deadlines even if the agent configuration changed on restart.
+    pub(crate) fn with_approval_expiry(mut self, approvals: Arc<dyn ApprovalRepository>) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
     /// Runs until cancellation, recording each scan failure without stopping the process.
     pub async fn run(&self, shutdown: CancellationToken) {
         let mut ticker = tokio::time::interval(self.interval);
@@ -101,9 +111,7 @@ impl TaskWatchdog {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Err(error) = self.scan_until_cancelled(&shutdown, |_| {}).await {
-                        tracing::warn!(error = %map_storage_error(&error), "task watchdog scan failed");
-                    }
+                    self.scan_until_cancelled(&shutdown, |_| {}).await;
                 }
             }
         }
@@ -115,10 +123,16 @@ impl TaskWatchdog {
     /// memory. The persistent background service uses [`Self::run`] to process
     /// one page at a time without collecting results. Repositories without a
     /// paged reader still supply the entire list of tasks to either entry point.
+    /// Approval expiry and task timeouts commit independently. A failed scan can
+    /// still deliver committed timeouts to the sink. If both fail, both errors
+    /// are logged and the task timeout error is returned.
     pub async fn scan(&self) -> Result<Vec<TaskRecord>, StorageError> {
         let mut timed_out = Vec::new();
-        self.scan_until_cancelled(&CancellationToken::new(), |task| timed_out.push(task))
-            .await?;
+        let outcome = self
+            .scan_until_cancelled(&CancellationToken::new(), |task| timed_out.push(task))
+            .await;
+        outcome.tasks?;
+        outcome.approvals?;
         Ok(timed_out)
     }
 
@@ -126,12 +140,35 @@ impl TaskWatchdog {
     async fn scan_until_cancelled(
         &self,
         shutdown: &CancellationToken,
-        mut on_timeout: impl FnMut(TaskRecord),
-    ) -> Result<(), StorageError> {
+        on_timeout: impl FnMut(TaskRecord),
+    ) -> ScanOutcome {
         let now_millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
             .unwrap_or_default();
+        // A failed approval transaction must not starve unrelated running tasks.
+        let approvals = match &self.approvals {
+            Some(store) if !shutdown.is_cancelled() => {
+                store.expire_overdue(now_millis).await.map(|_| ())
+            }
+            _ => Ok(()),
+        };
+        if let Err(error) = &approvals {
+            tracing::warn!(error = %map_storage_error(error), "watchdog approval expiry scan failed");
+        }
+        let tasks = self.scan_running(shutdown, now_millis, on_timeout).await;
+        if let Err(error) = &tasks {
+            tracing::warn!(error = %map_storage_error(error), "task watchdog scan failed");
+        }
+        ScanOutcome { approvals, tasks }
+    }
+
+    async fn scan_running(
+        &self,
+        shutdown: &CancellationToken,
+        now_millis: u64,
+        mut on_timeout: impl FnMut(TaskRecord),
+    ) -> Result<(), StorageError> {
         let timeout = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
         let cutoff = match timeout {
             0 => u64::MAX,
@@ -213,6 +250,11 @@ impl TaskWatchdog {
         }
         Ok(())
     }
+}
+
+struct ScanOutcome {
+    approvals: Result<(), StorageError>,
+    tasks: Result<(), StorageError>,
 }
 
 fn map_storage_error(error: &StorageError) -> String {
