@@ -13,12 +13,14 @@ use octog::adapters::http::TaskWatchdogEvent;
 use octog::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
 use octog::adapters::storage::sqlite::open;
 use octog::bootstrap::{Composition, Config, build_persistent};
-use octog::contracts::errors::ApprovalError;
+use octog::contracts::errors::{ApprovalError, StorageError};
 use octog::contracts::models::{ApprovalId, AttemptId, TaskId, TaskStatus};
 use octog::contracts::ports::{ApprovalRepository, TaskRepository};
 use octog::runtime::approval_control::{ApprovalOutcome, ApprovalRequest};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
+
+use crate::boundary_support::Capture;
 
 fn configure(root: &Path, seconds: Option<u64>) -> Config {
     let yaml = "spec_version: 1
@@ -264,7 +266,23 @@ async fn approval_outbox_failure_does_not_starve_running_tasks() {
         .into_body();
     let watchdog = app.watchdog().unwrap();
     let ask = ApprovalId::new("ask");
-    watchdog.scan().await.expect_err("expiry write failed");
+    // The background loop relies on the shared scan's warning to diagnose failures.
+    let capture = Capture::install();
+    let error = watchdog.scan().await.expect_err("expiry write failed");
+    let records = capture.records();
+    drop(capture);
+    let StorageError::Unavailable { reason } = error else {
+        panic!("expected the injected expiry write failure");
+    };
+    assert!(reason.contains("injected expiry failure"));
+    let warning = records
+        .iter()
+        .find(|event| {
+            event.level == "WARN"
+                && event.values("message") == ["watchdog approval expiry scan failed"]
+        })
+        .expect("approval expiry warning");
+    assert_eq!(warning.values("error"), [reason.as_str()]);
     assert_eq!(child_status(&app).await, TaskStatus::WaitingApproval);
     assert_eq!(approvals.get(&ask).await.unwrap().status, "requested");
     let other = app

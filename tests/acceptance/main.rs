@@ -4,3 +4,6 @@
 //! Phase 23 acceptance tests through the product composition.
 
 mod p23_approval_timeout;
+
+#[path = "../sensitive_output_boundary/support/mod.rs"]
+pub mod boundary_support;

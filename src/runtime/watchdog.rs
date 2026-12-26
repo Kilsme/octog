@@ -153,8 +153,8 @@ impl TaskWatchdog {
             }
             _ => Ok(()),
         };
-        if approvals.is_err() {
-            tracing::warn!("watchdog approval expiry scan failed");
+        if let Err(error) = &approvals {
+            tracing::warn!(error = %map_storage_error(error), "watchdog approval expiry scan failed");
         }
         let tasks = self.scan_running(shutdown, now_millis, on_timeout).await;
         if let Err(error) = &tasks {
