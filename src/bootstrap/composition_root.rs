@@ -865,11 +865,20 @@ async fn build_persistent_with_registry(
         NamedPolicyPermissionHandler::new(governance.policies().to_vec()),
     );
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    // Use the same validated declaration and launcher descriptors for D7 and dispatch.
+    let commands = harness_launch_commands(config);
+    let root_vendor = directory.as_ref().and_then(|agent| {
+        commands
+            .iter()
+            .find(|(id, _)| id == &agent.spec.executor.config.harness)
+            .and_then(|(_, command)| command.vendor.clone())
+    });
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = build_orchestration(config, &pool, core_inputs.as_ref(), directory)
-        .with_ask_timeout_millis(timeouts.parent_millis);
+    let orchestration =
+        build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
+            .with_ask_timeout_millis(timeouts.parent_millis);
     let upstream = Arc::new(SystemToolRouter::new(
         Arc::new(orchestration),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
@@ -1146,7 +1155,7 @@ async fn build_persistent_with_registry(
                 inputs.worktree_root.join("reviews"),
                 // The implementer vendor is the vendor of the harness the root agent runs on;
                 // it is recorded per snapshot so D7 compares what actually ran.
-                root_harness_vendor(config),
+                root_vendor,
             )),
             Arc::new(SqliteReviewSnapshotRepository::new(
                 pool.clone(),
@@ -1191,6 +1200,7 @@ fn build_orchestration(
     pool: &crate::adapters::storage::sqlite::Pool,
     core_inputs: Option<&CoreInputs>,
     directory: Option<AgentDirectory>,
+    commands: Vec<(String, LaunchCommand)>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -1226,10 +1236,7 @@ fn build_orchestration(
                     Arc::new(system_epoch_millis),
                 )) as Arc<dyn ChildWorktrees>
             }),
-            launcher: Some(
-                Arc::new(LocalWorkerLauncher::new(harness_launch_commands(config)))
-                    as Arc<dyn WorkerLauncher>,
-            ),
+            launcher: Some(Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>),
             baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
                 pool.clone(),
             ))),
@@ -1290,20 +1297,6 @@ fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
             )
         })
         .collect()
-}
-
-/// The model vendor of the harness the root agent resolves to (RFC D7), when declared.
-fn root_harness_vendor(config: &Config) -> Option<String> {
-    let root_harness = match config.agent_dir() {
-        Some(dir) => AgentDirectory::load(dir)
-            .ok()
-            .map(|directory| directory.spec.executor.config.harness.clone())?,
-        None => return None,
-    };
-    harness_launch_commands(config)
-        .into_iter()
-        .find(|(id, _)| *id == root_harness)
-        .and_then(|(_, command)| command.vendor)
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.
