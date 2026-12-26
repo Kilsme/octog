@@ -101,8 +101,10 @@ Three failure messages (wording is English because it goes into `AgentError`):
 - Routing to an unregistered id: `engine acp:claude-code is not registered`; it fails and does not fall
   back while fallback is disabled.
 - The ACP child exits immediately:
-  `engine acp:codex failed to start: process exited with status 1: <stderr tail>`. The stderr tail keeps
-  at most 8 KiB and is marked when truncated; full stdout or prompt content is never put into the error.
+  `engine acp:codex failed to start: agent exited during the handshake (exit status: 1); agent stderr: [withheld: 256 bytes] (agent output can carry credentials)`.
+  The text of the standard error is never kept or returned, because it comes from an untrusted process and
+  can carry credentials. The error reports the exit status and the size of the standard error only; full
+  stdout or prompt content is never put into the error either.
 - The model does not support an effort tier: `set_effort` returns `Ok(())`, the session continues, and a
   `debug` log records the ignored `engine/session/tier`.
 
@@ -281,18 +283,21 @@ pre-authenticated. There is no "inherit the host HOME" switch, because that woul
 
 ### 4.4 Handshake, immediate exit and stderr
 
-1. Right after spawn, hand stderr to a dedicated reader task that accumulates up to 8 KiB in a ring
-   buffer, discards the rest and sets a "truncated" marker.
+1. Right after spawn, hand stderr to a dedicated reader task that counts the bytes it reads and drops
+   them. No text is kept, so there is no size cap and no truncation marker: an agent that floods stderr
+   costs no memory beyond the counter.
 2. Handshake = `initialize` (`InitializeRequest` with no `clientCapabilities` declared) + `session/new`,
    all inside `HANDSHAKE_TIMEOUT` (10 s by default, configurable).
 3. During the handshake, `select!` also waits for the child's `wait()`: if the process exits first, fail
-   immediately with the stderr tail; if the timeout wins, run the teardown in 4.5 and return
+   immediately with the exit status and the size of the standard error; if the timeout wins, log that
+   size and run the teardown in 4.5 and return
    `AgentError::Timeout`.
-4. A process that exits after stdin closed (stdout EOF) is treated the same way, with the stderr tail.
+4. A process that exits after stdin closed (stdout EOF) is treated the same way, with the size of the
+   standard error.
 
-Errors map to `AgentError::EngineUnavailable { reason }` (exit status plus stderr tail) or
-`AgentError::Protocol` (protocol-level errors). This makes "immediate exit" and "stderr capture" testable
-instead of something you infer from logs.
+Errors map to `AgentError::EngineUnavailable { reason }` (exit status plus the size of the standard
+error, never its text) or `AgentError::Protocol` (protocol-level errors). This makes "immediate exit" and
+"withholding of the standard error" testable instead of something you infer from logs.
 
 ### 4.5 Teardown (two stages, whole tree)
 
@@ -470,9 +475,9 @@ new dependency fails immediately, and relaxing the constant would turn Phase 1 d
 
 | Case | Level | Approach |
 | --- | --- | --- |
-| ACP child exits immediately | integration | fake agent: exit at once after writing stderr; assert `EngineUnavailable` containing the stderr text |
+| ACP child exits immediately | integration | fake agent (`tests/acp_process.rs::an_agent_that_exits_immediately_reports_its_status_and_stderr_size`): writes stderr and exits; assert that the engine startup error contains the exit status and the stderr size and does not contain the stderr text |
 | ACP handshake timeout | integration | fake agent: read stdin but never answer; `HANDSHAKE_TIMEOUT` set to 100 ms |
-| ACP stderr capture | integration | fake agent writes oversized stderr; assert truncation at 8 KiB plus the marker |
+| ACP stderr is withheld | integration | fixture agent (`sensitive_output_boundary::child_process::acp_agent_stderr_with_a_credential_reaches_no_output`): writes credentials to stderr, then exits or stays silent; assert that no rendered form of the startup error and no `tracing` field carries the text, and that the size is reported. Unit test (`adapters::engines::acp::process::tests::stderr_tally_reports_only_the_size`): the count reports the size only and saturates on a flood |
 | Tool name normalization | unit | `call_mcp_tool` with legal / alias / conflicting / containing `__` / illegal chars / too long |
 | Invalid name HardDeny | unit | assert the permission handler was **not called** and `InvalidToolName` is returned |
 | Environment isolation | integration | fake agent prints its environment; assert host-only variables are absent and HOME points at the isolated directory |
@@ -570,3 +575,12 @@ working session layer, and the ACP isolation gap would remain in the code as "ma
   can flip `supports_dynamic_effort()` to `true` without an interface change.
 - **Permission inside `ToolExecutor`**: Phase 2 replaces it with a composite "MCP + Scoped Token + permission
   interceptor" implementation; the Port shape stays, the implementation thickens.
+
+# Amendments
+
+- 2026-12-14: initial version (#12).
+- 2026-12-26 (octog/octog#74): the standard error of the ACP agent is no longer kept or returned. "What
+  users see", section 4.4 and the test plan now describe the current behaviour: the startup error and the
+  log field report the exit status and the size of the standard error (`[withheld: N bytes]`), and no text.
+  The text comes from an untrusted process and can carry credentials. The intent of the earlier 8 KiB cap is
+  kept in a stronger form: only a counter is kept, so a flood costs no memory.

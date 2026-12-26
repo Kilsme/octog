@@ -3,7 +3,7 @@
 
 //! Child-process lifecycle for an ACP agent (spec §5 items 1, 6, 7, 9).
 //!
-//! Two responsibilities live here: capturing stderr from the moment the process exists (so an
+//! Two responsibilities live here: observing stderr from the moment the process exists (so an
 //! agent that dies during the handshake still produces a diagnosable error), and tearing the whole
 //! process tree down in two stages.
 
@@ -21,45 +21,36 @@ use crate::contracts::errors::{AgentError, EngineError};
 
 use super::config::AcpEngineConfig;
 
-/// Upper bound on the stderr text kept for diagnostics.
+/// Enforcement point for agent stderr: the text is counted, never kept.
 ///
-/// stderr is an unbounded stream from an untrusted process; keeping all of it would let an agent
-/// exhaust memory. 8 KiB is enough to carry a stack trace tail or a CLI usage error.
-const STDERR_CAP: usize = 8 * 1024;
-
-/// Marker appended when the capture was truncated.
-const TRUNCATION_MARKER: &str = "\n[stderr truncated]";
-
-/// A bounded, shared capture of the child's stderr.
+/// stderr comes from an untrusted process and routinely carries credentials, URL user-info,
+/// private paths or transcript material. The startup error `reason` and the tracing field built
+/// from it reach operators, log storage and persisted task failures, so no byte of that text is
+/// rendered or even stored (AGENTS.md "Security and logging"). Counting also bounds memory
+/// without a cap: an agent that floods stderr costs nothing.
 #[derive(Debug, Default)]
-struct StderrBuffer {
-    bytes: Vec<u8>,
-    truncated: bool,
+struct StderrTally {
+    /// Bytes read so far.
+    bytes: u64,
 }
 
-impl StderrBuffer {
-    /// Appends `chunk`, keeping at most [`STDERR_CAP`] bytes.
-    fn push(&mut self, chunk: &[u8]) {
-        let room = STDERR_CAP.saturating_sub(self.bytes.len());
-        if room == 0 {
-            self.truncated = true;
-            return;
-        }
-        let take = room.min(chunk.len());
-        self.bytes.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
-            self.truncated = true;
-        }
+impl StderrTally {
+    /// Adds `count` more bytes to the total.
+    fn add(&mut self, count: usize) {
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
     }
 
-    /// Renders the captured text, with the marker when it was cut.
-    fn render(&self) -> String {
-        let text = String::from_utf8_lossy(&self.bytes).trim_end().to_string();
-        if self.truncated {
-            format!("{text}{TRUNCATION_MARKER}")
-        } else {
-            text
-        }
+    /// What an error or a log field may say about the stderr: its size, and nothing else.
+    ///
+    /// Returns `None` when nothing was written, so callers can keep their "no stderr output"
+    /// wording instead of reporting an empty capture.
+    fn withheld_notice(&self) -> Option<String> {
+        (self.bytes > 0).then(|| {
+            let unit = if self.bytes == 1 { "byte" } else { "bytes" };
+            format!("[withheld: {} {unit}]", self.bytes)
+        })
     }
 }
 
@@ -70,11 +61,11 @@ impl StderrBuffer {
 /// "still running" for a process that has plainly died reads as a contradiction.
 const EXIT_STATUS_GRACE: Duration = Duration::from_millis(500);
 
-/// A spawned agent process plus its stderr capture.
+/// A spawned agent process plus its stderr size tally.
 #[derive(Debug)]
 pub(super) struct SpawnedAgent {
     child: Child,
-    stderr: Arc<Mutex<StderrBuffer>>,
+    stderr: Arc<Mutex<StderrTally>>,
     stderr_reader: JoinHandle<()>,
 }
 
@@ -82,7 +73,7 @@ impl SpawnedAgent {
     /// Spawns the agent with the isolated environment from [`AcpEngineConfig`].
     ///
     /// The caller owns stdin/stdout and hands them to the protocol transport; stderr stays here so
-    /// errors can quote it.
+    /// errors can report how much of it there was.
     pub(super) async fn spawn(
         config: &AcpEngineConfig,
         engine_id: &str,
@@ -116,13 +107,13 @@ impl SpawnedAgent {
             "acp agent spawned with a cleared environment"
         );
 
-        let capture = Arc::new(Mutex::new(StderrBuffer::default()));
-        let stderr_reader = spawn_stderr_reader(stderr, capture.clone());
+        let tally = Arc::new(Mutex::new(StderrTally::default()));
+        let stderr_reader = spawn_stderr_reader(stderr, tally.clone());
 
         Ok((
             Self {
                 child,
-                stderr: capture,
+                stderr: tally,
                 stderr_reader,
             },
             stdin,
@@ -130,12 +121,15 @@ impl SpawnedAgent {
         ))
     }
 
-    /// Captured stderr so far, for error messages and audit logs.
-    pub(super) fn stderr_text(&self) -> String {
+    /// The size of the stderr written so far, as text that is safe to render.
+    ///
+    /// Returns `None` when no stderr was read, including when the shared tally cannot be locked:
+    /// a failure to read the count must not turn into a claim that stderr was written.
+    pub(super) fn stderr_notice(&self) -> Option<String> {
         self.stderr
             .lock()
-            .map(|buffer| buffer.render())
-            .unwrap_or_default()
+            .ok()
+            .and_then(|tally| tally.withheld_notice())
     }
 
     /// Exit status if the process already finished.
@@ -149,10 +143,14 @@ impl SpawnedAgent {
 
     /// Builds the error raised when the agent dies before or during the handshake.
     ///
-    /// stderr is drained first: the reader task is the only writer of the capture, and calling
-    /// this microseconds after the child died would otherwise quote a half-written buffer. The
-    /// exit status is then awaited for a bounded time rather than sampled once, so a runner that is
-    /// slow to make the status observable still reports the real status instead of "still running".
+    /// stderr is drained first: the reader task is the only writer of the tally, and calling this
+    /// microseconds after the child died would otherwise report a half-counted size. The exit
+    /// status is then awaited for a bounded time rather than sampled once, so a runner that is
+    /// slow to make the status observable still reports the real status instead of "still
+    /// running".
+    ///
+    /// The reason carries the exit status and the size of the stderr, and never its text (see
+    /// [`StderrTally`]).
     pub(super) async fn early_exit_error(&mut self, engine_id: &str) -> AgentError {
         self.finish().await;
         let status = match self.exit_status() {
@@ -163,20 +161,22 @@ impl SpawnedAgent {
             },
         };
 
-        let stderr = self.stderr_text();
+        let stderr = self.stderr_notice();
         // An unobserved status is not the same claim as "it exited": the connection can close while
         // the process is still alive, so the wording must not invent an exit.
-        let reason = match (status, stderr.is_empty()) {
-            (Some(status), false) => {
-                format!("agent exited during the handshake ({status}): {stderr}")
-            }
-            (Some(status), true) => {
+        let reason = match (status, stderr) {
+            (Some(status), Some(stderr)) => format!(
+                "agent exited during the handshake ({status}); agent stderr: {stderr} \
+                 (agent output can carry credentials)"
+            ),
+            (Some(status), None) => {
                 format!("agent exited during the handshake ({status}) with no stderr output")
             }
-            (None, false) => format!(
-                "the agent connection closed during the handshake (no exit status observed): {stderr}"
+            (None, Some(stderr)) => format!(
+                "the agent connection closed during the handshake (no exit status observed); \
+                 agent stderr: {stderr} (agent output can carry credentials)"
             ),
-            (None, true) => {
+            (None, None) => {
                 "the agent connection closed during the handshake (no exit status observed)"
                     .to_string()
             }
@@ -220,7 +220,7 @@ impl SpawnedAgent {
         self.finish().await;
     }
 
-    /// Waits for the stderr reader to observe EOF, so the capture is complete before an error is
+    /// Waits for the stderr reader to observe EOF, so the count is complete before an error is
     /// built from it.
     pub(super) async fn finish(&mut self) {
         if !self.stderr_reader.is_finished() {
@@ -302,19 +302,18 @@ fn startup_failed(engine_id: &str, reason: String) -> AgentError {
     })
 }
 
-/// Drains stderr into the bounded capture until the stream closes.
-fn spawn_stderr_reader(
-    mut stderr: ChildStderr,
-    capture: Arc<Mutex<StderrBuffer>>,
-) -> JoinHandle<()> {
+/// Drains stderr into the size tally until the stream closes.
+///
+/// The bytes are read and dropped: they are counted, and nothing keeps them.
+fn spawn_stderr_reader(mut stderr: ChildStderr, tally: Arc<Mutex<StderrTally>>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut chunk = [0u8; 1024];
         loop {
             match stderr.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(read) => {
-                    if let Ok(mut buffer) = capture.lock() {
-                        buffer.push(&chunk[..read]);
+                    if let Ok(mut tally) = tally.lock() {
+                        tally.add(read);
                     }
                 }
                 Err(error) => {
@@ -331,14 +330,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stderr_capture_is_bounded_and_marked() {
-        let mut buffer = StderrBuffer::default();
-        buffer.push(&vec![b'a'; STDERR_CAP - 10]);
-        assert!(!buffer.truncated);
-        buffer.push(b"0123456789abcdef");
-        assert!(buffer.truncated, "overflow must be recorded");
-        assert_eq!(buffer.bytes.len(), STDERR_CAP);
-        assert!(buffer.render().ends_with(TRUNCATION_MARKER.trim()));
+    fn stderr_tally_reports_only_the_size() {
+        let mut tally = StderrTally::default();
+        assert_eq!(
+            tally.withheld_notice(),
+            None,
+            "nothing written, nothing to report"
+        );
+        tally.add(1);
+        assert_eq!(
+            tally.withheld_notice().as_deref(),
+            Some("[withheld: 1 byte]")
+        );
+        tally.add(1 << 20);
+        assert_eq!(
+            tally.withheld_notice().as_deref(),
+            Some("[withheld: 1048577 bytes]")
+        );
+        // A flood saturates instead of wrapping back to a small count.
+        tally.add(usize::MAX);
+        tally.add(usize::MAX);
+        assert_eq!(
+            tally.withheld_notice().as_deref(),
+            Some("[withheld: 18446744073709551615 bytes]")
+        );
     }
 
     #[tokio::test]

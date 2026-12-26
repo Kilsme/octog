@@ -91,8 +91,10 @@ Phase 1 尚未引入配置文件解析，同一组字段通过环境变量构造
 三种失败给用户的反馈（错误文案为英文，写进 `AgentError`）：
 
 - 路由到未注册的 id：`engine acp:claude-code is not registered`，直接失败，不回退（fallback 关闭）。
-- ACP 子进程启动即退出：`engine acp:codex failed to start: process exited with status 1: <stderr 尾部>`。
-  stderr 尾部最多保留 8 KiB，超过则截断并注明，**不会**把完整 stdout 或 prompt 写进错误。
+- ACP 子进程启动即退出：
+  `engine acp:codex failed to start: agent exited during the handshake (exit status: 1); agent stderr: [withheld: 256 bytes] (agent output can carry credentials)`。
+  stderr 的文本从不保留、从不返回，因为它来自不可信进程，可能带凭据。错误只报告退出状态与 stderr 的字节数；
+  完整 stdout 或 prompt 内容同样**不会**写进错误。
 - 模型不支持推理档位：`set_effort` 返回 `Ok(())`，会话继续，只在 `debug` 日志里记录
   `engine/session/tier` 被忽略。
 
@@ -263,16 +265,16 @@ wrapper 只 kill 直接子进程会留下孤儿）。Windows 上没有进程组�
 
 ### 4.4 握手、秒退与 stderr
 
-1. spawn 之后立即把 stderr 交给一个独立的读取任务，累积到上限 8 KiB 的环形缓冲，超过部分丢弃并
-   置「已截断」标记。
+1. spawn 之后立即把 stderr 交给一个独立的读取任务，它只统计读到的字节数并丢弃这些字节。不保留任何
+   文本，因此没有大小上限，也没有截断标记：agent 向 stderr 刷屏时，内存开销只有一个计数器。
 2. 握手 = `initialize`（`InitializeRequest`，`clientCapabilities` 全不声明）+ `session/new`。
    全程包在 `HANDSHAKE_TIMEOUT`（默认 10 s，可配置）里。
-3. 握手期间用 `select!` 同时等子进程 `wait()`：进程先退出 → 立刻失败，错误里带 stderr 尾部；
-   超时先到 → 先走 4.5 的终止流程，再返回 `AgentError::Timeout`。
-4. 进程正常退出但 stdin 已关闭（stdout EOF）→ 同样按秒退处理，错误里带 stderr 尾部。
+3. 握手期间用 `select!` 同时等子进程 `wait()`：进程先退出 → 立刻失败，错误里带退出状态与 stderr
+   字节数；超时先到 → 记录该字节数，先走 4.5 的终止流程，再返回 `AgentError::Timeout`。
+4. 进程正常退出但 stdin 已关闭（stdout EOF）→ 同样按秒退处理，错误里带 stderr 字节数。
 
-错误统一映射为 `AgentError::EngineUnavailable { reason }`（含退出码与 stderr 尾部）或
-`AgentError::Protocol`（协议层错误）。这样「秒退」「stderr 捕获」是可测的，而不是靠读日志判断。
+错误统一映射为 `AgentError::EngineUnavailable { reason }`（含退出码与 stderr 字节数，不含任何文本）或
+`AgentError::Protocol`（协议层错误）。这样「秒退」「不输出 stderr 文本」是可测的，而不是靠读日志判断。
 
 ### 4.5 终止顺序（两级，回收整棵树）
 
@@ -435,9 +437,9 @@ Phase 1 的 `ToolExecutor` 实现在测试里（脚本化工具集），生产�
 
 | 用例 | 层次 | 做法 |
 | --- | --- | --- |
-| ACP 子进程秒退 | 集成 | 假 Agent：立即退出并写 stderr；断言 `EngineUnavailable` 且含 stderr 文本 |
+| ACP 子进程秒退 | 集成 | 假 Agent（`tests/acp_process.rs::an_agent_that_exits_immediately_reports_its_status_and_stderr_size`）：写 stderr 后退出；断言 Engine 启动错误含退出状态与 stderr 字节数，且不含 stderr 文本 |
 | ACP 握手超时 | 集成 | 假 Agent：读 stdin 但永不回包；`HANDSHAKE_TIMEOUT` 调到 100 ms |
-| ACP stderr 捕获 | 集成 | 假 Agent 写超长 stderr；断言截断到 8 KiB 且带截断标记 |
+| ACP stderr 文本不输出 | 集成 | 夹具 Agent（`sensitive_output_boundary::child_process::acp_agent_stderr_with_a_credential_reaches_no_output`）：向 stderr 写入凭据后退出，或保持沉默；断言启动错误的任何渲染形式与任何 `tracing` 字段都不含该文本，且字节数仍被报告。单元测试（`adapters::engines::acp::process::tests::stderr_tally_reports_only_the_size`）：计数只报告字节数，刷屏时饱和不回绕 |
 | 工具名归一化 | 单元 | `call_mcp_tool` + 合法/别名/冲突/含 `__`/非法字符/超长 各一例 |
 | 非法名 HardDeny | 单元 | 断言权限处理器**未被调用**、返回 `InvalidToolName` |
 | 环境隔离 | 集成 | 假 Agent 打印自己的环境；断言宿主独有变量不存在、HOME 指向隔离目录 |
@@ -519,3 +521,11 @@ Phase 1 的验收不含真实工具链；提前引入会让两个阶段的验收
   `supports_dynamic_effort() == true`，接口不变。
 - **`ToolExecutor` 的权限内嵌**：Phase 2 把它替换为「MCP + Scoped Token + 权限拦截」的复合实现，
   Port 形状不变，只是实现变厚。
+
+# 修订记录
+
+- 2026-12-14：初始版本（#12）。
+- 2026-12-26（octog/octog#74）：ACP agent 的 stderr 文本不再保留、不再返回。「用户看到的行为」、4.4 节与
+  测试计划现在描述当前行为：启动错误与日志字段只报告退出状态与 stderr 字节数（`[withheld: N bytes]`），
+  不含任何文本。该文本来自不可信进程，可能带凭据。原先 8 KiB 上限的意图以更强的形式保留：只保留一个
+  计数器，刷屏不耗内存。

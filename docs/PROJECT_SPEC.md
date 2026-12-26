@@ -665,7 +665,7 @@ Phase 0 落地 `contracts/ports.rs` 时即适用。
 4. 为不同 Agent 配置隔离的 HOME/profile。
 5. 握手必须有超时。
 6. 握手期间同时监控子进程是否提前退出。
-7. 子进程提前退出时收集并返回 stderr。
+7. 子进程提前退出时必须持续读取 stderr 并统计其字节数，但不得保留、返回或记录 stderr 的文本（stderr 来自不可信进程，可能含凭据、私有路径或转录内容）；错误与日志只报告退出状态与字节数（`[withheld: N bytes]`）。
 8. 正确传播 Cancellation。
 9. Session 关闭时清理子进程及相关资源。
 
@@ -1886,9 +1886,9 @@ workspace/
 
 - ACP 子进程必须由同一个 Adapter 拥有启动、协议管道、stderr 捕获、取消和进程树回收职责；这些职责不得分散到 Engine、Session 和调用方之间。
 - Unix 启动时必须建立独立进程组，终止时向进程组发送 `TERM` / `KILL`；Windows 不得只杀直接子进程，当前实现使用 §5.2 的强制树回收等价机制。
-- stderr 捕获必须有有界上限与截断标记，防止不可信子进程耗尽内存。
+- stderr 捕获必须防止不可信子进程耗尽内存：Adapter 只保留 stderr 的字节计数（饱和计数），不保留任何文本，因此不设文本上限，也没有截断标记；stderr 文本不得进入内存缓冲、领域错误、日志或事件。
 - 关闭顺序必须是 stdin EOF → 有界等待 → 分级强制回收 → 有界 reap；任何阶段不得无限阻塞 `close()`。
-- 调用方只能看到领域错误与已截断诊断摘要，不得拿到原始无限流或继承子进程环境。
+- 调用方只能看到领域错误与有界诊断摘要（退出状态、stderr 字节数），不得拿到 stderr 文本、原始无限流或继承子进程环境。
 
 ### 14.1 分层隔离
 
@@ -2512,7 +2512,7 @@ Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作�
 
 - ACP 子进程秒退测试。
 - ACP 握手超时测试。
-- ACP stderr 捕获测试。
+- ACP stderr 捕获测试：`acp_process::an_agent_that_exits_immediately_reports_its_status_and_stderr_size`（秒退时错误不含 stderr 文本，但保留退出状态与字节数）与 `sensitive_output_boundary::child_process::acp_agent_stderr_with_a_credential_reaches_no_output`（秒退与握手超时两条路径的 stderr 文本都不进入错误的任何渲染形式与 `tracing` 字段）。
 - ACP Tool Name 归一化测试。
 - 非法 ServerName / ToolName HardDeny 测试。
 - ModelProvider Tool Loop 测试。
