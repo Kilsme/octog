@@ -1290,12 +1290,13 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration =
+    let orchestration = Arc::new(
         build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
             .with_declared_package_harnesses(unverified_harnesses())
-            .with_ask_timeout_millis(timeouts.parent_millis);
+            .with_ask_timeout_millis(timeouts.parent_millis),
+    );
     let upstream = Arc::new(SystemToolRouter::new(
-        Arc::new(orchestration),
+        orchestration.clone(),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
     ));
     let governed_executor: Arc<dyn ToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
@@ -1372,7 +1373,8 @@ async fn build_persistent_with_registry(
         )
         .with_ask_timeout_millis(timeouts.approval_millis),
     );
-    let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
+    let task_manager =
+        TaskManager::new(Arc::new(task_ledger.clone())).with_cancellation(orchestration);
     let watchdog_feed = TaskWatchdogFeed::new(64);
     let watchdog = Arc::new(
         TaskWatchdog::paged(

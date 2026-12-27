@@ -211,6 +211,15 @@ impl SqliteTaskLedger {
                 ),
             });
         }
+        // Recheck under the write lock in case a child appeared during the stop cascade.
+        if transition.to == TaskStatus::Cancelled
+            && super::orchestration::has_pending_descendants(&mut tx, &transition.task_id).await?
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("task {} has unfinished descendants", transition.task_id),
+            });
+        }
         if transition.to != TaskStatus::NeedsHumanCheck {
             let unreviewed = sqlx::query_scalar::<_, i64>(
                 "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? \

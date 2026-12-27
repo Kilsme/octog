@@ -474,6 +474,27 @@ pub enum SendRefusal {
     Storage(#[from] crate::contracts::errors::StorageError),
 }
 
+enum CancelOrigin {
+    Management(TaskTransition),
+    Tool,
+    Descendant,
+}
+
+#[async_trait]
+impl<S, I, W, T> crate::runtime::task_manager::TaskCancellation for SubTaskOrchestrator<S, I, W, T>
+where
+    S: SubTaskRepository,
+    I: AgentInbox,
+    W: ParentWaitRepository,
+    T: TaskRepository,
+{
+    async fn cancel_managed(&self, request: TaskTransition) -> Result<TaskStatus, StorageError> {
+        let task_id = request.task_id.clone();
+        self.cancel_tree(&task_id, CancelOrigin::Management(request))
+            .await
+    }
+}
+
 impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T>
 where
     S: SubTaskRepository,
@@ -689,54 +710,73 @@ where
                 outcome: "already-terminal",
             });
         }
-        let outcome = self.cancel_tree(&task_id).await?;
+        let status = self.cancel_tree(&task_id, CancelOrigin::Tool).await?;
+        let outcome = if status == TaskStatus::Cancelled {
+            "cancelled"
+        } else {
+            "needs-human-check"
+        };
         Ok(CancelTaskResult { task_id, outcome })
     }
 
     /// Stops the worker of `task_id` and of every non-terminal descendant, depth first.
     ///
-    /// Returns `"cancelled"` when every stop was confirmed, otherwise `"needs-human-check"`.
     /// A Task whose worker cannot be confirmed stopped goes to `NeedsHumanCheck` and keeps its
     /// worktree; that failure propagates to the root of the cancel so the operator sees it.
     async fn cancel_tree(
         &self,
         task_id: &TaskId,
-    ) -> Result<&'static str, crate::contracts::errors::StorageError> {
+        origin: CancelOrigin,
+    ) -> Result<TaskStatus, StorageError> {
         let mut confirmed_all = true;
         for child in self.subtasks.children(task_id).await? {
             let status = self.tasks.get(&child.task_id).await?.status;
             if !status.is_terminal() {
-                let outcome = Box::pin(self.cancel_tree(&child.task_id)).await?;
-                if outcome != "cancelled" {
-                    confirmed_all = false;
-                }
+                let outcome =
+                    Box::pin(self.cancel_tree(&child.task_id, CancelOrigin::Descendant)).await?;
+                confirmed_all &= outcome.is_terminal();
             }
         }
         let task = self.tasks.get(task_id).await?;
+        let now = if let CancelOrigin::Management(request) = &origin {
+            if request.from != task.status {
+                return Err(StorageError::Conflict {
+                    resource: format!("task {task_id} changed during cancellation"),
+                });
+            }
+            request.timestamp_millis
+        } else {
+            (self.clock)()
+        };
         if task.status.is_terminal() {
-            return Ok("cancelled");
+            return Ok(task.status);
         }
         let dispatch = self.subtasks.latest_dispatch(task_id).await?;
-        let verdict = match dispatch {
-            // Never dispatched: nothing was ever started, so nothing can be alive.
-            None => StopVerdict::Confirmed,
-            Some(_) => {
-                // Request the stop; the verdict below is what authorizes the terminal state.
-                if let Some(worker) = self.stops.evidence(task_id).await?
-                    && let Some(launcher) = &self.launcher
-                {
+        let verdict = if let Some(active) = &dispatch {
+            // A crash between reservation and the evidence write does not prove a stop.
+            if let Some(worker) = self.stops.evidence(task_id).await?
+                && worker.operation_id == active.operation_id
+            {
+                if let Some(launcher) = &self.launcher {
                     let _ = launcher
                         .terminate(&LaunchedWorker {
                             pid: worker.pid,
-                            process_start: worker.process_start.clone(),
+                            process_start: worker.process_start,
                         })
                         .await;
                 }
                 self.await_stop_verdict(task_id).await?
+            } else {
+                StopVerdict::Unconfirmed
             }
+        } else {
+            // Never dispatched: no worker was started.
+            StopVerdict::Confirmed
         };
-        let now = (self.clock)();
         if verdict != StopVerdict::Confirmed || !confirmed_all {
+            if task.status == TaskStatus::NeedsHumanCheck {
+                return Ok(task.status);
+            }
             let reason = if verdict != StopVerdict::Confirmed {
                 "cancel requested but the worker stop is unconfirmed"
             } else {
@@ -763,10 +803,12 @@ where
                 })
                 .await?;
             // The worktree is kept: its uncommitted state is the evidence a human needs.
-            return Ok("needs-human-check");
+            return Ok(TaskStatus::NeedsHumanCheck);
         }
-        self.tasks
-            .commit_transition(TaskTransition {
+        let wake_parent = !matches!(origin, CancelOrigin::Descendant);
+        let transition = match origin {
+            CancelOrigin::Management(request) => request,
+            _ => TaskTransition {
                 task_id: task_id.clone(),
                 from: task.status,
                 to: TaskStatus::Cancelled,
@@ -775,11 +817,12 @@ where
                 outbox_event_id: format!("cancel-confirmed-{task_id}"),
                 outbox_topic: "task.orchestration".to_string(),
                 timestamp_millis: now,
-            })
-            .await?;
+            },
+        };
+        self.tasks.commit_transition(transition).await?;
         // The dispatch ends with the Task, under its fencing token; the child Attempt is
         // closed in the same transaction so a later dispatch of the child is not Busy.
-        if let Some(dispatch) = dispatch {
+        if let Some(dispatch) = &dispatch {
             self.subtasks
                 .complete_dispatch(
                     &dispatch.operation_id,
@@ -792,7 +835,8 @@ where
         // Only a confirmed stop authorizes reclaiming the worktree (RFC §2.6 item 1). A
         // worktree that cannot be removed (uncommitted changes) is kept, never forced: its
         // content may be exactly what a human needs to see.
-        if let Some(worktrees) = &self.worktrees
+        if dispatch.is_some()
+            && let Some(worktrees) = &self.worktrees
             && let Err(error) = worktrees.remove(task_id).await
         {
             tracing::warn!(
@@ -801,8 +845,9 @@ where
                 "a cancelled child keeps its worktree: the reclaim was refused"
             );
         }
-        let _ = self.on_child_terminal(task_id, TaskStatus::Cancelled).await;
-        Ok("cancelled")
+        self.notify_parent(task_id, TaskStatus::Cancelled, wake_parent)
+            .await?;
+        Ok(TaskStatus::Cancelled)
     }
 
     /// Drift Check (RFC 0006 §2.6 item 4, C-14): compares the child's worktree with its

@@ -35,7 +35,8 @@ const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Live children by pid, so `terminate` reaches the handle whose tree must be reclaimed.
-type LiveChildren = Arc<std::sync::Mutex<std::collections::HashMap<u32, tokio::process::Child>>>;
+type LiveChildren =
+    Arc<std::sync::Mutex<std::collections::HashMap<u32, (String, tokio::process::Child)>>>;
 
 /// Launches harness commands as isolated local processes.
 pub struct LocalWorkerLauncher {
@@ -137,18 +138,25 @@ impl WorkerLauncher for LocalWorkerLauncher {
         self.live
             .lock()
             .expect("live worker map")
-            .insert(pid, child);
+            .insert(pid, (process_start.clone(), child));
         Ok(LaunchedWorker { pid, process_start })
     }
 
     async fn terminate(&self, worker: &LaunchedWorker) -> Result<(), StorageError> {
-        let mut child = self
-            .live
-            .lock()
-            .expect("live worker map")
-            .remove(&worker.pid);
-        kill_process_tree(Some(worker.pid));
-        if let Some(child) = child.as_mut() {
+        // Persisted evidence can outlive this service. Only signal a matching live handle
+        // owned by this launcher. The caller still has to confirm the whole tree stopped.
+        let mut child = {
+            let mut live = self.live.lock().expect("live worker map");
+            let Some((start, _)) = live.get(&worker.pid) else {
+                return Ok(());
+            };
+            if start != &worker.process_start {
+                return Ok(());
+            }
+            live.remove(&worker.pid).expect("matched live worker").1
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            kill_process_tree(Some(worker.pid));
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
         }
         Ok(())

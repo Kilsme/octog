@@ -1088,3 +1088,28 @@ async fn c17_task_ledger_refuses_waiting_children_to_completed() {
 async fn status_enum(pool: &SqlitePool, id: &str) -> TaskStatus {
     TaskStatus::parse(&status(pool, id).await).expect("known status")
 }
+
+#[tokio::test]
+async fn regression_cancel_commit_refuses_a_pending_child() {
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    // Simulate a child created after the caller enumerated the descendants.
+    let result = SqliteTaskLedger::new(pool.clone())
+        .commit_transition(octog::contracts::ports::TaskTransition {
+            task_id: TaskId::new("parent"),
+            from: TaskStatus::Running,
+            to: TaskStatus::Cancelled,
+            event_kind: "task.cancelled".into(),
+            event_payload: "{}".into(),
+            outbox_event_id: "cancel-parent".into(),
+            outbox_topic: "task.lifecycle".into(),
+            timestamp_millis: 10,
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(octog::contracts::errors::StorageError::Conflict { .. })
+    ));
+    assert_eq!(status(&pool, "parent").await, "running");
+    assert_eq!(status(&pool, "child").await, "queued");
+}
