@@ -1246,20 +1246,13 @@ fn build_orchestration(
     // The operator standing authorization (RFC §2.3) is declared under `agent_defaults`.
     // The TTL is converted from seconds to milliseconds because the persisted deadline is
     // compared against the epoch-millisecond clock (RFC §2.4 unit rule).
-    if let Some(grant) = config.standing_authorization() {
-        let purpose = crate::contracts::orchestration::Purpose::parse(&grant.purpose)
-            .unwrap_or_else(|| {
-                panic!(
-                    "invalid standing_authorization_purpose `{}`: expected one of implement, review, explore, search",
-                    grant.purpose
-                )
-            });
+    if let Some(grant) = config.validated_standing_authorization() {
         orchestrator = orchestrator.with_operator_grant(OperatorGrant {
             principal: "operator".to_string(),
             harness_id: root_harness,
-            purpose,
-            tool_set: serde_json::to_string(&grant.tools).expect("tool names serialize"),
-            ttl_millis: grant.ttl_secs.saturating_mul(1000),
+            purpose: grant.purpose,
+            tool_set: serde_json::to_string(&grant.settings.tools).expect("tool names serialize"),
+            ttl_millis: grant.settings.ttl_secs.saturating_mul(1000),
         });
     }
     orchestrator
@@ -1270,16 +1263,12 @@ fn build_orchestration(
 /// Resolution is the same one the engine registry uses, so a child is always started by the
 /// launcher its harness resolves to, never by a separately configured command.
 fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
-    let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
-        Some(path) => config::agent_defaults_from_yaml_file(Some(&path))
-            .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))
-            .expect("the agent defaults file was validated at startup"),
-        None => Vec::new(),
-    };
+    // Use the settings validated before opening storage. Re-reading the YAML here could
+    // reject a different version of the file after reconciliation has already committed.
     let loaded = plugin::load(&plugin::PluginDiscovery {
         user_level_dir: config::user_plugin_dir(),
-        cli_enabled: config.workspace_plugin_paths().to_vec(),
-        allowlisted,
+        allowlisted: config.workspace_plugin_paths().to_vec(),
+        ..Default::default()
     });
     let plugins = loaded.list();
     descriptor::builtins()

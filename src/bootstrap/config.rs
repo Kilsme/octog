@@ -20,6 +20,7 @@ use thiserror::Error;
 use crate::contracts::evolution::is_sha256_hex;
 use crate::contracts::models::EngineKind;
 use crate::contracts::notices::Urgency;
+use crate::contracts::orchestration::Purpose;
 use crate::contracts::signals::{SignalSourceId, SignalSourceKind};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::runtime::notification_policy::NotificationPolicyConfig;
@@ -177,12 +178,29 @@ struct AgentDefaultsFile {
     agent_dir: Option<String>,
     #[serde(default)]
     workspace_plugin_paths: Option<Vec<String>>,
-    #[serde(default)]
-    standing_authorization_purpose: Option<String>,
-    #[serde(default)]
-    standing_authorization_tools: Option<Vec<String>>,
-    #[serde(default)]
-    standing_authorization_ttl_secs: Option<u64>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    standing_authorization_purpose: Option<Option<String>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    standing_authorization_tools: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    standing_authorization_ttl_secs: Option<Option<u64>>,
+}
+
+// The outer Option tracks key presence. Otherwise an explicitly blank grant would
+// look undeclared and allow startup reconciliation to change the ledger.
+fn declared_grant_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn grant_field<T>(field: &'static str, value: Option<Option<T>>) -> Result<Option<T>, ConfigError> {
+    match value {
+        Some(None) => Err(agent_defaults_error(field, "must have a value")),
+        other => Ok(other.flatten()),
+    }
 }
 
 /// Parses the unified settings document in two stages so the operator learns **where** the
@@ -284,7 +302,7 @@ pub fn standing_authorization_from_yaml(
     input: &str,
 ) -> Result<Option<StandingAuthorizationSettings>, ConfigError> {
     let settings = parse_settings(input)?;
-    standing_authorization_from_settings(settings.agent_defaults)
+    Ok(standing_authorization_from_settings(settings.agent_defaults)?.map(|grant| grant.settings))
 }
 
 fn agent_dir_from_settings(
@@ -322,23 +340,32 @@ fn agent_defaults_from_settings(
 
 fn standing_authorization_from_settings(
     defaults: Option<AgentDefaultsFile>,
-) -> Result<Option<StandingAuthorizationSettings>, ConfigError> {
+) -> Result<Option<ValidatedStandingAuthorization>, ConfigError> {
     let Some(defaults) = defaults else {
         return Ok(None);
     };
     match (
-        defaults.standing_authorization_purpose,
-        defaults.standing_authorization_tools,
-        defaults.standing_authorization_ttl_secs,
+        grant_field(
+            "standing_authorization_purpose",
+            defaults.standing_authorization_purpose,
+        )?,
+        grant_field(
+            "standing_authorization_tools",
+            defaults.standing_authorization_tools,
+        )?,
+        grant_field(
+            "standing_authorization_ttl_secs",
+            defaults.standing_authorization_ttl_secs,
+        )?,
     ) {
         (None, None, None) => Ok(None),
         (Some(purpose), Some(tools), Some(ttl_secs)) => {
-            if purpose.trim().is_empty() {
-                return Err(agent_defaults_error(
+            let parsed = Purpose::parse(&purpose).ok_or_else(|| {
+                agent_defaults_error(
                     "standing_authorization_purpose",
-                    "must not be empty",
-                ));
-            }
+                    "expected one of implement, review, explore, search",
+                )
+            })?;
             if tools.is_empty() || tools.iter().any(|tool| tool.trim().is_empty()) {
                 return Err(agent_defaults_error(
                     "standing_authorization_tools",
@@ -351,10 +378,13 @@ fn standing_authorization_from_settings(
                     "must be a positive integer",
                 ));
             }
-            Ok(Some(StandingAuthorizationSettings {
-                purpose,
-                tools,
-                ttl_secs,
+            Ok(Some(ValidatedStandingAuthorization {
+                purpose: parsed,
+                settings: StandingAuthorizationSettings {
+                    purpose,
+                    tools,
+                    ttl_secs,
+                },
             }))
         }
         _ => Err(agent_defaults_error(
@@ -564,7 +594,7 @@ pub struct Config {
     evolution: Option<EvolutionSettings>,
     workspace_plugin_paths: Vec<PathBuf>,
     agent_dir: Option<PathBuf>,
-    standing_authorization: Option<StandingAuthorizationSettings>,
+    standing_authorization: Option<ValidatedStandingAuthorization>,
 }
 
 /// Plain settings of one `signal_sources` sequence entry; concrete adapters are built only by the
@@ -749,7 +779,8 @@ impl Config {
         self.evolution = evolution_from_yaml(input)?;
         self.workspace_plugin_paths = agent_defaults_from_yaml(input)?;
         self.agent_dir = agent_dir_from_yaml(input)?;
-        self.standing_authorization = standing_authorization_from_yaml(input)?;
+        self.standing_authorization =
+            standing_authorization_from_settings(parse_settings(input)?.agent_defaults)?;
         self.signal_sources = signal_sources_from_yaml(input)?;
         self.notification_policy = notification_policy_from_yaml(input)?;
         self.resolve_evolution_paths()?;
@@ -938,6 +969,15 @@ impl Config {
     /// Operator standing authorization declared under `agent_defaults` (RFC 0006 §2.3).
     /// `None` when it is not declared: no `sys_session_*` dispatch is allowed.
     pub fn standing_authorization(&self) -> Option<&StandingAuthorizationSettings> {
+        self.standing_authorization
+            .as_ref()
+            .map(|grant| &grant.settings)
+    }
+
+    /// Grant validated before storage is opened, ready for orchestration.
+    pub(super) fn validated_standing_authorization(
+        &self,
+    ) -> Option<&ValidatedStandingAuthorization> {
         self.standing_authorization.as_ref()
     }
 
@@ -1041,6 +1081,14 @@ pub struct StandingAuthorizationSettings {
     pub tools: Vec<String>,
     /// Lifetime of the grant, in seconds.
     pub ttl_secs: u64,
+}
+
+/// Retain the public string settings while making the parsed purpose available to
+/// orchestration without a fallible conversion after startup reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ValidatedStandingAuthorization {
+    pub(super) settings: StandingAuthorizationSettings,
+    pub(super) purpose: Purpose,
 }
 
 /// Phase 21 `evolution.tool` Sandbox limits (RFC 0268 section 6).
@@ -1284,7 +1332,7 @@ struct LoadedSettingsFile {
     evolution: Option<EvolutionSettings>,
     workspace_plugin_paths: Vec<PathBuf>,
     agent_dir: Option<PathBuf>,
-    standing_authorization: Option<StandingAuthorizationSettings>,
+    standing_authorization: Option<ValidatedStandingAuthorization>,
 }
 
 fn settings_from_file(path: Option<&OsStr>) -> Result<LoadedSettingsFile, ConfigError> {
@@ -1702,6 +1750,78 @@ mod yaml_config_tests {
             .expect("authorization")
             .expect("grant");
         assert_eq!(authorization.ttl_secs, 3600);
+    }
+
+    #[test]
+    fn standing_authorization_requires_a_complete_grant_and_a_known_purpose() {
+        let grant = |purpose: &str, tools: &str, ttl: u64| {
+            format!(
+                "agent_defaults:\n  standing_authorization_purpose: '{purpose}'\n  standing_authorization_tools: {tools}\n  standing_authorization_ttl_secs: {ttl}\n"
+            )
+        };
+        let tools = "[sys_read_inbox]";
+        for purpose in ["implement", "review", "explore", "search"] {
+            let yaml = grant(purpose, tools, 60);
+            let settings = standing_authorization_from_yaml(&yaml).unwrap().unwrap();
+            assert_eq!(settings.purpose, purpose);
+            let config = Config::new("unused")
+                .with_signal_sources_yaml(&yaml)
+                .unwrap();
+            assert_eq!(config.standing_authorization(), Some(&settings));
+            let validated = config.validated_standing_authorization().unwrap();
+            assert_eq!(validated.purpose.as_str(), purpose);
+        }
+        for (yaml, field) in [
+            (
+                grant("PRIVATE_PURPOSE", tools, 60),
+                "standing_authorization_purpose",
+            ),
+            (grant("", tools, 60), "standing_authorization_purpose"),
+            (
+                grant(" review", tools, 60),
+                "standing_authorization_purpose",
+            ),
+            (grant("review", "[]", 60), "standing_authorization_tools"),
+            (grant("review", tools, 0), "standing_authorization_ttl_secs"),
+            (
+                "agent_defaults:\n  standing_authorization_purpose: review\n".into(),
+                "standing_authorization",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    standing_authorization_from_yaml(&yaml),
+                    Err(ConfigError::InvalidAgentDefaults { field: actual, .. }) if actual == field
+                ),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_grant_is_optional_but_explicit_null_fields_are_invalid() {
+        assert_eq!(
+            standing_authorization_from_yaml("agent_defaults: {}\n").unwrap(),
+            None
+        );
+        for field in [
+            "standing_authorization_purpose",
+            "standing_authorization_tools",
+            "standing_authorization_ttl_secs",
+        ] {
+            for value in ["", "null", "~"] {
+                let yaml = format!("agent_defaults:\n  {field}: {value}\n");
+                assert!(
+                    matches!(
+                        standing_authorization_from_yaml(&yaml),
+                        Err(ConfigError::InvalidAgentDefaults { field: actual, .. }) if actual == field
+                    ),
+                    "{field} = {value:?}"
+                );
+            }
+        }
+        let invalid_tag = "agent_defaults:\n  standing_authorization_purpose: !!null review\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n";
+        assert!(standing_authorization_from_yaml(invalid_tag).is_err());
     }
 
     #[test]
