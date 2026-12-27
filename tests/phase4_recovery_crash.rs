@@ -20,6 +20,42 @@ use octog::contracts::ports::{
 };
 use tempfile::TempDir;
 
+fn start_with_grant(dir: &std::path::Path, purpose: &str, expected: i32) {
+    let settings = dir.join("settings.yaml");
+    std::fs::write(
+        &settings,
+        format!(
+            "agent_defaults:\n  standing_authorization_purpose: '{purpose}'\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n"
+        ),
+    )
+    .unwrap();
+    // A valid configuration reaches bind after reconciliation and exits with 4. Holding
+    // the port also prevents a broken validation path from starting a long-lived service.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_octog"));
+    command.current_dir(dir).env_clear();
+    #[cfg(windows)]
+    command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    let output = command
+        .env("OCTOG_HOME", dir.join("home"))
+        .env("OCTOG_DATA_DIR", dir)
+        .env("OCTOG_SIGNAL_SOURCES_FILE", settings)
+        .env("OCTOG_SERVICE_BIND", held.local_addr().unwrap().to_string())
+        .output()
+        .expect("run octog");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(expected), "{stderr}");
+    if expected == 2 {
+        assert!(
+            stderr.contains("standing_authorization_purpose"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        assert!(!stderr.contains("PRIVATE_PURPOSE"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE_PURPOSE"));
+    }
+}
+
 async fn pool() -> (sqlx::SqlitePool, TempDir) {
     let temp = TempDir::new().expect("temporary directory");
     let pool = open(&temp.path().join("octog.db"))
@@ -310,6 +346,60 @@ async fn a07_executing_operations_reconcile_to_unknown_and_suspend_the_task() {
         .expect("second run");
     assert_eq!(second.operations_unknown, 0);
     assert_eq!(second.tasks_suspended, 0);
+}
+
+#[test]
+fn invalid_grant_purpose_creates_no_database() {
+    for purpose in ["PRIVATE_PURPOSE", ""] {
+        let dir = TempDir::new().unwrap();
+        start_with_grant(dir.path(), purpose, 2);
+        assert!(!dir.path().join("octog.db").exists());
+    }
+}
+
+#[tokio::test]
+async fn invalid_grant_purpose_preserves_the_ledger_until_corrected() {
+    let (pool, dir) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    seed_granted_approval(&pool, "task").await;
+    SqliteOperationLedger::new(pool.clone())
+        .begin_execution(execution_request("task", "ticket"))
+        .await
+        .expect("commit the interrupted operation");
+
+    // Compare on one connection so any other connection's commit, including cleanup of
+    // the approval, ticket, event or Outbox row, would change the observed data version.
+    let mut observer = pool.acquire().await.unwrap();
+    let version = sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+        .fetch_one(&mut *observer)
+        .await
+        .unwrap();
+    for purpose in ["PRIVATE_PURPOSE", ""] {
+        start_with_grant(dir.path(), purpose, 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+                .fetch_one(&mut *observer)
+                .await
+                .unwrap(),
+            version
+        );
+        assert_eq!(task_status(&pool, "task").await, "running");
+        assert_eq!(operation_status(&pool, "operation").await, "Executing");
+    }
+    for _ in 0..2 {
+        start_with_grant(dir.path(), "review", 4);
+        assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+        assert_eq!(operation_status(&pool, "operation").await, "Unknown");
+        let counts = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM operations),
+                    (SELECT COUNT(*) FROM task_events WHERE kind = 'reconciled'),
+                    (SELECT COUNT(*) FROM outbox WHERE topic = 'task.lifecycle')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1, 1), "no replay or duplicate recovery");
+    }
 }
 
 #[tokio::test]
