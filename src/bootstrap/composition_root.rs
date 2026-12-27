@@ -28,6 +28,7 @@ use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineCatalog;
 use crate::adapters::gates::cargo::CargoGateRunner;
+use crate::adapters::http::operation_review::{self, ReviewHost, ReviewSubmit};
 use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
 use crate::adapters::mcp::{McpServerSpec, McpToolProxy};
 use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
@@ -49,6 +50,7 @@ use crate::adapters::storage::sqlite::orchestration::{
     SqliteReviewSnapshotRepository, SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
     SqliteWorktreeBaselineRepository, SqliteWorktreeRecordStore,
 };
+use crate::adapters::storage::sqlite::reconciliation::SqliteCandidates;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
 use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
@@ -69,6 +71,7 @@ use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, StartupReconciliation,
     ToolExecutor, ToolOperationLedger,
 };
+use crate::contracts::reconciliation::{CandidateSource, ExternalBinding, SideEffectVerifier};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
@@ -81,7 +84,7 @@ use crate::runtime::evolution_skill::{Clock, SkillPipeline};
 use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
-use crate::runtime::operation_review_host::OperationReviewHostService;
+use crate::runtime::operation_review_host::{OperationReviewHostError, OperationReviewHostService};
 use crate::runtime::orchestration::{
     DEFAULT_ASK_TIMEOUT_MILLIS, OperatorGrant, OrchestrationPorts, SubTaskOrchestrator,
     SystemToolRouter, register_sys_tools,
@@ -90,6 +93,7 @@ use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory,
 };
 use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::reconciliation::{self, Bindings, ReviewSubmitter};
 use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
 use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
 use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
@@ -331,6 +335,52 @@ impl std::fmt::Debug for ToolExecutorHandle {
 pub struct ToolGovernance {
     policies: Vec<NamedPolicy>,
     mcp_servers: Vec<McpServerSpec>,
+    verifier_registry: VerifierRegistry,
+    verifier_bindings: Vec<(String, String)>,
+}
+
+#[derive(Clone, Default)]
+struct VerifierRegistry(Vec<(String, Arc<dyn SideEffectVerifier>)>);
+
+impl std::fmt::Debug for VerifierRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifierRegistry")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+struct SystemReviews {
+    repository: Arc<SqliteOperationReviewRepository>,
+    bindings: Bindings,
+}
+
+#[async_trait::async_trait]
+impl ReviewSubmitter for SystemReviews {
+    async fn submit(
+        &self,
+        binding: ExternalBinding,
+        review: crate::contracts::ports::OperationReviewRequest,
+    ) -> Result<(), OperationReviewHostError> {
+        let (_, reader) = self
+            .bindings
+            .get(&binding.candidate.tool_name)
+            .filter(|(id, _)| review.reviewer == format!("system:{id}"))
+            .ok_or_else(|| StorageError::OperationReviewRejected {
+                reason: "unbound verifier".into(),
+            })?;
+        // Only consult the preloaded attestation under the write lock. The async
+        // external lookup has already finished and cannot be invoked by storage.
+        let reader = reader.clone();
+        let repository = self
+            .repository
+            .for_candidate(binding.candidate.clone(), move || {
+                reader.binding(&binding.candidate).as_ref() == Some(&binding)
+            });
+        OperationReviewHostService::new(Arc::new(repository))
+            .submit(review)
+            .await
+    }
 }
 
 impl ToolGovernance {
@@ -349,6 +399,58 @@ impl ToolGovernance {
     pub fn with_mcp_server(mut self, spec: McpServerSpec) -> Self {
         self.mcp_servers.push(spec);
         self
+    }
+
+    /// Registers a trusted read-only implementation. Registration alone permits no lookup.
+    pub fn with_verifier(
+        mut self,
+        id: impl Into<String>,
+        verifier: Arc<dyn SideEffectVerifier>,
+    ) -> Self {
+        self.verifier_registry.0.push((id.into(), verifier));
+        self
+    }
+
+    /// Grants one normalized tool a startup lookup through a named verifier.
+    /// No wildcards or implicit fallback to a different verifier are permitted.
+    pub fn with_verifier_binding(mut self, tool: impl Into<String>, id: impl Into<String>) -> Self {
+        self.verifier_bindings.push((tool.into(), id.into()));
+        self
+    }
+
+    fn resolve_verifiers(&self) -> Result<Bindings, StorageError> {
+        let invalid = || StorageError::InvalidConfiguration {
+            reason: "invalid, duplicate or unresolved operation verifier binding".into(),
+        };
+        let mut registry = std::collections::BTreeMap::new();
+        for (id, reader) in &self.verifier_registry.0 {
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || registry.insert(id, reader).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        let mut bindings = Bindings::new();
+        for (tool, id) in &self.verifier_bindings {
+            let reader = registry.get(id).ok_or_else(invalid)?;
+            if tool.is_empty()
+                || tool.len() > 512
+                || tool.contains('*')
+                || tool.contains(char::is_whitespace)
+                || tool.contains(char::is_control)
+                || crate::kernel::tool_name::normalize_tool_call(Some(tool), None).is_err()
+                || bindings
+                    .insert(tool.clone(), (id.clone(), Arc::clone(reader)))
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(bindings)
     }
 
     /// Configured named policies.
@@ -623,7 +725,19 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None).await
+    build_persistent_with_registry(config, None, governance, None, None).await
+}
+
+/// Supplies a trusted per-request authorization and evidence policy for operation review only.
+///
+/// Hosts must authenticate the caller and authorize the exact operation. Other routes retain
+/// their existing policies. The default binary never supplies this capability.
+pub async fn build_persistent_with_review_host(
+    config: &Config,
+    governance: ToolGovernance,
+    host: Arc<dyn ReviewHost>,
+) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
+    build_persistent_with_registry(config, None, governance, None, Some(host)).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -645,6 +759,7 @@ pub async fn build_persistent_with_core_source(
         None,
         ToolGovernance::default(),
         core_source_override,
+        None,
     )
     .await
 }
@@ -814,6 +929,7 @@ async fn build_persistent_with_registry(
     registry: Option<EngineCatalog>,
     governance: ToolGovernance,
     core_source_override: Option<&Path>,
+    review_host: Option<Arc<dyn ReviewHost>>,
 ) -> Result<
     (
         Composition,
@@ -845,6 +961,7 @@ async fn build_persistent_with_registry(
     // must fail startup before migration or reconciliation changes any persisted Task or
     // approval (reconciliation prunes approvals of Tasks it suspends).
     let core_inputs = preflight_core(config, core_source_override)?;
+    let bindings = governance.resolve_verifiers()?;
     let directory = config
         .agent_dir()
         .map(AgentDirectory::load)
@@ -861,6 +978,23 @@ async fn build_persistent_with_registry(
     migration_delta_after_second_run(&pool).await?;
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     reconciliation.startup_reconciliation().await?;
+    // Recovery commits independently. No verifier runs until the original service
+    // starts, and no database transaction is held while consulting an external reader.
+    let candidates = if bindings.is_empty() {
+        Vec::new()
+    } else {
+        let tools = bindings.keys().cloned().collect::<Vec<_>>();
+        match SqliteCandidates(pool.clone())
+            .candidates(&tools, reconciliation::MAX_LOOKUPS)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                tracing::warn!("operation review snapshot unavailable; leaving tasks suspended");
+                Vec::new()
+            }
+        }
+    };
     let permission_handler: Arc<dyn PermissionHandler> = Arc::new(
         NamedPolicyPermissionHandler::new(governance.policies().to_vec()),
     );
@@ -974,8 +1108,25 @@ async fn build_persistent_with_registry(
         async move { ledger.probe().await }
     }));
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
-    let operation_review_host =
-        Arc::new(OperationReviewHostService::new(operation_review_repository));
+    let operation_review_host = Arc::new(OperationReviewHostService::new(
+        operation_review_repository.clone(),
+    ));
+    let repository = operation_review_repository.clone();
+    let submit: ReviewSubmit = Arc::new(move |target, request| {
+        let service = OperationReviewHostService::new(Arc::new(repository.for_target(target)));
+        Box::pin(async move {
+            service.submit(request).await.map_err(|error| match error {
+                OperationReviewHostError::Repository(error) => error,
+                OperationReviewHostError::InvalidRequest(_) => {
+                    StorageError::OperationReviewRejected {
+                        reason: "invalid review request".into(),
+                    }
+                }
+            })
+        })
+    });
+    let review_routes =
+        operation_review::router(review_host, operation_review_repository.clone(), submit);
     let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     let publisher = std::sync::Arc::new(
@@ -1068,8 +1219,7 @@ async fn build_persistent_with_registry(
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
     composition.health = Some(health.clone());
-    // The main service ships no authenticator, so every trusted-host route fails closed. Wiring
-    // them anyway keeps the routes reachable and proves the rejection path is the one in force.
+    // A review grant does not authorize retention. The standalone service has neither grant.
     let retention_repository = Arc::new(SqliteRetentionOrchestrationRepository::new(pool.clone()));
     let trusted_host_routes = crate::runtime::retention_orchestration_http::router(
         TrustedHostAuthorizationExtractor::Unauthorized,
@@ -1091,6 +1241,7 @@ async fn build_persistent_with_registry(
     ))
     .with_watchdog_feed(watchdog_feed, ingress.clone())
     .with_trusted_host_routes(trusted_host_routes)
+    .with_trusted_host_routes(review_routes)
     .with_inbox(notice_repository.clone())
     .build();
     composition.monitoring = Some(monitor);
@@ -1101,6 +1252,17 @@ async fn build_persistent_with_registry(
         .with_task(move |background| {
             Box::pin(async move { publisher_for_service.run(background).await })
         });
+    if !candidates.is_empty() {
+        let submitter = Arc::new(SystemReviews {
+            repository: operation_review_repository,
+            bindings: bindings.clone(),
+        });
+        service = service.with_task(move |background| {
+            Box::pin(reconciliation::run(
+                candidates, bindings, submitter, background,
+            ))
+        });
+    }
     if let Some(watcher) = signal_monitor.clone() {
         service = service
             .with_task(move |background| Box::pin(async move { watcher.run(background).await }));
@@ -1887,6 +2049,7 @@ mod tests {
             &config,
             Some(registry),
             ToolGovernance::default(),
+            None,
             None,
         )
         .await

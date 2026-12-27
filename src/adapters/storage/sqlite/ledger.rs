@@ -1119,10 +1119,18 @@ async fn reconcile_task(
             resource: "task reconciliation".into(),
         });
     }
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "task_id": id.as_str(), "from": from, "to": to, "reason": reason
-    })
-    .to_string();
+    });
+    // Recovery later prunes approvals. Never infer a sole suspension cause from
+    // their absence on a subsequent boot or from the reason code alone.
+    if from == "running"
+        && reason == "uncertain_operation"
+        && let Some(digest) = super::reconciliation::witness(tx, id).await?
+    {
+        payload["sole_operation_digest"] = digest.into();
+    }
+    let payload = payload.to_string();
     let seq = write_event(tx, id, "reconciled", &payload, now).await?;
     // Scope both notifications to this recovery. A second interruption after a human
     // resume must not collide with the first notice, even if it was already consumed.

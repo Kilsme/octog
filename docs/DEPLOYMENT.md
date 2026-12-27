@@ -64,6 +64,7 @@ verified against real external systems.
 | Prometheus metrics | `GET /metrics` (same snapshot as `/api/status`; no authenticator) | Yes (Phase 7 library export) | Yes | Yes | Local process `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | Yes | Yes | Yes | Local process `NOT_RUN` |
 | Phase 20 Inbox | `GET /api/inbox`, `POST /api/inbox/{intent_id}/close`, `POST /api/inbox/{intent_id}/ignore` | Yes | Yes | Yes | Local process / real notification channel `NOT_RUN` |
+| Operation review | `POST /api/operations/{operation_id}/review` | Yes | Yes | Yes (default 401) | External authentication `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | Yes | Yes | Yes (fail-closed) | `NOT_RUN` |
 | trusted-host audit | `GET /api/trusted-host/retention-orchestration/audit` | Yes | Yes | Yes (fail-closed) | `NOT_RUN` |
 | trusted-host Schema | `GET /api/schema/trusted-host/retention-orchestration` | Yes | Yes | Yes | Local process `NOT_RUN` |
@@ -74,7 +75,16 @@ verified against real external systems.
 
 Boundaries that must be stated accurately:
 
-- **trusted-host routes fail closed**: the main service has no authenticator, and authorization is
+- **Operation review** requires a trusted host policy injected through `build_persistent_with_review_host`.
+  Verify default denial before rollout. The binary provides no login, session or CSRF protection.
+  Withdraw the policy to stop new HTTP reviews. Preserve committed audit records.
+- **Automatic review** is disabled by default. A trusted host must register a read-only reader
+  with `ToolGovernance::with_verifier` and bind an exact tool name using `with_verifier_binding`.
+  A local idempotency key alone never permits a lookup. Use `ServiceLifecycle::serve` to run
+  the startup pass. It checks at most 32 operations with up to 4 concurrent lookups, 2 seconds
+  per lookup and 10 seconds total. Remove bindings to disable future passes. Removing the HTTP
+  policy alone has no effect on these bindings. Only scripted readers have been tested.
+- **Retention routes fail closed**: the main service has no authenticator, and authorization is
   fixed at `Unauthorized` when wired. These routes are reachable (not 404), but every protected
   request returns a uniform `401 {"error":"unauthorized"}` and is rejected before parsing bodies,
   query parameters, or accessing repositories. Before hosts can actually use these routes, an

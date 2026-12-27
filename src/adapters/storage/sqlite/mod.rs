@@ -11,6 +11,7 @@ pub mod notices;
 pub mod operation_reviews;
 pub mod orchestration;
 pub mod pool;
+pub(crate) mod reconciliation;
 pub mod recovery;
 pub mod resource_locks;
 pub mod retention_orchestration;

@@ -66,6 +66,7 @@ RFC 保留决策背景、取舍与详细验收契约；规格保留合并后的�
 - [0000_example.md](0000_example.md)：RFC 模板。
 - [0012-dual-engine.md](0012-dual-engine.md)：双引擎适配器。
 - [0093-operation-review.md](0093-operation-review.md)：Operations Ledger 人工核验与 fail-closed 收口。
+- [0095-operation-review-and-reconciliation.md](0095-operation-review-and-reconciliation.md)：结果未知操作的可信宿主人工核验与只读自动核验。
 - [0229-phase19-zero-cost-signal-ingestion.md](0229-phase19-zero-cost-signal-ingestion.md)：Phase 19 Zero-Cost 目录与 Feed 信号感知契约。
 - [246-phase20-notice-delivery-policy.md](246-phase20-notice-delivery-policy.md)：Phase 20 静默优先显著度门控与崩溃安全 Notice 投递契约。
 - [0268-phase21-controlled-evolution.md](0268-phase21-controlled-evolution.md)：Phase 21 受控能力进化 Skill/Tool/Core 契约。
