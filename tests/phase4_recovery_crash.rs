@@ -20,15 +20,25 @@ use octog::contracts::ports::{
 };
 use tempfile::TempDir;
 
-fn start_with_grant(dir: &std::path::Path, purpose: &str, expected: i32) {
-    let settings = dir.join("settings.yaml");
-    std::fs::write(
-        &settings,
-        format!(
-            "agent_defaults:\n  standing_authorization_purpose: '{purpose}'\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n"
-        ),
+fn grant_yaml(purpose: &str) -> String {
+    format!(
+        "agent_defaults:\n  standing_authorization_purpose: '{purpose}'\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n"
     )
-    .unwrap();
+}
+
+fn invalid_grants() -> [String; 5] {
+    [
+        grant_yaml("PRIVATE_PURPOSE"),
+        grant_yaml(""),
+        "agent_defaults:\n  standing_authorization_purpose:\n".into(),
+        "agent_defaults:\n  standing_authorization_purpose: null\n".into(),
+        "agent_defaults:\n  standing_authorization_purpose: ~\n  standing_authorization_tools: null\n  standing_authorization_ttl_secs:\n".into(),
+    ]
+}
+
+fn start_with_grant(dir: &std::path::Path, yaml: &str, expected: i32) {
+    let settings = dir.join("settings.yaml");
+    std::fs::write(&settings, yaml).unwrap();
     // A valid configuration reaches bind after reconciliation and exits with 4. Holding
     // the port also prevents a broken validation path from starting a long-lived service.
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -350,9 +360,9 @@ async fn a07_executing_operations_reconcile_to_unknown_and_suspend_the_task() {
 
 #[test]
 fn invalid_grant_purpose_creates_no_database() {
-    for purpose in ["PRIVATE_PURPOSE", ""] {
+    for yaml in invalid_grants() {
         let dir = TempDir::new().unwrap();
-        start_with_grant(dir.path(), purpose, 2);
+        start_with_grant(dir.path(), &yaml, 2);
         assert!(!dir.path().join("octog.db").exists());
     }
 }
@@ -374,8 +384,8 @@ async fn invalid_grant_purpose_preserves_the_ledger_until_corrected() {
         .fetch_one(&mut *observer)
         .await
         .unwrap();
-    for purpose in ["PRIVATE_PURPOSE", ""] {
-        start_with_grant(dir.path(), purpose, 2);
+    for yaml in invalid_grants() {
+        start_with_grant(dir.path(), &yaml, 2);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("PRAGMA data_version")
                 .fetch_one(&mut *observer)
@@ -387,7 +397,7 @@ async fn invalid_grant_purpose_preserves_the_ledger_until_corrected() {
         assert_eq!(operation_status(&pool, "operation").await, "Executing");
     }
     for _ in 0..2 {
-        start_with_grant(dir.path(), "review", 4);
+        start_with_grant(dir.path(), &grant_yaml("review"), 4);
         assert_eq!(task_status(&pool, "task").await, "needs_human_check");
         assert_eq!(operation_status(&pool, "operation").await, "Unknown");
         let counts = sqlx::query_as::<_, (i64, i64, i64)>(

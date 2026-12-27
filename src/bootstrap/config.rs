@@ -178,12 +178,29 @@ struct AgentDefaultsFile {
     agent_dir: Option<String>,
     #[serde(default)]
     workspace_plugin_paths: Option<Vec<String>>,
-    #[serde(default)]
-    standing_authorization_purpose: Option<String>,
-    #[serde(default)]
-    standing_authorization_tools: Option<Vec<String>>,
-    #[serde(default)]
-    standing_authorization_ttl_secs: Option<u64>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    standing_authorization_purpose: Option<Option<String>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    standing_authorization_tools: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "declared_grant_field")]
+    standing_authorization_ttl_secs: Option<Option<u64>>,
+}
+
+// The outer Option tracks key presence. Otherwise an explicitly blank grant would
+// look undeclared and allow startup reconciliation to change the ledger.
+fn declared_grant_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn grant_field<T>(field: &'static str, value: Option<Option<T>>) -> Result<Option<T>, ConfigError> {
+    match value {
+        Some(None) => Err(agent_defaults_error(field, "must have a value")),
+        other => Ok(other.flatten()),
+    }
 }
 
 /// Parses the unified settings document in two stages so the operator learns **where** the
@@ -328,9 +345,18 @@ fn standing_authorization_from_settings(
         return Ok(None);
     };
     match (
-        defaults.standing_authorization_purpose,
-        defaults.standing_authorization_tools,
-        defaults.standing_authorization_ttl_secs,
+        grant_field(
+            "standing_authorization_purpose",
+            defaults.standing_authorization_purpose,
+        )?,
+        grant_field(
+            "standing_authorization_tools",
+            defaults.standing_authorization_tools,
+        )?,
+        grant_field(
+            "standing_authorization_ttl_secs",
+            defaults.standing_authorization_ttl_secs,
+        )?,
     ) {
         (None, None, None) => Ok(None),
         (Some(purpose), Some(tools), Some(ttl_secs)) => {
@@ -1770,6 +1796,32 @@ mod yaml_config_tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn missing_grant_is_optional_but_explicit_null_fields_are_invalid() {
+        assert_eq!(
+            standing_authorization_from_yaml("agent_defaults: {}\n").unwrap(),
+            None
+        );
+        for field in [
+            "standing_authorization_purpose",
+            "standing_authorization_tools",
+            "standing_authorization_ttl_secs",
+        ] {
+            for value in ["", "null", "~"] {
+                let yaml = format!("agent_defaults:\n  {field}: {value}\n");
+                assert!(
+                    matches!(
+                        standing_authorization_from_yaml(&yaml),
+                        Err(ConfigError::InvalidAgentDefaults { field: actual, .. }) if actual == field
+                    ),
+                    "{field} = {value:?}"
+                );
+            }
+        }
+        let invalid_tag = "agent_defaults:\n  standing_authorization_purpose: !!null review\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n";
+        assert!(standing_authorization_from_yaml(invalid_tag).is_err());
     }
 
     #[test]
