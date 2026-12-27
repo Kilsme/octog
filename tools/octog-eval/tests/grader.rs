@@ -166,7 +166,7 @@ fn l1_http_detects_status_and_body_shape_violations() {
     let id = "l1-http-contract";
     let ok = json!({
         "request": { "method": "GET", "path": "/healthz", "expected_status": 200 },
-        "response": { "status": 200, "body": { "status": "ok", "version": "0.1.0", "commit": "abc", "boot_id": "x" } }
+        "response": { "status": 200, "body": { "status": "ok", "version": "0.0.1", "commit": "abc", "boot_id": "x" } }
     });
     assert_eq!(grade(&registry, id, ok), Verdict::Pass);
 

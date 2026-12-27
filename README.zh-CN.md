@@ -110,7 +110,7 @@ export OCTOG_SERVICE_BIND=127.0.0.1:8080
 
 ```sh
 curl -s http://127.0.0.1:8080/healthz
-# {"status":"ok","version":"0.1.0","commit":"unknown","boot_id":"..."}
+# {"status":"ok","version":"0.0.1","commit":"unknown","boot_id":"..."}
 curl -s http://127.0.0.1:8080/readyz
 # {"ready":true}；存储不可用时返回 503
 

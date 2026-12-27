@@ -1258,7 +1258,7 @@ mod tests {
     fn body(commit: &str, boot_id: &str) -> HealthBody {
         HealthBody {
             status: "ok".to_owned(),
-            version: "0.1.0".to_owned(),
+            version: "0.0.1".to_owned(),
             commit: commit.to_owned(),
             boot_id: boot_id.to_owned(),
         }
@@ -1342,7 +1342,7 @@ mod tests {
     #[test]
     fn health_body_ignores_extra_fields() {
         let json = format!(
-            r#"{{"status":"ok","version":"0.1.0","commit":"{CANDIDATE}","boot_id":"{EXPECTED_BOOT_ID}","extra":true}}"#
+            r#"{{"status":"ok","version":"0.0.1","commit":"{CANDIDATE}","boot_id":"{EXPECTED_BOOT_ID}","extra":true}}"#
         );
         let report = HealthReport::new(200, HealthBody::parse(&json));
         assert!(
@@ -1354,7 +1354,7 @@ mod tests {
             Some(ExitClass::Healthy)
         );
         let missing =
-            format!(r#"{{"status":"ok","version":"0.1.0","boot_id":"{EXPECTED_BOOT_ID}"}}"#);
+            format!(r#"{{"status":"ok","version":"0.0.1","boot_id":"{EXPECTED_BOOT_ID}"}}"#);
         assert!(
             HealthBody::parse(&missing).is_none(),
             "a missing field still does"
