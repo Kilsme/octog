@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(fresh.len(), 32);
         assert_eq!(fresh[31].operation_id.as_str(), "task-32");
         assert!(
-            !still_eligible(&mut *pool.acquire().await.unwrap(), &rows[0])
+            !still_eligible(&mut pool.acquire().await.unwrap(), &rows[0])
                 .await
                 .unwrap()
         );
