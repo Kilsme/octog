@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000：结果未知操作的人工核验与只读自动核验"
+title: "RFC 0095：结果未知操作的人工核验与只读自动核验"
 description: "明确谁可以核验未知副作用、哪些证据足以支持结论，以及何时必须保持任务挂起。"
 ---
 
-简体中文 | [English](0000-operation-review-and-reconciliation.en.md)
+简体中文 | [English](0095-operation-review-and-reconciliation.en.md)
 
 - Proposal Name: `operation_review_and_reconciliation`
 - Start Date: 2026-12-27
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#95](https://github.com/octog/octog/pull/95)
 - Tracking Issue: [octog/octog#88](https://github.com/octog/octog/issues/88)
 
 # 摘要

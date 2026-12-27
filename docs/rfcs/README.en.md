@@ -98,7 +98,7 @@ the merged current baseline and notes "introduced by RFC NNNN" in the relevant s
 - [0000_example.en.md](0000_example.en.md): RFC template.
 - [0012-dual-engine.en.md](0012-dual-engine.en.md): Dual-engine adapters.
 - [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
-- [0000-operation-review-and-reconciliation.en.md](0000-operation-review-and-reconciliation.en.md): Authenticated human review and read-only reconciliation of uncertain operations.
+- [0095-operation-review-and-reconciliation.en.md](0095-operation-review-and-reconciliation.en.md): Authenticated human review and read-only reconciliation of uncertain operations.
 - [0229-phase19-zero-cost-signal-ingestion.en.md](0229-phase19-zero-cost-signal-ingestion.en.md): Phase 19 zero-cost directory and feed signal-ingestion contract.
 - [246-phase20-notice-delivery-policy.en.md](246-phase20-notice-delivery-policy.en.md): Phase 20 quiet-by-default priority_score gating and crash-safe notice delivery contract.
 - [0268-phase21-controlled-evolution.en.md](0268-phase21-controlled-evolution.en.md): Phase 21 controlled Skill/Tool/Core capability evolution contract.

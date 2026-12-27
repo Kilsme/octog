@@ -990,7 +990,7 @@ NeedsHumanCheck
 `WaitingChildren → Completed` 直接边：父 Task 完成（要求全部后代终态）发生在被唤醒的新 Attempt 内，走既有的
 `Running → Completed`。
 
-`NeedsHumanCheck` 是挂起检查态。Scheduler 不得自行重新入队。除 §12.4（RFC 0000）的只读核验外，
+`NeedsHumanCheck` 是挂起检查态。Scheduler 不得自行重新入队。除 §12.4（RFC 0095）的只读核验外，
 只有人工作出显式决策并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。
 人工也可以显式决定取消并转入 `Cancelled`。任何路径都不得从挂起态直接继续执行原操作。
 
@@ -1571,7 +1571,7 @@ ManuallyClosed
 结论为 `ConfirmedFailure`；人工放弃续跑时结论为 `ManuallyClosed`。核验结论不得自动改写
 Operation 的执行事实，只作为人工决策依据。
 
-由 [RFC 0000](rfcs/0000-operation-review-and-reconciliation.md) 引入的 §12.4 是本节人工核验要求的限定例外。
+由 [RFC 0095](rfcs/0095-operation-review-and-reconciliation.md) 引入的 §12.4 是本节人工核验要求的限定例外。
 符合条件的系统核验同样受下述 Task 收口护栏约束。只有已提交的核验记录才解除该笔 `Unreviewed` 阻断。
 `operations.status` 仍为 `Unknown`，不改写 `completed_at`。系统只能提交 `ConfirmedSuccess` 或
 `ConfirmedFailure`，不得代为 `ManuallyClosed`，也不得重放原副作用。
@@ -1628,7 +1628,7 @@ Phase 8 Task 收口规则：
 6. 人工核验必须持久化核验结论、核验时间和依据，并记录审计事件；依据可以是只读外部状态查询、幂等结果查询或人工提交的凭证，不得凭推测改写结果。
 7. 人工取消 Task 前必须先持久化人工关闭决定；相关 `Unknown` Operation 不得自动改写为成功，仍保持 `Unknown` 并标记为人工关闭。
 
-#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0000](rfcs/0000-operation-review-and-reconciliation.md) 引入）
+#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0095](rfcs/0095-operation-review-and-reconciliation.md) 引入）
 
 `POST /api/operations/{operation_id}/review` 只处理有 Task 归属的单笔 Operation。
 可信宿主逐请求认证、授权并注入与目标绑定的脱敏身份。缺少有效授权时，在解析正文和访问存储前
@@ -1858,7 +1858,7 @@ Pending 能够证明外部调用尚未派发，依赖以下实现不变量：
 - 对未完成 Outbox 继续至少一次投递。
 - 对账过程必须幂等，多次启动执行结果应一致。
 
-### 12.4 启动后的只读核验（由 [RFC 0000](rfcs/0000-operation-review-and-reconciliation.md) 引入）
+### 12.4 启动后的只读核验（由 [RFC 0095](rfcs/0095-operation-review-and-reconciliation.md) 引入）
 
 §12.1～§12.3 的持久化对账先独立提交。服务每次启动最多运行一轮只读核验。候选必须是 Task 唯一的
 未决操作，状态为 `Unknown + Unreviewed`，Task 仅因此处于 `NeedsHumanCheck`。允许其他已确定

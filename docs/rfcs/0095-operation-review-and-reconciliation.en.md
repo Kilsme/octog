@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Human review and read-only reconciliation of uncertain operations"
+title: "RFC 0095: Human review and read-only reconciliation of uncertain operations"
 description: "Define who can resolve an uncertain side effect, what evidence is sufficient and when a task must stay suspended."
 ---
 
-English | [简体中文](0000-operation-review-and-reconciliation.md)
+English | [简体中文](0095-operation-review-and-reconciliation.md)
 
 - Proposal Name: `operation_review_and_reconciliation`
 - Start Date: 2026-12-27
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#95](https://github.com/octog/octog/pull/95)
 - Tracking Issue: [octog/octog#88](https://github.com/octog/octog/issues/88)
 
 # Summary
