@@ -57,6 +57,7 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 | Prometheus 指标 | `GET /metrics`（与 `/api/status` 同一快照；无 authenticator） | 是（Phase 7 库级导出） | 是 | 是 | 本地进程 `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | Phase 20 Inbox | `GET /api/inbox`、`POST /api/inbox/{intent_id}/close`、`POST /api/inbox/{intent_id}/ignore` | 是 | 是 | 是 | 本地进程 / 真实通知通道 `NOT_RUN` |
+| 操作核验 | `POST /api/operations/{operation_id}/review` | 是 | 是 | 是（默认 401） | 外部认证 `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
 | trusted-host 审计 | `GET /api/trusted-host/retention-orchestration/audit` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
 | trusted-host Schema | `GET /api/schema/trusted-host/retention-orchestration` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
@@ -67,7 +68,9 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 
 需要如实说明的边界：
 
-- **trusted-host 路由 fail-closed**：主服务没有认证器，装配时授权状态固定为 `Unauthorized`。
+- **操作核验**要求通过 `build_persistent_with_review_host` 注入可信宿主策略。上线前验证默认拒绝。
+  独立二进制不提供登录、会话或 CSRF 保护。回退时撤销策略即可停止新的 HTTP 核验，保留已提交的审计记录。
+- **保留编排路由默认拒绝**，主服务没有认证器，装配时授权状态固定为 `Unauthorized`。
   这些路由可达（不是 404），但每个受保护请求都返回统一的 `401 {"error":"unauthorized"}`，并且在
   解析请求体、查询参数或访问仓库之前拒绝。要让宿主真正使用这些路由，必须先交付一个把认证结果映射为
   `TrustedHostAuthorizationExtractor::Authorized` 的装配，那是后续任务，不是现状。

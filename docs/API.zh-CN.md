@@ -97,6 +97,29 @@ Prompt，不注册工作，不启动 Engine 调用。
 查询参数 `limit` 限制页大小，`before_created_at_millis` 与 `before_intent_id` 组成游标。条目按时间
 倒序、再按 `intent_id` 倒序。默认没有外部通知通道；本地 Inbox 是当前可用的用户可见面。
 
+## 操作核验
+
+`POST /api/operations/{operation_id}/review` 要求可信宿主逐请求授权。独立二进制在读取正文或访问
+存储前返回 `401`。使用 `build_persistent_with_review_host` 装配的宿主须认证操作者、授权核验指定
+操作、生成核验 ID 和时间，并依据原始 Task、Attempt、工具和参数摘要校验证据。浏览器会话和 CSRF
+保护由宿主负责。
+
+请求使用 `application/json` 对象（最多 8192 字节），仅包含以下三个字段，不接受查询参数。
+
+```json
+{"outcome":"ConfirmedSuccess","evidence_type":"ReadOnlyExternalQuery","evidence_ref":"ev-93f61c78d4814896b7e6702a92a2bce1"}
+```
+
+证据类型为 `ReadOnlyExternalQuery`、`IdempotentResultQuery` 或 `HumanVoucher`。只能提供已登记的
+引用或摘要。引用、宿主提供的审查者标识和核验 ID 由 1–512 个 ASCII 字母、数字或 `-_.:@` 组成。
+`system:` 为保留身份前缀。`ConfirmedSuccess` 使 Task 重新入队，等待正常调度校验；
+`ConfirmedFailure` 和 `ManuallyClosed` 取消 Task。核验保留执行事实 `Unknown`，仅更新
+`review_status`，不会重放操作。
+
+提交成功返回 `204`，无正文。错误只含 `error` 字段，取值为 `unauthorized`（401）、`not_found`（404）、
+`review_conflict`（409）、`invalid_request`（422）或 `service_unavailable`（503）。并发核验只成功一次。
+同一 Task 还有其他执行中或结果未知且未核验的操作时，三种结论均被拒绝。
+
 ## Trusted-host retention orchestration
 
 `GET /api/schema/trusted-host/retention-orchestration` 返回版本化 Schema，无需授权。

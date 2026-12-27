@@ -115,6 +115,31 @@ the cursor. Entries are ordered newest first, then by `intent_id` descending. No
 notification channel is configured by default; the local Inbox is the currently available
 user-visible surface.
 
+## Operation review
+
+`POST /api/operations/{operation_id}/review` requires a per-request grant from a trusted host.
+The standalone binary returns `401` before reading the body or accessing storage. A host built
+with `build_persistent_with_review_host` must authenticate the operator, authorize the exact
+operation, generate the review ID and timestamp, and verify the evidence against the original
+Task, Attempt, tool and argument digest. The host owns any browser session and CSRF protection.
+
+Send an `application/json` object (up to 8192 bytes) with exactly these fields and no query.
+
+```json
+{"outcome":"ConfirmedSuccess","evidence_type":"ReadOnlyExternalQuery","evidence_ref":"ev-93f61c78d4814896b7e6702a92a2bce1"}
+```
+
+Evidence types are `ReadOnlyExternalQuery`, `IdempotentResultQuery` and `HumanVoucher`.
+Supply a registered reference or digest only. References, host reviewer IDs and review IDs
+use 1–512 ASCII letters, digits or `-_.:@` characters. The `system:` identity prefix is reserved.
+`ConfirmedSuccess` queues the Task for normal checks. `ConfirmedFailure` and `ManuallyClosed`
+cancel it. A review preserves `Unknown` and updates `review_status` without replaying the call.
+
+A committed review returns `204` with no body. Errors return a single `error` field with
+`unauthorized` (401), `not_found` (404), `review_conflict` (409), `invalid_request` (422)
+or `service_unavailable` (503). A concurrent review can win only once. Another executing
+or unreviewed unknown operation on the same Task blocks all three outcomes.
+
 ## Trusted-host retention orchestration
 
 `GET /api/schema/trusted-host/retention-orchestration` returns a versioned Schema and requires no

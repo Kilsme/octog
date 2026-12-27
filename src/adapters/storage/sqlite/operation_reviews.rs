@@ -11,7 +11,10 @@
 use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
-use crate::contracts::models::{OperationReviewOutcome, OperationReviewStatus, TaskId, TaskStatus};
+use crate::contracts::models::{
+    AttemptId, OperationId, OperationReviewOutcome, OperationReviewStatus, TaskId, TaskStatus,
+};
+use crate::contracts::operation_review::{ReviewTarget, ReviewTargetLookup};
 use crate::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
 use crate::domain::task_fsm::is_allowed;
 
@@ -35,15 +38,56 @@ async fn next_event_seq(
 }
 
 /// SQLite Operation review repository: one atomic human-review closure transaction.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SqliteOperationReviewRepository {
     pool: SqlitePool,
+    target: Option<ReviewTarget>,
+}
+
+impl std::fmt::Debug for SqliteOperationReviewRepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteOperationReviewRepository")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SqliteOperationReviewRepository {
     /// Builds the adapter over an already-migrated pool.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self { pool, target: None }
+    }
+
+    /// Pin this submission to the operation whose evidence the host checked.
+    pub(crate) fn for_target(&self, target: ReviewTarget) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            target: Some(target),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ReviewTargetLookup for SqliteOperationReviewRepository {
+    async fn lookup(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<ReviewTarget>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT task_id, attempt_id, tool_name, args_hash FROM operations WHERE id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+        Ok(
+            row.map(|(task, attempt, tool_name, args_hash)| ReviewTarget {
+                operation_id: operation_id.clone(),
+                task_id: TaskId::new(task),
+                attempt_id: AttemptId::new(attempt),
+                tool_name,
+                args_hash,
+            }),
+        )
     }
 }
 
@@ -61,8 +105,8 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         };
 
         let mut tx = begin_immediate(&self.pool).await?;
-        let operation = sqlx::query_as::<_, (String, String, String, String)>(
-            "SELECT task_id, attempt_id, status, review_status
+        let operation = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+            "SELECT task_id, attempt_id, status, review_status, tool_name, args_hash
              FROM operations
              WHERE id = ? AND task_id = ?",
         )
@@ -72,13 +116,28 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         .await
         .map_err(busy_as_conflict)?;
 
-        let Some((stored_task_id, attempt_id, operation_status, review_status)) = operation else {
+        let Some((stored_task_id, attempt_id, operation_status, review_status, tool, args_hash)) =
+            operation
+        else {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(rejected(format!(
                 "operation {} is not owned by task {}",
                 review.operation_id, review.task_id
             )));
         };
+
+        // Evidence validation may have awaited the host. Recheck the exact binding
+        // under the write lock so a stale voucher cannot settle a different call.
+        if self.target.as_ref().is_some_and(|target| {
+            target.operation_id != review.operation_id
+                || target.task_id != review.task_id
+                || target.attempt_id.as_str() != attempt_id
+                || target.tool_name != tool
+                || target.args_hash != args_hash
+        }) {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected("review target changed".into()));
+        }
 
         if operation_status != "Unknown"
             || review_status != OperationReviewStatus::Unreviewed.as_str()

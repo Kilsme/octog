@@ -28,6 +28,7 @@ use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineCatalog;
 use crate::adapters::gates::cargo::CargoGateRunner;
+use crate::adapters::http::operation_review::{self, ReviewHost, ReviewSubmit};
 use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
 use crate::adapters::mcp::{McpServerSpec, McpToolProxy};
 use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
@@ -81,7 +82,7 @@ use crate::runtime::evolution_skill::{Clock, SkillPipeline};
 use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
-use crate::runtime::operation_review_host::OperationReviewHostService;
+use crate::runtime::operation_review_host::{OperationReviewHostError, OperationReviewHostService};
 use crate::runtime::orchestration::{
     DEFAULT_ASK_TIMEOUT_MILLIS, OperatorGrant, OrchestrationPorts, SubTaskOrchestrator,
     SystemToolRouter, register_sys_tools,
@@ -623,7 +624,19 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None).await
+    build_persistent_with_registry(config, None, governance, None, None).await
+}
+
+/// Supplies a trusted per-request authorization and evidence policy for operation review only.
+///
+/// Hosts must authenticate the caller and authorize the exact operation. Other routes retain
+/// their existing policies. The default binary never supplies this capability.
+pub async fn build_persistent_with_review_host(
+    config: &Config,
+    governance: ToolGovernance,
+    host: Arc<dyn ReviewHost>,
+) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
+    build_persistent_with_registry(config, None, governance, None, Some(host)).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -645,6 +658,7 @@ pub async fn build_persistent_with_core_source(
         None,
         ToolGovernance::default(),
         core_source_override,
+        None,
     )
     .await
 }
@@ -814,6 +828,7 @@ async fn build_persistent_with_registry(
     registry: Option<EngineCatalog>,
     governance: ToolGovernance,
     core_source_override: Option<&Path>,
+    review_host: Option<Arc<dyn ReviewHost>>,
 ) -> Result<
     (
         Composition,
@@ -974,8 +989,24 @@ async fn build_persistent_with_registry(
         async move { ledger.probe().await }
     }));
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
-    let operation_review_host =
-        Arc::new(OperationReviewHostService::new(operation_review_repository));
+    let operation_review_host = Arc::new(OperationReviewHostService::new(
+        operation_review_repository.clone(),
+    ));
+    let repository = operation_review_repository.clone();
+    let submit: ReviewSubmit = Arc::new(move |target, request| {
+        let service = OperationReviewHostService::new(Arc::new(repository.for_target(target)));
+        Box::pin(async move {
+            service.submit(request).await.map_err(|error| match error {
+                OperationReviewHostError::Repository(error) => error,
+                OperationReviewHostError::InvalidRequest(_) => {
+                    StorageError::OperationReviewRejected {
+                        reason: "invalid review request".into(),
+                    }
+                }
+            })
+        })
+    });
+    let review_routes = operation_review::router(review_host, operation_review_repository, submit);
     let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     let publisher = std::sync::Arc::new(
@@ -1068,8 +1099,7 @@ async fn build_persistent_with_registry(
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
     composition.health = Some(health.clone());
-    // The main service ships no authenticator, so every trusted-host route fails closed. Wiring
-    // them anyway keeps the routes reachable and proves the rejection path is the one in force.
+    // A review grant does not authorize retention. The standalone service has neither grant.
     let retention_repository = Arc::new(SqliteRetentionOrchestrationRepository::new(pool.clone()));
     let trusted_host_routes = crate::runtime::retention_orchestration_http::router(
         TrustedHostAuthorizationExtractor::Unauthorized,
@@ -1091,6 +1121,7 @@ async fn build_persistent_with_registry(
     ))
     .with_watchdog_feed(watchdog_feed, ingress.clone())
     .with_trusted_host_routes(trusted_host_routes)
+    .with_trusted_host_routes(review_routes)
     .with_inbox(notice_repository.clone())
     .build();
     composition.monitoring = Some(monitor);
@@ -1887,6 +1918,7 @@ mod tests {
             &config,
             Some(registry),
             ToolGovernance::default(),
+            None,
             None,
         )
         .await
