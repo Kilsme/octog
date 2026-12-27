@@ -553,6 +553,14 @@ async fn c06_park_releases_locks_and_wake_is_coalesced() {
         .await
         .unwrap();
     assert_eq!(locks, 0, "parking must release the parent's locks");
+    assert_eq!(
+        waits
+            .wake(&TaskId::new("parent"), &AttemptId::new("stale"), 19)
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked
+    );
+    assert_eq!(status(&pool, "parent").await, "waiting_children");
 
     assert_eq!(
         waits

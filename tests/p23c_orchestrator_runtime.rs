@@ -549,3 +549,126 @@ async fn park_parent_without_pending_children_is_a_no_op() {
     );
     assert_eq!(status(&h, "parent").await, TaskStatus::Running);
 }
+
+#[tokio::test]
+async fn regression_remaining_child_wakes_the_current_parent_attempt() {
+    let h = harness(6).await;
+    seed(&h, "parent", TaskStatus::Running, "first").await;
+    authorize(&h, "parent", "first", Purpose::Implement).await;
+    for title in ["a", "b"] {
+        assert!(
+            call(
+                &h,
+                "parent",
+                "first",
+                tool_names::SESSION_SEND,
+                serde_json::json!({"agent":"reviewer","title":title,"message":"go"})
+            )
+            .await
+            .ok
+        );
+    }
+    let parent = TaskId::new("parent");
+    let a = TaskId::new("parent-a");
+    let b = TaskId::new("parent-b");
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "first"))
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='parent-a'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        h.orchestrator
+            .on_child_terminal(&a, TaskStatus::Failed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+
+    // The scheduler starts another turn while B is still outstanding from the first.
+    sqlx::query("UPDATE attempts SET ended_at=1000 WHERE id='first'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions (id,created_at) VALUES ('s2',1000)")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts (id,task_id,session_id,reason,started_at)
+         VALUES ('second','parent','s2','wake',1000)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='parent'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        h.orchestrator
+            .park_parent(&identity("parent", "second"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&a, TaskStatus::Failed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+
+    sqlx::query("UPDATE tasks SET status='completed' WHERE id='parent-b'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    // A failed wake must leave the notification retryable.
+    sqlx::query(
+        "CREATE TRIGGER reject_wake BEFORE INSERT ON outbox
+         WHEN NEW.event_id LIKE 'parent-woken-%'
+         BEGIN SELECT RAISE(ABORT, 'simulate outbox failure'); END",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert!(
+        h.orchestrator
+            .on_child_terminal(&b, TaskStatus::Completed)
+            .await
+            .is_err()
+    );
+    assert_eq!(status(&h, "parent").await, TaskStatus::WaitingChildren);
+    sqlx::query("DROP TRIGGER reject_wake")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert!(
+        h.orchestrator
+            .on_child_terminal(&b, TaskStatus::Completed)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !h.orchestrator
+            .on_child_terminal(&b, TaskStatus::Completed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        h.tasks.get(&parent).await.unwrap().status,
+        TaskStatus::Queued
+    );
+    let wakes: Vec<String> = sqlx::query_scalar(
+        "SELECT parent_attempt_id FROM parent_wakes
+         WHERE parent_task_id='parent' ORDER BY parent_attempt_id",
+    )
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(wakes, ["first", "second"]);
+}

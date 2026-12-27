@@ -25,7 +25,7 @@ use crate::contracts::orchestration::{
     CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, DriftVerdict,
     InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
     ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
-    SubTaskLineage, SubTaskRepository, WakeOutcome, WorkerLauncher, WorktreeBaseline,
+    SubTaskLineage, SubTaskRepository, WorkerLauncher, WorktreeBaseline,
     WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
@@ -1168,6 +1168,15 @@ where
         child_task_id: &TaskId,
         status: TaskStatus,
     ) -> Result<bool, crate::contracts::errors::StorageError> {
+        self.notify_parent(child_task_id, status, true).await
+    }
+
+    async fn notify_parent(
+        &self,
+        child_task_id: &TaskId,
+        status: TaskStatus,
+        wake_parent: bool,
+    ) -> Result<bool, StorageError> {
         let Some(lineage) = self.subtasks.lineage(child_task_id).await? else {
             return Ok(false);
         };
@@ -1177,30 +1186,22 @@ where
             TaskStatus::NeedsHumanCheck => InboxKind::NeedsHumanCheck,
             _ => return Ok(false),
         };
-        let now = (self.clock)();
-        self.inbox
-            .deliver(InboxDelivery {
-                parent_task_id: lineage.parent_task_id.clone(),
-                key: format!("child-{child_task_id}-{}", kind.as_str()),
-                child_task_id: child_task_id.clone(),
-                kind,
-                timestamp_millis: now,
-            })
-            .await?;
-        if !kind.wakes_parent() {
-            return Ok(false);
+        // Lineage records the creating attempt. A sibling can already have woken that
+        // attempt, so the store resolves the active wait at delivery time.
+        let delivery = InboxDelivery {
+            parent_task_id: lineage.parent_task_id,
+            key: format!("child-{child_task_id}-{}", kind.as_str()),
+            child_task_id: child_task_id.clone(),
+            kind,
+            timestamp_millis: (self.clock)(),
+        };
+        if wake_parent {
+            self.inbox.deliver_and_wake(delivery).await
+        } else {
+            // Preserve the inbox record without requeueing a parent being cancelled.
+            self.inbox.deliver(delivery).await?;
+            Ok(false)
         }
-        let siblings = self.subtasks.children(&lineage.parent_task_id).await?;
-        let all_terminal = !has_pending_children(&self.tasks, &siblings).await?;
-        let should_wake = kind == InboxKind::Failed || all_terminal;
-        if !should_wake {
-            return Ok(false);
-        }
-        Ok(self
-            .waits
-            .wake(&lineage.parent_task_id, &lineage.parent_attempt_id, now)
-            .await?
-            == WakeOutcome::Woken)
     }
 
     /// Reads and consumes the parent's unread inbox entries.

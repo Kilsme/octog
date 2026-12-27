@@ -772,6 +772,26 @@ fn dispatch_row(
     })
 }
 
+// Evaluate the whole subtree under the same write lock as the parent transition.
+pub(super) async fn has_pending_descendants(
+    tx: &mut sqlx::SqliteConnection,
+    parent: &TaskId,
+) -> Result<bool, StorageError> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE descendants(id) AS (
+            SELECT task_id FROM subtasks WHERE parent_task_id = ?
+            UNION
+            SELECT s.task_id FROM subtasks s JOIN descendants d ON s.parent_task_id = d.id
+         )
+         SELECT EXISTS(SELECT 1 FROM descendants d JOIN tasks t ON t.id = d.id
+                       WHERE t.status NOT IN ('completed','failed','cancelled'))",
+    )
+    .bind(parent.as_str())
+    .fetch_one(tx)
+    .await
+    .map_err(map_row)
+}
+
 /// SQLite inbox adapter.
 #[derive(Debug, Clone)]
 pub struct SqliteAgentInbox {
@@ -803,9 +823,12 @@ fn inbox_row(
     })
 }
 
-#[async_trait]
-impl crate::contracts::orchestration::AgentInbox for SqliteAgentInbox {
-    async fn deliver(&self, delivery: InboxDelivery) -> Result<DeliveryOutcome, StorageError> {
+impl SqliteAgentInbox {
+    async fn record(
+        &self,
+        delivery: InboxDelivery,
+        allow_wake: bool,
+    ) -> Result<(DeliveryOutcome, bool), StorageError> {
         if delivery.key.trim().is_empty() {
             return Err(StorageError::PreconditionFailed {
                 reason: "inbox key must not be empty".to_string(),
@@ -831,10 +854,52 @@ impl crate::contracts::orchestration::AgentInbox for SqliteAgentInbox {
         .map_err(map_row)?;
         if inserted.rows_affected() != 1 {
             tx.rollback().await.map_err(unavailable)?;
-            return Ok(DeliveryOutcome::Duplicate);
+            return Ok((DeliveryOutcome::Duplicate, false));
+        }
+
+        // A retry must neither lose a wake after a failed Outbox write nor wake a later
+        // attempt with an old failure. Only a newly inserted entry can trigger a wake.
+        let parent = &delivery.parent_task_id;
+        let mut woken = false;
+        if allow_wake
+            && delivery.kind.wakes_parent()
+            && (delivery.kind == InboxKind::Failed
+                || !has_pending_descendants(&mut tx, parent).await?)
+        {
+            let attempt = sqlx::query_scalar::<_, String>(
+                "SELECT w.parent_attempt_id FROM parent_waits w JOIN tasks t ON t.id = w.parent_task_id
+                 WHERE w.parent_task_id = ? AND t.status = 'waiting_children'",
+            )
+            .bind(parent.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if let Some(attempt) = attempt {
+                woken = SqliteParentWaitRepository::wake_in(
+                    &mut tx,
+                    parent,
+                    &AttemptId::new(attempt),
+                    delivery.timestamp_millis,
+                )
+                .await?
+                    == WakeOutcome::Woken;
+            }
         }
         tx.commit().await.map_err(unavailable)?;
-        Ok(DeliveryOutcome::Delivered)
+        Ok((DeliveryOutcome::Delivered, woken))
+    }
+}
+
+#[async_trait]
+impl crate::contracts::orchestration::AgentInbox for SqliteAgentInbox {
+    async fn deliver(&self, delivery: InboxDelivery) -> Result<DeliveryOutcome, StorageError> {
+        self.record(delivery, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    async fn deliver_and_wake(&self, delivery: InboxDelivery) -> Result<bool, StorageError> {
+        self.record(delivery, true).await.map(|(_, woken)| woken)
     }
 
     async fn unread(&self, parent_task_id: &TaskId) -> Result<Vec<InboxEntry>, StorageError> {
@@ -889,6 +954,73 @@ impl SqliteParentWaitRepository {
     /// Builds the adapter over an already-migrated pool.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+
+    async fn wake_in(
+        tx: &mut sqlx::SqliteConnection,
+        parent_task_id: &TaskId,
+        parent_attempt_id: &AttemptId,
+        now_millis: u64,
+    ) -> Result<WakeOutcome, StorageError> {
+        let now = millis(now_millis, "now_millis")?;
+        // Compare-and-set inside the transaction: the second writer of the same batch sees
+        // the first one's result instead of racing it.
+        let already = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM parent_wakes
+             WHERE parent_task_id = ? AND parent_attempt_id = ?)",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if already == 1 {
+            return Ok(WakeOutcome::AlreadyWoken);
+        }
+        let moved = sqlx::query(
+            "UPDATE tasks SET status = 'queued', updated_at = ?
+             WHERE id = ? AND status = 'waiting_children'
+               AND EXISTS (SELECT 1 FROM parent_waits
+                           WHERE parent_task_id = tasks.id AND parent_attempt_id = ?)",
+        )
+        .bind(now)
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if moved != 1 {
+            return Ok(WakeOutcome::NotParked);
+        }
+        sqlx::query(
+            "INSERT INTO parent_wakes (parent_task_id, parent_attempt_id, woken_at_millis)
+             VALUES (?, ?, ?)",
+        )
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let payload = serde_json::json!({
+            "parent_attempt_id": parent_attempt_id.as_str(),
+        })
+        .to_string();
+        write_event(tx, parent_task_id, "parent_woken", &payload, now).await?;
+        write_outbox(
+            tx,
+            Some(&format!(
+                "parent-woken-{}-{}",
+                parent_task_id.as_str(),
+                parent_attempt_id.as_str()
+            )),
+            Some("task.orchestration"),
+            &payload,
+            now,
+        )
+        .await?;
+        Ok(WakeOutcome::Woken)
     }
 
     fn wait_row(row: (String, String, i64)) -> Result<ParentWait, StorageError> {
@@ -984,65 +1116,9 @@ impl ParentWaitRepository for SqliteParentWaitRepository {
         now_millis: u64,
     ) -> Result<WakeOutcome, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        let now = millis(now_millis, "now_millis")?;
-        // Compare-and-set inside the transaction: the second writer of the same batch sees
-        // the first one's result instead of racing it.
-        let already = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM parent_wakes
-             WHERE parent_task_id = ? AND parent_attempt_id = ?)",
-        )
-        .bind(parent_task_id.as_str())
-        .bind(parent_attempt_id.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_row)?;
-        if already == 1 {
-            tx.rollback().await.map_err(unavailable)?;
-            return Ok(WakeOutcome::AlreadyWoken);
-        }
-        let moved = sqlx::query(
-            "UPDATE tasks SET status = 'queued', updated_at = ?
-             WHERE id = ? AND status = 'waiting_children'",
-        )
-        .bind(now)
-        .bind(parent_task_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_row)?
-        .rows_affected();
-        if moved != 1 {
-            tx.rollback().await.map_err(unavailable)?;
-            return Ok(WakeOutcome::NotParked);
-        }
-        sqlx::query(
-            "INSERT INTO parent_wakes (parent_task_id, parent_attempt_id, woken_at_millis)
-             VALUES (?, ?, ?)",
-        )
-        .bind(parent_task_id.as_str())
-        .bind(parent_attempt_id.as_str())
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_row)?;
-        let payload = serde_json::json!({
-            "parent_attempt_id": parent_attempt_id.as_str(),
-        })
-        .to_string();
-        write_event(&mut tx, parent_task_id, "parent_woken", &payload, now).await?;
-        write_outbox(
-            &mut tx,
-            Some(&format!(
-                "parent-woken-{}-{}",
-                parent_task_id.as_str(),
-                parent_attempt_id.as_str()
-            )),
-            Some("task.orchestration"),
-            &payload,
-            now,
-        )
-        .await?;
+        let outcome = Self::wake_in(&mut tx, parent_task_id, parent_attempt_id, now_millis).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(WakeOutcome::Woken)
+        Ok(outcome)
     }
 
     async fn expired(&self, now_millis: u64) -> Result<Vec<ParentWait>, StorageError> {
