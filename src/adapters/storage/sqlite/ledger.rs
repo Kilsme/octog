@@ -1260,7 +1260,26 @@ impl SqliteStartupReconciliation {
                 (_, "running") if parent_id.is_some() => {
                     ("needs_human_check", "interrupted_child_at_restart")
                 }
-                (_, "running") => ("queued", "interrupted_at_restart"),
+                // A successful external write can commit before its attempt finishes.
+                // Only the interrupted attempt is unsafe to replay (spec §12.2).
+                (_, "running") => {
+                    let interrupted_success = sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM operations o
+                            JOIN attempts a ON a.id = o.attempt_id AND a.task_id = o.task_id
+                            WHERE o.task_id = ? AND o.status = 'Succeeded' AND a.ended_at IS NULL
+                        )",
+                    )
+                    .bind(task_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_row)?;
+                    if interrupted_success {
+                        ("needs_human_check", "interrupted_after_success")
+                    } else {
+                        ("queued", "interrupted_at_restart")
+                    }
+                }
                 (_, "waiting_children") => ("needs_human_check", "parked_at_restart"),
                 _ => ("needs_human_check", "approval_not_resumable"),
             };
