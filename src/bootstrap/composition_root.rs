@@ -372,6 +372,10 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
         ),
     };
     let info = harnesses.session_info(&directory);
+    let info = SessionInfo {
+        declared_package_harnesses: harnesses.statuses().clone(),
+        ..info
+    };
     let failure = failure.or_else(|| {
         info.spawnable_agents
             .is_empty()
@@ -1286,15 +1290,10 @@ async fn build_persistent_with_registry(
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = build_orchestration(
-        config,
-        &pool,
-        core_inputs.as_ref(),
-        directory,
-        commands,
-        Harnesses::Declarations(unverified_harnesses()),
-    )
-    .with_ask_timeout_millis(timeouts.parent_millis);
+    let orchestration =
+        build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
+            .with_declared_package_harnesses(unverified_harnesses())
+            .with_ask_timeout_millis(timeouts.parent_millis);
     let upstream = Arc::new(SystemToolRouter::new(
         Arc::new(orchestration),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
@@ -1645,7 +1644,6 @@ fn build_orchestration(
     core_inputs: Option<&CoreInputs>,
     directory: Option<AgentDirectory>,
     commands: Vec<(String, LaunchCommand)>,
-    harnesses: Harnesses,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
@@ -1687,8 +1685,7 @@ fn build_orchestration(
             ))),
         },
         Arc::new(system_epoch_millis),
-    )
-    .with_harnesses(harnesses);
+    );
     // The operator standing authorization (RFC §2.3) is declared under `agent_defaults`.
     // The TTL is converted from seconds to milliseconds because the persisted deadline is
     // compared against the epoch-millisecond clock (RFC §2.4 unit rule).
@@ -2450,8 +2447,8 @@ mod preflight_tests {
         let (snapshot, unavailable) = probe_workers(&directory, probe_session).await;
         assert!(unavailable.is_empty());
         let info = snapshot.session_info(&directory);
-        assert_eq!(info.configured_harnesses.len(), 7);
-        for (key, status) in info.configured_harnesses {
+        assert_eq!(info.declared_package_harnesses.len(), 2);
+        for (key, status) in info.declared_package_harnesses {
             assert_eq!(
                 status == ReadinessStatus::Ready,
                 matches!(key.as_str(), "claude-native" | "codex-native"),
@@ -2500,8 +2497,8 @@ mod preflight_tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::new(temp.path());
         let pool = open(&config.database_path()).await.unwrap();
-        let service =
-            build_orchestration(&config, &pool, None, Some(directory), Vec::new(), snapshot);
+        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new())
+            .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
         let result = service
             .session_send(

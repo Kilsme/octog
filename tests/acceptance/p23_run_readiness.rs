@@ -41,8 +41,8 @@ fn refused(cmd: &mut Command, dir: &Path, reason: &str) -> serde_json::Value {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains("private-test-goal"));
     let info: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    let rows = &info["configured_harnesses"];
-    assert_eq!(rows.as_object().unwrap().len(), 7);
+    let rows = &info["declared_package_harnesses"];
+    assert_eq!(rows.as_object().unwrap().len(), 2);
     for key in descriptor::READINESS_KEYS {
         assert!(rows[*key].is_string());
         assert_ne!(

@@ -62,7 +62,9 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         if let Some(report) = run_preflight(&PathBuf::from(root)) {
             println!(
                 "{}",
-                serde_json::json!({"configured_harnesses": report.info.configured_harnesses})
+                serde_json::json!({
+                    "declared_package_harnesses": report.info.declared_package_harnesses
+                })
             );
             for bridge in report.unavailable {
                 eprintln!("Worker session unavailable ({bridge})");
