@@ -342,16 +342,40 @@ async fn c18_real_process_is_confirmed_gone_after_kill() {
     );
 }
 
-/// C-07: at restart the `Executing` dispatch becomes `Unknown`, a queued child of a parked
-/// parent is not replayed, and reconciliation is idempotent.
+/// C-07: the dispatch is still Executing and the child has queued its own child.
 #[tokio::test]
 async fn c07_restart_marks_dispatch_unknown_and_is_idempotent() {
     let (pool, _t) = pool().await;
-    let (_repo, op) = dispatched(&pool, 3).await;
+    let (repo, op) = dispatched(&pool, 3).await;
+    let child = TaskId::new("child");
+    let attempt: String =
+        sqlx::query_scalar("SELECT id FROM attempts WHERE task_id='child' AND ended_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    repo.create_child(CreateChildRequest {
+        lineage: SubTaskLineage {
+            task_id: TaskId::new("grandchild"),
+            parent_task_id: child.clone(),
+            parent_attempt_id: AttemptId::new(attempt),
+            ..repo.lineage(&child).await.unwrap().unwrap()
+        },
+        quota_limit: 6,
+        timestamp_millis: 3,
+    })
+    .await
+    .unwrap();
     let reconcile = SqliteStartupReconciliation::new(pool.clone());
     let first = reconcile.startup_reconciliation().await.expect("reconcile");
     assert_eq!(op_status(&pool, op.as_str()).await, "Unknown");
-    assert!(first.operations_unknown >= 1);
+    assert_eq!(first.operations_unknown, 1);
+    assert_eq!((first.tasks_suspended, first.tasks_requeued), (3, 0));
+    let suspended: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM tasks WHERE status='needs_human_check' ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(suspended, ["child", "grandchild", "parent"]);
     let second = reconcile
         .startup_reconciliation()
         .await
@@ -361,4 +385,28 @@ async fn c07_restart_marks_dispatch_unknown_and_is_idempotent() {
         second.operations_unknown, 0,
         "Unknown is never replayed or re-marked"
     );
+    assert_eq!((second.tasks_suspended, second.tasks_requeued), (0, 0));
+    let notices: Vec<(String, String)> = sqlx::query_as(
+        "SELECT parent_task_id, child_task_id FROM agent_inbox
+         WHERE kind='notice' AND consumed_at_millis IS NULL ORDER BY parent_task_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        notices,
+        [
+            ("child".to_string(), "grandchild".to_string()),
+            ("parent".to_string(), "child".to_string())
+        ]
+    );
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM task_events WHERE kind='reconciled'),
+                (SELECT COUNT(*) FROM outbox WHERE topic='task.lifecycle'),
+                (SELECT COUNT(*) FROM dispatches), (SELECT COUNT(*) FROM child_processes)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (3, 3, 1, 0));
 }

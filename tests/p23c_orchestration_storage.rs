@@ -1,7 +1,7 @@
 // Copyright (c) 2026 octog Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! P23-C orchestration storage tests (Issue #11 C-01, C-03, C-05, C-06, C-12, C-20, C-21).
+//! P23-C orchestration storage tests (Issue #11 C-01, C-03, C-05, C-06, C-07, C-12, C-20, C-21).
 //!
 //! Real SQLite, real `BEGIN IMMEDIATE` transactions, no mocks on the storage path.
 
@@ -821,23 +821,96 @@ async fn c08_live_previous_attempt_is_busy() {
     );
 }
 
-/// C-07: a parent parked at restart moves to NeedsHumanCheck and its queued child is never
-/// replayed; the parent's inbox gets one notice.
+async fn create_queued_child(pool: &SqlitePool) {
+    running_parent(pool, "parent", "att").await;
+    SqliteSubTaskRepository::new(pool.clone())
+        .create_child(CreateChildRequest {
+            lineage: lineage("child", "parent", "att", "t", "acp:pi"),
+            quota_limit: 6,
+            timestamp_millis: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(status(pool, "child").await, "queued");
+}
+
+async fn assert_child_recovery(pool: &SqlitePool, parked: bool) {
+    let reconcile = SqliteStartupReconciliation::new(pool.clone());
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    let first = reconcile.startup_reconciliation_at(500).await.unwrap();
+    assert_eq!(first.tasks_suspended, if parked { 2 } else { 1 });
+    assert_eq!(first.tasks_requeued, if parked { 0 } else { 1 });
+    assert_recovery_records(pool, &inbox, parked).await;
+    let second = reconcile.startup_reconciliation_at(600).await.unwrap();
+    assert_eq!((second.tasks_suspended, second.tasks_requeued), (0, 0));
+    assert_recovery_records(pool, &inbox, parked).await;
+}
+
+async fn assert_recovery_records(pool: &SqlitePool, inbox: &SqliteAgentInbox, parked: bool) {
+    assert_eq!(
+        status(pool, "parent").await,
+        if parked {
+            "needs_human_check"
+        } else {
+            "queued"
+        }
+    );
+    assert_eq!(status(pool, "child").await, "needs_human_check");
+    let notified: Vec<String> = sqlx::query_scalar(
+        "SELECT t.id FROM tasks t JOIN task_events e ON e.task_id=t.id
+         JOIN outbox o ON o.payload=e.payload AND o.created_at=e.created_at
+         WHERE e.kind='reconciled' AND e.created_at=500 AND t.updated_at=500
+           AND o.topic='task.lifecycle' ORDER BY t.id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(notified, ["child", "parent"]);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM task_events WHERE kind='reconciled'),
+                (SELECT COUNT(*) FROM outbox WHERE topic='task.lifecycle')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 2));
+    let unread = inbox.unread(&TaskId::new("parent")).await.unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].kind, InboxKind::Notice);
+    assert_eq!(unread[0].child_task_id.as_str(), "child");
+}
+
+/// C-07: child creation committed but the parent has not parked or dispatched it.
+#[tokio::test]
+async fn c07_restart_before_parent_parks() {
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    seed_task(&pool, "unrelated", "queued").await;
+    assert_child_recovery(&pool, false).await;
+    assert_eq!(status(&pool, "unrelated").await, "queued");
+    let reason: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.reason') FROM task_events
+         WHERE task_id='child' AND kind='reconciled'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "queued_child_at_restart");
+    let activity: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM dispatches), (SELECT COUNT(*) FROM child_processes),
+                (SELECT COUNT(*) FROM operations)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(activity, (0, 0, 0));
+}
+
 #[tokio::test]
 async fn c07_parked_parent_at_restart_is_not_replayed() {
     let (pool, _temp) = pool().await;
-    let repo = SqliteSubTaskRepository::new(pool.clone());
-    let waits = SqliteParentWaitRepository::new(pool.clone());
-    let inbox = SqliteAgentInbox::new(pool.clone());
-    running_parent(&pool, "parent", "att").await;
-    repo.create_child(CreateChildRequest {
-        lineage: lineage("child", "parent", "att", "t", "acp:pi"),
-        quota_limit: 6,
-        timestamp_millis: 1,
-    })
-    .await
-    .unwrap();
-    waits
+    create_queued_child(&pool).await;
+    SqliteParentWaitRepository::new(pool.clone())
         .park(
             ParentWait {
                 parent_task_id: TaskId::new("parent"),
@@ -848,29 +921,74 @@ async fn c07_parked_parent_at_restart_is_not_replayed() {
         )
         .await
         .unwrap();
-    assert_eq!(status(&pool, "child").await, "queued");
+    assert_child_recovery(&pool, true).await;
+}
 
-    let report = SqliteStartupReconciliation::new(pool.clone())
-        .startup_reconciliation_at(500)
+#[tokio::test]
+async fn c07_a_new_interruption_after_human_resume_has_its_own_notice() {
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    let reconcile = SqliteStartupReconciliation::new(pool.clone());
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    let parent = TaskId::new("parent");
+    reconcile.startup_reconciliation_at(500).await.unwrap();
+    let first = inbox.unread(&parent).await.unwrap();
+    assert_eq!(first.len(), 1);
+    inbox
+        .consume(&parent, std::slice::from_ref(&first[0].key), 510)
         .await
-        .expect("reconcile");
-    assert_eq!(status(&pool, "parent").await, "needs_human_check");
-    assert_eq!(status(&pool, "child").await, "needs_human_check");
-    assert_eq!(report.tasks_suspended, 2);
-    let notified: Vec<String> = sqlx::query_scalar(
-        "SELECT t.id FROM tasks t JOIN task_events e ON e.task_id=t.id
-         JOIN outbox o ON o.payload=e.payload AND o.created_at=e.created_at
-         WHERE e.kind='reconciled' AND e.created_at=500 AND t.updated_at=500
-           AND o.topic='task.lifecycle' ORDER BY t.id",
+        .unwrap();
+    SqliteTaskLedger::new(pool)
+        .commit_transition(octog::contracts::ports::TaskTransition {
+            task_id: TaskId::new("child"),
+            from: TaskStatus::NeedsHumanCheck,
+            to: TaskStatus::Queued,
+            event_kind: "human_resume".into(),
+            event_payload: "{}".into(),
+            outbox_event_id: "resume".into(),
+            outbox_topic: "task.lifecycle".into(),
+            timestamp_millis: 520,
+        })
+        .await
+        .unwrap();
+    reconcile.startup_reconciliation_at(600).await.unwrap();
+    let second = inbox.unread(&parent).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].key, first[0].key);
+}
+
+#[tokio::test]
+async fn c07_inbox_failure_rolls_back_recovery_and_allows_retry() {
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_notice AFTER INSERT ON agent_inbox
+         BEGIN SELECT RAISE(ABORT, 'injected notice failure'); END",
     )
-    .fetch_all(&pool)
+    .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(notified, ["child", "parent"]);
-    let unread = inbox.unread(&TaskId::new("parent")).await.unwrap();
-    assert_eq!(unread.len(), 1);
-    assert_eq!(unread[0].kind, InboxKind::Notice);
-    assert_eq!(unread[0].child_task_id.as_str(), "child");
+    SqliteStartupReconciliation::new(pool.clone())
+        .startup_reconciliation_at(400)
+        .await
+        .expect_err("inbox failure must abort startup");
+    assert_eq!(status(&pool, "parent").await, "running");
+    assert_eq!(status(&pool, "child").await, "queued");
+    let writes: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM task_events WHERE kind='reconciled'),
+                (SELECT COUNT(*) FROM outbox WHERE topic='task.lifecycle'),
+                (SELECT COUNT(*) FROM agent_inbox),
+                (SELECT last_seq FROM orchestration_seq WHERE parent_task_id='parent')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(writes, (0, 0, 0, 1), "only child creation took a sequence");
+    sqlx::query("DROP TRIGGER fail_notice")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_child_recovery(&pool, false).await;
 }
 
 /// C-17: the existing FSM edges are unchanged and the parked state has no human-resume edge.
