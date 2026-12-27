@@ -19,6 +19,7 @@ use crate::contracts::orchestration::{ChildWorktrees, WorktreeRecord, WorktreeRe
 use crate::contracts::ports::{
     WorktreeSnapshot, WorktreeStatePort, WorktreeStateValidator, WorktreeValidation,
 };
+use crate::kernel::json_digest::canonical_sha256;
 
 /// A controller-owned Git Worktree allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,10 +365,18 @@ impl ChildWorktrees for GitChildWorktrees {
         if let Some(record) = self.records.get(child_task_id).await? {
             return Ok(record.path);
         }
-        let branch = format!("octog/child/{}", child_task_id.as_str());
-        let worktree = self
-            .adapter
-            .create_at(child_task_id.as_str(), &branch, head)?;
+        if !child_task_id.is_valid() {
+            return Err(StorageError::Corrupt {
+                reason: "invalid child task id".to_string(),
+            });
+        }
+        // Task IDs may contain dots, differ only in case or span 255 bytes. Use one
+        // bounded component for both Git names. The leading '_' separates it from
+        // legacy Task IDs, whose recorded paths and branches still take precedence.
+        let digest = canonical_sha256(&serde_json::json!(child_task_id.as_str()));
+        let component = format!("_child-{digest}");
+        let branch = format!("octog/child/{component}");
+        let worktree = self.adapter.create_at(&component, &branch, head)?;
         self.records
             .insert(
                 child_task_id,

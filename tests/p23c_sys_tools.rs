@@ -5,15 +5,20 @@
 //!
 //! Every call goes through `Composition::tool_executor()`, the governed executor the service
 //! uses: PermissionHandler -> `operations(Executing)` -> `SystemToolRouter` -> orchestrator.
-//! Nothing here calls the orchestrator directly, so the tests prove production wiring, not
-//! library behaviour.
+//! Worktree checks pass the resulting IDs directly to the Git and SQLite adapters.
+//! They do not start a worker or a brain session.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use octog::adapters::engines::acp::descriptor;
+use octog::adapters::storage::sqlite::orchestration::SqliteWorktreeRecordStore;
+use octog::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
 use octog::bootstrap::composition_root::{ToolGovernance, build_persistent_with_governance};
 use octog::bootstrap::config::Config;
+use octog::contracts::errors::StorageError;
 use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
+use octog::contracts::orchestration::{ChildWorktrees, WorktreeRecord, WorktreeRecordStore};
 use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
 use octog::kernel::policy::NamedPolicy;
 use octog::kernel::policy_scope::ToolExecutionScope;
@@ -800,6 +805,57 @@ async fn c11_no_operator_grant_means_no_dispatch() {
     drop(agent_dir_guard);
 }
 
+fn git(repo: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    command.env_clear();
+    for key in ["PATH", "SystemRoot", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", repo.join("empty-config"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn git_adapter(dir: &Path) -> GitWorktreeAdapter {
+    let source = dir.join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+    );
+    GitWorktreeAdapter::new(source, dir.join("worktrees"))
+}
+
+fn worktrees(adapter: GitWorktreeAdapter, pool: &sqlx::SqlitePool) -> GitChildWorktrees {
+    GitChildWorktrees::new(
+        adapter,
+        Arc::new(SqliteWorktreeRecordStore::new(pool.clone())),
+        Arc::new(|| 1),
+    )
+}
+
 async fn check_child_reopen(parent_length: usize, title: &str, tool: &str) {
     let (rt, _agents) = runtime_with_agents(&[tool]).await;
     let parent = "p".repeat(parent_length);
@@ -819,13 +875,110 @@ async fn check_child_reopen(parent_length: usize, title: &str, tool: &str) {
         assert_eq!(child, format!("{parent}-{title}"));
     }
     assert_eq!(status(&rt, &child).await, TaskStatus::Queued);
+    let child = TaskId::new(child);
     let dir = rt._temp;
+    let adapter = git_adapter(dir.path());
+    let trees = worktrees(adapter.clone(), &rt.pool);
+    let path = trees
+        .ensure(&child, None)
+        .await
+        .expect("allocate child worktree");
+    assert_eq!(trees.ensure(&child, None).await.unwrap(), path);
+    let record = SqliteWorktreeRecordStore::new(rt.pool.clone())
+        .get(&child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.path, path);
+    let name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+    assert!(name.len() <= 128 && name.is_ascii());
+    assert_eq!(record.branch, format!("octog/child/{name}"));
+    assert_eq!(
+        git(Path::new(&path), &["branch", "--show-current"]),
+        record.branch
+    );
+    assert!(trees.state_of(&child).await.unwrap().clean);
+    drop(trees);
     rt.pool.close().await;
     drop(rt.tools);
     drop(rt.tasks);
-    octog::bootstrap::build_persistent(&Config::new(dir.path()))
+    let config = Config::new(dir.path());
+    octog::bootstrap::build_persistent(&config)
         .await
         .expect("reopen after creating a child");
+    let pool = octog::adapters::storage::sqlite::open(&config.database_path())
+        .await
+        .unwrap();
+    let trees = worktrees(adapter, &pool);
+    assert_eq!(trees.ensure(&child, None).await.unwrap(), path);
+    let used: i64 =
+        sqlx::query_scalar("SELECT used FROM dispatch_quota WHERE parent_attempt_id='a1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(used, 1, "worktree retries must not charge another send");
+    trees.remove(&child).await.unwrap();
+    assert!(!trees.exists(&child).await.unwrap());
+    assert!(!Path::new(&path).exists());
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn polly_and_unicode_titles_reuse_their_worktrees_after_reopen() {
+    for title in ["explore-ci-flake", "\u{4f60}\u{597d}", "simple"] {
+        check_child_reopen(6, title, tool_names::SESSION_SEND).await;
+    }
+}
+
+#[tokio::test]
+async fn legacy_worktree_is_reused_and_isolated_from_a_case_variant() {
+    let rt = runtime(&[tool_names::SESSION_SEND]).await;
+    let adapter = git_adapter(rt._temp.path());
+    let old = TaskId::new("parent-worker");
+    let new = TaskId::new("Parent-worker");
+    seed(&rt, old.as_str(), TaskStatus::Running, "old").await;
+    seed(&rt, new.as_str(), TaskStatus::Running, "new").await;
+    let legacy = adapter
+        .create(old.as_str(), "octog/child/parent-worker")
+        .unwrap();
+    let path = legacy.path.to_str().unwrap();
+    SqliteWorktreeRecordStore::new(rt.pool.clone())
+        .insert(
+            &old,
+            WorktreeRecord {
+                path: path.to_owned(),
+                branch: legacy.branch,
+            },
+            "",
+            1,
+        )
+        .await
+        .unwrap();
+
+    let trees = worktrees(adapter, &rt.pool);
+    assert_eq!(trees.ensure(&old, None).await.unwrap(), path);
+    let other = trees.ensure(&new, None).await.unwrap();
+    assert!(!other.eq_ignore_ascii_case(path));
+    trees.remove(&new).await.unwrap();
+    assert!(trees.state_of(&old).await.unwrap().clean);
+    // Git retains the branch after cleanup. Never reset it to create a new checkout.
+    assert!(trees.ensure(&new, None).await.is_err());
+    assert!(!trees.exists(&new).await.unwrap());
+    trees.remove(&old).await.unwrap();
+    assert!(!legacy.path.exists());
+}
+
+#[tokio::test]
+async fn invalid_child_id_cannot_allocate_a_worktree() {
+    let rt = runtime(&[tool_names::SESSION_SEND]).await;
+    let trees = worktrees(git_adapter(rt._temp.path()), &rt.pool);
+    for invalid in ["../other", "a__b", &"x".repeat(TaskId::MAX_BYTES + 1)] {
+        assert!(matches!(
+            trees.ensure(&TaskId::new(invalid), None).await,
+            Err(StorageError::Corrupt { .. })
+        ));
+    }
+    assert!(!rt._temp.path().join("worktrees").exists());
 }
 
 #[tokio::test]
@@ -847,6 +1000,8 @@ async fn create_with_long_parent_survives_reopen() {
 async fn distinct_titles_create_distinct_slots() {
     let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
     seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    let trees = worktrees(git_adapter(rt._temp.path()), &rt.pool);
+    let mut paths = std::collections::BTreeSet::new();
     for title in [
         "review api",
         "review-api",
@@ -863,7 +1018,10 @@ async fn distinct_titles_create_distinct_slots() {
         )
         .await;
         assert!(outcome.ok, "{title} refused: {}", outcome.output_json);
+        let child = TaskId::new(body(&outcome)["child_task_id"].as_str().unwrap());
+        paths.insert(trees.ensure(&child, None).await.unwrap());
     }
+    assert_eq!(paths.len(), 4);
     let slots: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM subtasks WHERE parent_task_id='parent'")
             .fetch_one(&rt.pool)
