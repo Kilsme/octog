@@ -2,6 +2,12 @@
 
 本项目所有重要变更都会记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.0.1] - 2026-12-27
+
+Initial tagged release. It records the current runtime through Phase 23 D-T2, including
+declarative agents and sub-session orchestration, authenticated operation review and bounded
+read-only reconciliation, the Supervisor, and the isolated-session run readiness gate.
+
 ## [Unreleased]
 
 ### Changed

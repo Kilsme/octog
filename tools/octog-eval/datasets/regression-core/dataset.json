@@ -313,7 +313,7 @@
             "status": 200,
             "body": {
               "status": "ok",
-              "version": "0.1.0",
+              "version": "0.0.1",
               "commit": "unknown",
               "boot_id": "0cf0d7a0-6f0e-4c0d-9d7a-000000000001"
             }
@@ -347,7 +347,7 @@
             "status": 200,
             "body": {
               "status": "ok",
-              "version": "0.1.0",
+              "version": "0.0.1",
               "commit": "unknown",
               "boot_id": "0cf0d7a0-6f0e-4c0d-9d7a-000000000001",
               "data_dir": "target/data"

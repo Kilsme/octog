@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "octog"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "octog-archcheck"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "regex",
  "tempfile",
@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "octog-eval"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "octog",
  "serde",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "octog-supervisor"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
