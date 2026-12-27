@@ -26,6 +26,8 @@ use tokio::sync::oneshot;
 pub enum Reply {
     /// An SSE stream, one `data:` frame per element, terminated by `[DONE]`.
     Sse(Vec<String>),
+    /// One raw SSE body, with no automatic stream terminator.
+    RawSse(String),
     /// The same stream, written in pieces of at most `bytes` bytes.
     ///
     /// A real network delivers arbitrary byte ranges, so a multi-byte character can straddle two
@@ -111,6 +113,9 @@ async fn serve(
         .unwrap_or(Reply::Status(500, "{}".to_string()));
 
     match reply {
+        Reply::RawSse(body) => {
+            write_response(&mut stream, 200, "text/event-stream", &body).await;
+        }
         Reply::Sse(frames) => {
             let payload = render_sse(&frames);
             write_response(&mut stream, 200, "text/event-stream", &payload).await;

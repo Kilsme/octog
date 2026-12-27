@@ -383,7 +383,13 @@ impl LlmSession {
             let lines = decoder
                 .finish()
                 .map_err(|reason| AgentError::Protocol { reason })?;
-            self.consume(lines, &mut calls, &mut text, &mut finish_reason, sink)?;
+            // A clean HTTP EOF can still truncate the provider turn. Flush an unterminated
+            // final line before rejecting it, and never execute a partial tool call.
+            if !self.consume(lines, &mut calls, &mut text, &mut finish_reason, sink)? {
+                return Err(AgentError::Protocol {
+                    reason: "stream ended before [DONE] or finish_reason".to_string(),
+                });
+            }
         }
 
         check_finish_reason(finish_reason.as_deref(), &text)?;
