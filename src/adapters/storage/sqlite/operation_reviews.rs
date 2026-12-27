@@ -122,6 +122,33 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
             )));
         }
 
+        // This transaction moves the Task without going through commit_transition.
+        // The review resolves only its target. Check all other attempts under the
+        // same write lock before recording a decision or releasing any resources.
+        let blocked = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1 FROM operations
+                WHERE task_id = ? AND id <> ?
+                  AND (status = 'Executing'
+                       OR (status = 'Unknown' AND (
+                           review_status = 'Unreviewed'
+                           OR (? AND review_status <> 'ConfirmedSuccess')
+                       )))
+             )",
+        )
+        .bind(task_id.as_str())
+        .bind(review.operation_id.as_str())
+        .bind(task_status == TaskStatus::Queued)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        if blocked {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(
+                "another operation prevents the requested task transition".to_string(),
+            ));
+        }
+
         let reviewed = sqlx::query(
             "UPDATE operations
              SET review_status = ?
