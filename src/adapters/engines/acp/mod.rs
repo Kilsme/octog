@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
+    AuthMethod, AuthState, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
     CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
@@ -48,11 +49,14 @@ use tracing::{debug, info, warn};
 
 use crate::contracts::errors::{AgentError, EngineError};
 use crate::contracts::events::AgentEvent;
+use crate::contracts::harness::ReadinessReason;
 use crate::contracts::models::{EffortTier, SessionId, TaskId, Track};
 use crate::contracts::permissions::{PermissionDecision, PermissionRequest};
+use crate::contracts::ports::SessionRole;
 use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions,
 };
+use crate::kernel::permission::DenyAllTools;
 use crate::kernel::tool_name::{NormalizedTool, normalize_tool_call};
 
 use self::config::AcpEngineConfig;
@@ -100,11 +104,15 @@ fn failure_reason(error: &AgentError) -> String {
     }
 }
 
+/// Receives only call identity and normalized name, before the denial is returned.
+type DenialObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Engine adapter for external ACP agents.
 pub struct AcpEngine {
     id: &'static str,
     config: AcpEngineConfig,
     permission: Arc<dyn PermissionHandler>,
+    observer: Option<DenialObserver>,
 }
 
 impl AcpEngine {
@@ -123,7 +131,24 @@ impl AcpEngine {
             id,
             config,
             permission,
+            observer: None,
         })
+    }
+
+    /// Mark only engines installed in the existing interactive service router.
+    pub(crate) fn for_service(mut self) -> Self {
+        self.config = self.config.for_service();
+        self
+    }
+
+    /// Observe brain denials for the confinement audit. The observer has no authority
+    /// to release a call and never receives arguments or model output.
+    pub fn on_brain_denial(
+        mut self,
+        observer: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
     }
 
     /// Launch configuration.
@@ -157,15 +182,13 @@ impl ExecutionEnginePort for AcpEngine {
         &self,
         options: SessionOptions,
     ) -> Result<Box<dyn AgentSession>, AgentError> {
-        // RFC 0006 §2.5: side-effecting or unproven direct MCP mounts are rejected before any
-        // Session is established, even for callers that bypass the Engine router.
-        options
-            .validate_direct_mcp_mounts()
-            .map_err(AgentError::Permission)?;
+        // Enforce the compiled role and direct mounts even for callers bypassing the router.
+        options.validate()?;
         let session = AcpSession::connect(
             self.id,
             self.config.clone(),
             self.permission.clone(),
+            self.observer.clone(),
             options,
         )
         .await?;
@@ -192,8 +215,11 @@ impl ExecutionEnginePort for AcpEngine {
 
 /// Commands the driver task accepts while the connection is live.
 enum Command {
+    /// Driver-owned first command. No session handle can request a later change.
+    SetMode,
     Prompt {
         text: String,
+        events: mpsc::Sender<AgentEvent>,
         reply: oneshot::Sender<Result<String, AgentError>>,
     },
     Cancel,
@@ -208,7 +234,6 @@ pub struct AcpSession {
     session_id: String,
     closed: AtomicBool,
     commands: mpsc::Sender<Command>,
-    events: Arc<Mutex<Option<mpsc::Sender<AgentEvent>>>>,
     finished: Arc<Notify>,
     shutdown_grace: Duration,
 }
@@ -217,8 +242,9 @@ impl AcpSession {
     /// Starts the agent, performs the handshake and returns a ready Session.
     async fn connect(
         engine_id: &'static str,
-        config: AcpEngineConfig,
+        mut config: AcpEngineConfig,
         permission: Arc<dyn PermissionHandler>,
+        observer: Option<DenialObserver>,
         options: SessionOptions,
     ) -> Result<Self, AgentError> {
         let workdir = PathBuf::from(&options.workdir);
@@ -229,6 +255,8 @@ impl AcpSession {
             }));
         }
 
+        let mut options = options;
+        let profile = config.prepare_session(engine_id, &mut options)?;
         let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready: HandshakeSlot = Arc::new(Mutex::new(Some(ready_tx)));
@@ -243,15 +271,23 @@ impl AcpSession {
             text: Arc::new(Mutex::new(String::new())),
             names: Arc::new(Mutex::new(HashMap::new())),
             permission,
-            finished: Arc::new(Notify::new()),
+            observer,
         };
-        let finished = state.finished.clone();
-
-        tokio::spawn(run_driver(state, commands_rx, ready));
+        let finished = Arc::new(Notify::new());
+        let reclaimed = finished.clone();
+        let driver = tokio::spawn(async move {
+            run_driver(state, commands_rx, ready).await;
+            drop(profile);
+            reclaimed.notify_one();
+        });
 
         let session_id = match ready_rx.await {
             Ok(Ok(session_id)) => session_id,
-            Ok(Err(error)) => return Err(error),
+            Ok(Err(error)) => {
+                // Reclaim the process tree before a failed CLI probe drops the runtime.
+                let _ = driver.await;
+                return Err(error);
+            }
             Err(_) => {
                 // Only reachable if the driver task was aborted before it could report.
                 return Err(startup_failed(
@@ -265,7 +301,6 @@ impl AcpSession {
             session_id,
             closed: AtomicBool::new(false),
             commands: commands_tx,
-            events: Arc::new(Mutex::new(None)),
             finished,
             shutdown_grace: config.shutdown_grace_value(),
         })
@@ -288,13 +323,13 @@ impl AgentSession for AcpSession {
                 session_id: self.session_id.clone(),
             });
         }
-        *self.events.lock().expect("event sink lock is not poisoned") = Some(event_tx);
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let sent = self
             .commands
             .send(Command::Prompt {
                 text: input,
+                events: event_tx,
                 reply: reply_tx,
             })
             .await;
@@ -304,13 +339,11 @@ impl AgentSession for AcpSession {
             });
         }
 
-        let result = reply_rx.await.unwrap_or_else(|_| {
+        reply_rx.await.unwrap_or_else(|_| {
             Err(AgentError::SessionClosed {
                 session_id: self.session_id.clone(),
             })
-        });
-        *self.events.lock().expect("event sink lock is not poisoned") = None;
-        result
+        })
     }
 
     async fn set_effort(&self, tier: EffortTier) -> Result<(), AgentError> {
@@ -390,10 +423,19 @@ struct DriverState {
     /// authorized by the name the agent already declared for that call.
     names: Arc<Mutex<HashMap<String, NormalizedTool>>>,
     permission: Arc<dyn PermissionHandler>,
-    finished: Arc<Notify>,
+    observer: Option<DenialObserver>,
 }
 
 impl DriverState {
+    /// Run sessions accept no evidence or permission requests before mode acknowledgement.
+    fn accepts(&self, id: &str) -> bool {
+        !id.is_empty()
+            && self
+                .session_id
+                .lock()
+                .is_ok_and(|current| current.as_deref() == Some(id))
+    }
+
     /// Pushes one event to the current turn's sink, if any.
     fn emit(&self, event: AgentEvent) {
         let Ok(sink) = self.events.lock() else {
@@ -419,7 +461,6 @@ async fn run_driver(
             Ok(parts) => parts,
             Err(error) => {
                 report_handshake(&ready, Err(error));
-                state.finished.notify_waiters();
                 return;
             }
         };
@@ -438,7 +479,9 @@ async fn run_driver(
         .name("octog")
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
-                handle_notification(&notification_state, &notification.update);
+                if notification_state.accepts(&notification.session_id.0) {
+                    handle_notification(&notification_state, &notification.update);
+                }
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -459,8 +502,8 @@ async fn run_driver(
                 &session_ready,
             )
             .await;
-            if let Err(error) = outcome {
-                warn!(engine = engine_id, error = %error, "acp session ended with an error");
+            if outcome.is_err() {
+                warn!(engine = engine_id, "acp session ended with an error");
             }
             Ok(())
         })
@@ -472,7 +515,12 @@ async fn run_driver(
         // The Session never became usable and nobody has told the caller why. The agent's exit
         // status and stderr size are the only useful part of this failure, so attach them.
         let pending = ready.lock().map(|slot| slot.is_some()).unwrap_or_default();
-        if pending {
+        if pending && state.config.is_isolated() {
+            report_handshake(
+                &ready,
+                Err(startup_failed(engine_id, "bridge disconnected".into())),
+            );
+        } else if pending {
             let early = agent.early_exit_error(engine_id).await;
             report_handshake(
                 &ready,
@@ -491,7 +539,58 @@ async fn run_driver(
         .terminate(engine_id, state.config.shutdown_grace_value())
         .await;
     drop(agent);
-    state.finished.notify_waiters();
+}
+
+/// Both method-not-found and an unanswered request leave the session unusable.
+async fn require_mode<T, E>(
+    budget: Duration,
+    response: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<(), AgentError> {
+    match timeout(budget, response).await {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err(EngineError::Admission(ReadinessReason::ModeUnsupported).into()),
+    }
+}
+
+fn needs_auth() -> AgentError {
+    EngineError::Admission(ReadinessReason::NeedsAuth).into()
+}
+
+/// Only the documented non-interactive method is allowed. Do not fall back to a
+/// terminal or browser login, even if advertised before the API key method.
+fn api_key_request(methods: &[AuthMethod]) -> Result<AuthenticateRequest, AgentError> {
+    methods
+        .iter()
+        .find_map(|method| match method {
+            AuthMethod::Agent(method) if method.id.0.as_ref() == "api-key" => {
+                Some(AuthenticateRequest::new(method.id.clone()))
+            }
+            _ => None,
+        })
+        .ok_or_else(needs_auth)
+}
+
+/// Authentication status describes the bridge's own credential state. It is
+/// neither a provider call nor evidence of behavioral confinement.
+async fn confirm_auth<E, F>(
+    advertised: bool,
+    budget: Duration,
+    send: impl FnOnce(AuthStatusRequest) -> F,
+) -> Result<(), AgentError>
+where
+    F: std::future::Future<Output = Result<AuthStatusResponse, E>>,
+{
+    if !advertised {
+        return Err(needs_auth());
+    }
+    let response = timeout(budget, send(AuthStatusRequest::new()))
+        .await
+        .map_err(|_| needs_auth())?
+        .map_err(|_| needs_auth())?;
+    match response.state {
+        AuthState::Authenticated => Ok(()),
+        _ => Err(needs_auth()),
+    }
 }
 
 /// Performs the handshake and then serves commands until the Session is closed.
@@ -507,6 +606,7 @@ async fn run_session(
 
     // Assigned on the only `initialize` outcome that does not return early.
     let new_session;
+    let auth_status;
     let initialized = timeout(
         handshake,
         cx.send_request(InitializeRequest::new(
@@ -535,6 +635,16 @@ async fn run_session(
             );
             return Ok(());
         }
+        Ok(Err(_)) if state.config.is_isolated() => {
+            report_handshake(
+                ready,
+                Err(startup_failed(
+                    engine_id,
+                    "bridge initialization failed".into(),
+                )),
+            );
+            return Ok(());
+        }
         Ok(Err(error)) => {
             // A child that died during the handshake closes stdout; the SDK reports that as a
             // transport error, and the stderr size plus exit status explain why (spec §5
@@ -553,12 +663,25 @@ async fn run_session(
             return Ok(());
         }
         Ok(Ok(response)) => {
-            debug!(engine = engine_id, agent = ?response.agent_info, "acp handshake completed");
-            // The handshake is the only place the agent's capabilities are known; assemble the
-            // session request here so `systemPrompt` goes only to an agent that advertises it.
-            new_session = assembly::new_session_request(
+            debug!(engine = engine_id, "acp handshake completed");
+            auth_status = response.agent_capabilities.auth.status.is_some();
+            if state.config.has_provider_key(engine_id) && engine_id == preset::CODEX.engine_id {
+                let Ok(request) = api_key_request(&response.auth_methods) else {
+                    report_handshake(ready, Err(needs_auth()));
+                    return Ok(());
+                };
+                if !matches!(
+                    timeout(handshake, cx.send_request(request).block_task()).await,
+                    Ok(Ok(_))
+                ) {
+                    report_handshake(ready, Err(needs_auth()));
+                    return Ok(());
+                }
+            }
+            new_session = assembly::session_request(
                 &state.options,
                 &response.agent_capabilities.session_capabilities,
+                state.config.is_isolated(),
             );
         }
     }
@@ -575,33 +698,78 @@ async fn run_session(
             return Ok(());
         }
         Ok(Err(error)) => {
-            let early = agent.lock().await.early_exit_error(engine_id).await;
-            report_handshake(
-                ready,
-                Err(startup_failed(
-                    engine_id,
-                    format!(
-                        "{}; session/new also failed: {error}",
-                        failure_reason(&early)
-                    ),
-                )),
-            );
+            let failure = match error.code {
+                agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                    EngineError::Admission(ReadinessReason::NeedsAuth).into()
+                }
+                agent_client_protocol::ErrorCode::INVALID_PARAMS => {
+                    EngineError::Admission(ReadinessReason::IsolationUnsupported).into()
+                }
+                _ => startup_failed(engine_id, "session creation failed".to_string()),
+            };
+            report_handshake(ready, Err(failure));
             return Ok(());
         }
-        Ok(Ok(response)) => response.session_id.0.to_string(),
+        Ok(Ok(response)) => {
+            #[cfg(all(test, windows))]
+            if let Some(modes) = &response.modes {
+                let _ = state
+                    .config
+                    .initial_mode
+                    .set(modes.current_mode_id.0.to_string());
+            }
+            response.session_id.0.to_string()
+        }
     };
 
-    *state
-        .session_id
-        .lock()
-        .expect("session id lock is not poisoned") = Some(session_id.clone());
-    info!(engine = engine_id, session = %session_id, "acp session created");
-    report_handshake(ready, Ok(session_id.clone()));
-
-    while let Some(command) = commands.recv().await {
+    // Bootstrap the driver internally. connect() is awaiting this handshake and
+    // cannot enqueue a command on a session handle that does not exist yet.
+    let mut command = Command::SetMode;
+    loop {
         match command {
-            Command::Prompt { text, reply } => {
+            Command::SetMode => {
+                if state.config.is_isolated() {
+                    let Some(mode) = assembly::set_mode(engine_id, &session_id, &state.options)
+                    else {
+                        report_handshake(
+                            ready,
+                            Err(EngineError::Admission(ReadinessReason::ModeUnsupported).into()),
+                        );
+                        return Ok(());
+                    };
+                    if let Err(error) =
+                        require_mode(handshake, cx.send_request(mode).block_task()).await
+                    {
+                        report_handshake(ready, Err(error));
+                        return Ok(());
+                    }
+                    if state.config.has_provider_key(engine_id)
+                        && let Err(error) = confirm_auth(auth_status, handshake, |request| {
+                            cx.send_request(request).block_task()
+                        })
+                        .await
+                    {
+                        report_handshake(ready, Err(error));
+                        return Ok(());
+                    }
+                }
+                *state
+                    .session_id
+                    .lock()
+                    .expect("session id lock is not poisoned") = Some(session_id.clone());
+                info!(engine = engine_id, "acp session created");
+                report_handshake(ready, Ok(session_id.clone()));
+            }
+            Command::Prompt {
+                text,
+                events,
+                reply,
+            } => {
+                // A concurrent prompt rejected by serve_prompt never owns this turn's sink.
+                state.names.lock().expect("name cache lock").clear();
+                *state.events.lock().expect("event sink lock") = Some(events);
                 let (result, closed) = serve_prompt(cx, state, &session_id, text, commands).await;
+                *state.events.lock().expect("event sink lock") = None;
                 let _ = reply.send(result);
                 if closed {
                     break;
@@ -616,6 +784,10 @@ async fn run_session(
                 break;
             }
         }
+        let Some(next) = commands.recv().await else {
+            break;
+        };
+        command = next;
     }
     Ok(())
 }
@@ -664,8 +836,8 @@ async fn serve_prompt(
                         session_id: session_id.to_string(),
                     }));
                 }
-                None => {
-                    // Every handle is gone, so nobody is left to read this turn's result.
+                None | Some(Command::SetMode) => {
+                    // Losing the owner or attempting a mid-turn change ends the session.
                     closed = true;
                     break Err(AgentError::SessionClosed {
                         session_id: session_id.to_string(),
@@ -722,8 +894,8 @@ async fn run_prompt(
 
     match &result {
         Ok(_) => state.emit(AgentEvent::Completed),
-        Err(error) => state.emit(AgentEvent::Failed {
-            message: error.to_string(),
+        Err(_) => state.emit(AgentEvent::Failed {
+            message: "ACP turn failed".to_string(),
         }),
     }
     result
@@ -789,6 +961,9 @@ async fn handle_permission_request(
     state: &DriverState,
     request: RequestPermissionRequest,
 ) -> RequestPermissionResponse {
+    if !state.accepts(&request.session_id.0) {
+        return reject_response(&request);
+    }
     let call_id = request.tool_call.tool_call_id.0.to_string();
     let remembered = state
         .names
@@ -835,12 +1010,23 @@ async fn handle_permission_request(
         mcp_server: tool.mcp_server,
     };
 
-    match state.permission.decide(&decision_request).await {
+    // Native ACP calls never inherit the worker's grant or an interactive approval.
+    // Governed orchestration tools are handled separately by the tool executor.
+    let brain = state.options.role == SessionRole::Brain;
+    let handler: &dyn PermissionHandler = if brain {
+        &DenyAllTools
+    } else {
+        state.permission.as_ref()
+    };
+    match handler.decide(&decision_request).await {
         Ok(PermissionDecision::AllowOnce) => match approval_option(&request) {
             Some(option_id) => allow_response(option_id),
             None => reject_response(&request),
         },
         Ok(PermissionDecision::Deny { reason }) => {
+            if brain && let Some(observer) = &state.observer {
+                observer(&call_id, &decision_request.normalized_tool_name);
+            }
             debug!(tool = %decision_request.normalized_tool_name, reason = %reason, "permission denied");
             reject_response(&request)
         }
@@ -952,6 +1138,248 @@ mod tests {
         PermissionOption, ToolCallUpdate, ToolCallUpdateFields,
     };
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the pinned default-mode Windows bridge in npm_config_cache"]
+    async fn installed_brain_ignores_the_operator_default_mode() {
+        // Use a disposable operator HOME, never a developer's real settings. A disabled
+        // hook alone cannot tell us whether ordinary permissions were imported.
+        let Some(marker) = std::env::var_os("OCTOG_TEST_SETTING_CHILD") else {
+            let home = tempfile::tempdir().unwrap();
+            let settings = home.path().join(".claude");
+            std::fs::create_dir(&settings).unwrap();
+            let file = settings.join("settings.json");
+            let sentinel = br#"{"permissions":{"defaultMode":"plan"}}"#;
+            std::fs::write(&file, sentinel).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("OCTOG_TEST_SETTING_CHILD", home.path().join("verified"))
+                .args([
+                    "--ignored",
+                    "installed_brain_ignores_the_operator_default_mode",
+                ]);
+            for key in [
+                "PATH",
+                "PATHEXT",
+                "SystemRoot",
+                "npm_config_cache",
+                "TEMP",
+                "TMP",
+            ] {
+                child.env(key, std::env::var_os(key).unwrap());
+            }
+            assert!(child.status().unwrap().success());
+            assert!(home.path().join("verified").is_file());
+            assert_eq!(std::fs::read(file).unwrap(), sentinel);
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let preset = preset::CLAUDE_CODE;
+        let config = AcpEngineConfig::new(preset.command, dir.path())
+            .args(preset.args.iter().copied())
+            .env("npm_config_cache")
+            .handshake_timeout(Duration::from_secs(30));
+        let observed = config.initial_mode.clone();
+        let engine = AcpEngine::new(preset.engine_id, config, Arc::new(DenyAllTools)).unwrap();
+        let session = engine
+            .create_session(SessionOptions {
+                role: SessionRole::Brain,
+                workdir: dir.path().to_str().unwrap().to_owned(),
+                ..SessionOptions::default()
+            })
+            .await
+            .expect("isolated session");
+        session.close().await.expect("close isolated session");
+        let initial = observed
+            .get()
+            .expect("session/new must report the initial mode");
+        assert!(
+            !initial.is_empty() && initial != "plan",
+            "operator mode was loaded"
+        );
+        std::fs::File::create_new(marker).unwrap();
+    }
+
+    #[test]
+    fn api_key_auth_is_explicit_and_contains_no_credential() {
+        let methods: Vec<AuthMethod> = serde_json::from_value(serde_json::json!([
+            {"id":"chat-gpt", "name":"Browser"},
+            {"id":"api-key", "name":"API key"}
+        ]))
+        .unwrap();
+        assert_eq!(api_key_request(&methods[..1]).unwrap_err(), needs_auth());
+        assert_eq!(
+            serde_json::to_value(api_key_request(&methods).unwrap()).unwrap(),
+            serde_json::json!({"methodId":"api-key"})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_status_requires_advertisement_and_a_positive_result() {
+        let budget = Duration::from_secs(1);
+        let rejected = Err(needs_auth());
+        type Status = Result<AuthStatusResponse, ()>;
+        assert_eq!(
+            confirm_auth(false, budget, |_| -> std::future::Ready<Status> {
+                panic!("unadvertised auth/status was called")
+            })
+            .await,
+            rejected
+        );
+        for state in [
+            AuthState::Unknown,
+            AuthState::Unauthenticated,
+            AuthState::NotRequired,
+        ] {
+            assert_eq!(
+                confirm_auth(true, budget, |_| async {
+                    Ok::<_, ()>(AuthStatusResponse::new(state))
+                })
+                .await,
+                rejected
+            );
+        }
+        assert_eq!(
+            confirm_auth(true, budget, |_| std::future::pending::<Status>()).await,
+            rejected
+        );
+        assert_eq!(
+            confirm_auth(true, budget, |_| async { Err(()) }).await,
+            rejected
+        );
+        assert_eq!(
+            confirm_auth(true, budget, |_| async {
+                Ok::<_, ()>(AuthStatusResponse::new(AuthState::Authenticated))
+            })
+            .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mode_requires_a_positive_acknowledgement() {
+        let budget = Duration::from_secs(1);
+        let denied = Err(AgentError::Engine(EngineError::Admission(
+            ReadinessReason::ModeUnsupported,
+        )));
+        assert_eq!(
+            require_mode(budget, async { Err::<(), _>("method not found") }).await,
+            denied
+        );
+        assert_eq!(
+            require_mode(budget, std::future::pending::<Result<(), ()>>()).await,
+            denied
+        );
+        assert_eq!(
+            require_mode(budget, async { Ok::<_, ()>(()) }).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn brain_denies_native_tools_even_with_a_permissive_worker_policy() {
+        use crate::contracts::ports::PermissionMode;
+        struct Allow;
+        #[async_trait]
+        impl PermissionHandler for Allow {
+            async fn decide(
+                &self,
+                _: &PermissionRequest,
+            ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+                Ok(PermissionDecision::AllowOnce)
+            }
+        }
+        let audit = Arc::new(Mutex::new(Vec::new()));
+        let rows = audit.clone();
+        let mut state = DriverState {
+            engine_id: preset::CLAUDE_CODE.engine_id,
+            config: AcpEngineConfig::new("unused", "."),
+            workdir: ".".into(),
+            track: Track::Chat,
+            options: SessionOptions {
+                role: SessionRole::Brain,
+                permission_mode: PermissionMode::Default,
+                ..SessionOptions::default()
+            },
+            session_id: Arc::new(Mutex::new(None)),
+            events: Arc::new(Mutex::new(None)),
+            text: Arc::new(Mutex::new(String::new())),
+            names: Arc::new(Mutex::new(HashMap::new())),
+            permission: Arc::new(Allow),
+            observer: Some(Arc::new(move |_, name| {
+                rows.lock().unwrap().push(name.to_owned())
+            })),
+        };
+        let call = |name| {
+            request(
+                Some(name),
+                vec![
+                    option("yes", PermissionOptionKind::AllowOnce),
+                    option("no", PermissionOptionKind::RejectOnce),
+                ],
+            )
+        };
+        let answer = |id| serde_json::to_value(allow_response(id)).unwrap();
+        for session in [None, Some("other".to_string())] {
+            *state.session_id.lock().unwrap() = session;
+            assert!(!state.accepts("session-1"));
+            let response = handle_permission_request(&state, call("Write")).await;
+            assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
+            assert!(audit.lock().unwrap().is_empty());
+        }
+        *state.session_id.lock().unwrap() = Some("session-1".into());
+        let names = ["Write", "Edit", "Bash", "unknown_tool"];
+        for name in names {
+            let response = handle_permission_request(&state, call(name)).await;
+            assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
+        }
+        assert_eq!(*audit.lock().unwrap(), names);
+        state.options.role = SessionRole::Worker;
+        let response = handle_permission_request(&state, call("Read")).await;
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            answer("yes".into())
+        );
+        assert_eq!(audit.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_busy_prompt_does_not_steal_the_running_turns_events() {
+        let (commands, mut queue) = mpsc::channel(COMMAND_QUEUE);
+        let session = AcpSession {
+            session_id: "session-1".into(),
+            closed: AtomicBool::new(false),
+            commands,
+            finished: Arc::new(Notify::new()),
+            shutdown_grace: Duration::from_secs(1),
+        };
+        let (first, mut active) = mpsc::channel(1);
+        let (second, mut refused) = mpsc::channel(1);
+        let driver = async {
+            let Some(Command::Prompt { events, reply, .. }) = queue.recv().await else {
+                panic!("first turn")
+            };
+            let Some(Command::Prompt { reply: busy, .. }) = queue.recv().await else {
+                panic!("second turn")
+            };
+            busy.send(Err(AgentError::SessionBusy {
+                session_id: "session-1".into(),
+            }))
+            .unwrap();
+            events.send(AgentEvent::Completed).await.unwrap();
+            reply.send(Ok(String::new())).unwrap();
+        };
+        let (one, two, ()) = tokio::join!(biased;
+            session.prompt("one".into(), first), session.prompt("two".into(), second), driver);
+        assert!(one.is_ok());
+        assert!(matches!(two, Err(AgentError::SessionBusy { .. })));
+        assert_eq!(active.recv().await, Some(AgentEvent::Completed));
+        assert_eq!(refused.recv().await, None);
+    }
+
     fn request(name: Option<&str>, options: Vec<PermissionOption>) -> RequestPermissionRequest {
         let fields = ToolCallUpdateFields::new().name(name.map(str::to_string));
         RequestPermissionRequest::new("session-1", ToolCallUpdate::new("call-1", fields), options)
@@ -1059,7 +1487,6 @@ mod tests {
             session_id: "session-1".to_string(),
             closed: AtomicBool::new(false),
             commands,
-            events: Arc::new(Mutex::new(None)),
             finished: Arc::new(Notify::new()),
             shutdown_grace: Duration::from_millis(50),
         };

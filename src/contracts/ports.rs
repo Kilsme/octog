@@ -64,6 +64,26 @@ pub struct DirectMcpServer {
     pub access: DirectMcpAccess,
 }
 
+/// Authority of a declarative agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    /// Native tools are denied at the permission boundary.
+    Brain,
+    /// Governed worker with the assigned workspace.
+    Worker,
+}
+
+/// Closed set of permission modes admitted by RFC 0006 §2.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Explicit approval mode on the default-mode bridge.
+    Default,
+    /// Restrict the session to read-only operations.
+    ReadOnly,
+    /// Restrict writes to the worker workspace.
+    WorkspaceWrite,
+}
+
 /// Parameters for creating a Session.
 ///
 /// Phase 0 keeps this to the minimum set. Phase 1 adds fields according to what the official
@@ -71,6 +91,10 @@ pub struct DirectMcpServer {
 /// structs are never forwarded through the contract layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOptions {
+    /// Assigned by the agent compiler. A bridge cannot change the role.
+    pub role: SessionRole,
+    /// The required permission mode must be acknowledged before admission.
+    pub permission_mode: PermissionMode,
     /// Track the Session belongs to.
     pub track: Track,
     /// Working directory (root path visible to the task).
@@ -122,6 +146,19 @@ impl SystemPromptMode {
 }
 
 impl SessionOptions {
+    /// Validate the compiled declaration before spawning and again at the ACP boundary.
+    pub fn validate(&self) -> Result<(), AgentError> {
+        if self.role == SessionRole::Brain && self.permission_mode == PermissionMode::WorkspaceWrite
+        {
+            return Err(super::errors::EngineError::Admission(
+                super::harness::ReadinessReason::ModeUnsupported,
+            )
+            .into());
+        }
+        self.validate_direct_mcp_mounts()
+            .map_err(AgentError::Permission)
+    }
+
     /// Rejects every direct MCP mount that is not statically declared read-only and local.
     ///
     /// Fail-closed: `SideEffecting` and `Unproven` servers are rejected at wiring time, before an
@@ -156,6 +193,10 @@ impl SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            // The default task engine uses explicit approval. A brain is always assigned
+            // explicitly at compilation, independently of the engine's aliases.
+            role: SessionRole::Worker,
+            permission_mode: PermissionMode::Default,
             track: Track::Chat,
             workdir: ".".to_string(),
             effort: EffortTier::Low,

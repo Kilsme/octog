@@ -11,12 +11,13 @@
 //! wakes the parked parent; a partial completion and a child `NeedsHumanCheck` only deliver
 //! to the inbox. A wake is coalesced by `(parent_task_id, parent_attempt_id)`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use crate::contracts::errors::{StorageError, ToolError};
+use crate::contracts::harness::{ReadinessReason, ReadinessStatus};
 use crate::contracts::models::OperationId;
 use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
@@ -57,6 +58,8 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     waits: Arc<W>,
     tasks: Arc<T>,
     agents: Arc<dyn AgentResolver>,
+    harnesses: Option<Harnesses>,
+    declared_package_harnesses: BTreeMap<String, ReadinessStatus>,
     stops: Arc<dyn ProcessStopEvidence>,
     auth: Arc<dyn StandingAuthorizationStore>,
     /// Worktree allocation of child Tasks; `None` keeps every child without a worktree.
@@ -110,6 +113,7 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             agents,
             stops,
             auth,
+            harnesses: None,
             operator_grant: None,
             worktrees,
             launcher,
@@ -117,7 +121,32 @@ impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T> {
             clock,
             quota_limit: DEFAULT_DISPATCH_QUOTA,
             ask_timeout_millis: DEFAULT_ASK_TIMEOUT_MILLIS,
+            declared_package_harnesses: BTreeMap::new(),
         }
+    }
+
+    /// Install the same admission snapshot for discovery, queueing and launch. Tests use
+    /// this to inject a completed run snapshot; production declaration checks do not.
+    #[cfg(test)]
+    pub(crate) fn with_harnesses(mut self, harnesses: Harnesses) -> Self {
+        self.harnesses = Some(harnesses);
+        self
+    }
+
+    /// Reports declaration-time package checks without granting run admission.
+    pub fn with_declared_package_harnesses(
+        mut self,
+        harnesses: BTreeMap<String, ReadinessStatus>,
+    ) -> Self {
+        self.declared_package_harnesses = harnesses;
+        self
+    }
+
+    fn check_dispatch(&self, key: &str, launching: bool) -> Result<(), StorageError> {
+        if let Some(harnesses) = &self.harnesses {
+            harnesses.check(key, launching)?;
+        }
+        Ok(())
     }
 
     /// Binds the operator standing authorization every Attempt receives on its first dispatch.
@@ -208,13 +237,101 @@ pub struct TaskAddress {
     pub task_id: String,
 }
 
+/// The existing service can queue declarations without starting a run. Only a run
+/// snapshot may admit a launch, and a failed probe also prevents queueing for that run.
+#[derive(Debug, Clone)]
+pub(crate) enum Harnesses {
+    Declarations(BTreeMap<String, ReadinessStatus>),
+    Run(BTreeMap<String, ReadinessStatus>),
+}
+
+impl Harnesses {
+    pub(crate) fn statuses(&self) -> &BTreeMap<String, ReadinessStatus> {
+        match self {
+            Self::Declarations(rows) | Self::Run(rows) => rows,
+        }
+    }
+
+    fn check(&self, key: &str, launching: bool) -> Result<(), StorageError> {
+        if !launching && matches!(self, Self::Declarations(_)) {
+            return Ok(());
+        }
+        match self.statuses().get(key) {
+            Some(ReadinessStatus::Ready) if matches!(self, Self::Run(_)) => Ok(()),
+            status => {
+                let reason = match status {
+                    Some(ReadinessStatus::NotReady(reason)) => reason.as_str(),
+                    None => ReadinessReason::BinaryMissing.as_str(),
+                    Some(ReadinessStatus::Ready) => "no run admission",
+                };
+                Err(StorageError::PreconditionFailed {
+                    reason: format!("harness unavailable: {reason}"),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn session_info(&self, resolver: &dyn AgentResolver) -> SessionInfo {
+        let agents = resolver.list();
+        let declaration_only = matches!(self, Self::Declarations(_));
+        SessionInfo {
+            spawnable_agents: agents
+                .iter()
+                .filter(|agent| self.check(&agent.executor.config.harness, false).is_ok())
+                .map(|agent| agent.name.clone())
+                .collect(),
+            configured_harnesses: if declaration_only {
+                BTreeMap::new()
+            } else {
+                self.statuses().clone()
+            },
+            declared_package_harnesses: if declaration_only {
+                self.statuses().clone()
+            } else {
+                BTreeMap::new()
+            },
+            agent_harnesses: agents
+                .into_iter()
+                .map(|agent| AgentHarness {
+                    harness: agent.executor.config.harness,
+                    agent: agent.name,
+                })
+                .collect(),
+            root_may_spawn: resolver.root_may_spawn(),
+        }
+    }
+}
+
+#[test]
+fn run_dispatch_uses_worker_readiness_independently_of_the_brain() {
+    let rows = BTreeMap::from([
+        ("brain-candidate".into(), ReadinessStatus::Ready),
+        (
+            "worker".into(),
+            ReadinessStatus::NotReady(ReadinessReason::ModeUnsupported),
+        ),
+    ]);
+    let run = Harnesses::Run(rows.clone());
+    for launching in [false, true] {
+        assert!(run.check("brain-candidate", launching).is_ok());
+        assert!(run.check("worker", launching).is_err());
+        assert!(run.check("other", launching).is_err());
+    }
+    assert!(Harnesses::Declarations(rows).check("worker", true).is_err());
+}
+
 /// Result of `sys_session_get_info`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionInfo {
     /// Declared agents that may be spawned, ordered by name.
     pub spawnable_agents: Vec<String>,
+    /// Compatibility key to true or an admission failure category.
+    pub configured_harnesses: BTreeMap<String, ReadinessStatus>,
+    /// Built-in ACP packages whose pinned cache and launcher have been checked without a
+    /// session handshake. Authentication and admission require a real run probe.
+    pub declared_package_harnesses: BTreeMap<String, ReadinessStatus>,
     /// Harness id of every declared agent (agent, harness), ordered by agent.
-    pub configured_harnesses: Vec<AgentHarness>,
+    pub agent_harnesses: Vec<AgentHarness>,
     /// Whether the caller's root agent declares `spawn: true`, i.e. may call
     /// `sys_session_create`.
     pub root_may_spawn: bool,
@@ -407,6 +524,7 @@ where
             .ok_or(SendRefusal::UnknownAgent {
                 agent: request.agent.clone(),
             })?;
+        self.check_dispatch(&agent.executor.config.harness, false)?;
         let title = request.title.trim().to_string();
         if title.is_empty() {
             return Err(crate::contracts::errors::StorageError::PreconditionFailed {
@@ -472,6 +590,7 @@ where
             .ok_or(ToolRefusal::UnknownAgent {
                 agent: request.agent.clone(),
             })?;
+        self.check_dispatch(&agent.executor.config.harness, false)?;
         let title = request.title.trim().to_string();
         if title.is_empty() {
             return Err(crate::contracts::errors::StorageError::PreconditionFailed {
@@ -524,20 +643,13 @@ where
 
     /// The readiness report (RFC §1.4 `sys_session_get_info`).
     pub fn session_get_info(&self) -> SessionInfo {
-        let agents = self.agents.list();
-        SessionInfo {
-            // Every declared peer may be started; `spawn` on a peer is always false because
-            // the field is root-only.
-            spawnable_agents: agents.iter().map(|agent| agent.name.clone()).collect(),
-            configured_harnesses: agents
-                .into_iter()
-                .map(|agent| AgentHarness {
-                    harness: agent.executor.config.harness,
-                    agent: agent.name,
-                })
-                .collect(),
-            root_may_spawn: self.agents.root_may_spawn(),
-        }
+        let mut info = self
+            .harnesses
+            .as_ref()
+            .unwrap_or(&Harnesses::Declarations(BTreeMap::new()))
+            .session_info(self.agents.as_ref());
+        info.declared_package_harnesses = self.declared_package_harnesses.clone();
+        info
     }
 
     /// Reads the event history of one descendant Task (RFC §1.5 `sys_session_get_history`).
@@ -815,6 +927,7 @@ where
             .ok_or(ToolRefusal::UnknownAgent {
                 agent: lineage.agent.clone(),
             })?;
+        self.check_dispatch(&agent.executor.config.harness, true)?;
         let command = launcher.command_of(&agent.executor.config.harness).ok_or(
             ToolRefusal::UnknownAgent {
                 agent: agent.executor.config.harness.clone(),

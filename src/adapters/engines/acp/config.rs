@@ -14,7 +14,102 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use super::preset::{self, AcpPreset};
 use crate::contracts::errors::{AgentError, EngineError};
+use crate::contracts::harness::ReadinessReason;
+use crate::contracts::ports::{PermissionMode, SessionOptions, SessionRole};
+
+impl AcpPreset {
+    /// Provider bindings follow the resolved engine, never the role or an untrusted alias.
+    /// The two test-machine variables are the only opt-in credentials for declarative runs.
+    pub(crate) fn run_key(&self) -> Option<(&'static str, &'static str)> {
+        match self.engine_id {
+            id if id == preset::CLAUDE_CODE.engine_id => {
+                Some(("ANTHROPIC_API_KEY", "OCTOG_TEST_BRAIN_API_KEY"))
+            }
+            id if id == preset::CODEX.engine_id => {
+                Some(("OPENAI_API_KEY", "OCTOG_TEST_WORKER_API_KEY"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Least-privileged mode for a startup probe. No probe needs workspace writes.
+    pub(crate) fn probe_mode(&self) -> PermissionMode {
+        if self.engine_id == preset::CODEX.engine_id {
+            PermissionMode::ReadOnly
+        } else {
+            PermissionMode::Default
+        }
+    }
+
+    /// A mode is meaningful only for its pinned bridge. Never fall back on rejection.
+    pub(super) fn mode_id(&self, mode: PermissionMode) -> Option<&'static str> {
+        match mode {
+            PermissionMode::Default if self.engine_id == preset::CLAUDE_CODE.engine_id => {
+                Some("default")
+            }
+            PermissionMode::ReadOnly if self.engine_id == preset::CODEX.engine_id => {
+                Some("read-only")
+            }
+            PermissionMode::WorkspaceWrite if self.engine_id == preset::CODEX.engine_id => {
+                Some("workspace-write")
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn session_metadata(
+    mode: PermissionMode,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    (mode == PermissionMode::Default).then(|| {
+        serde_json::Map::from_iter([(
+            "claudeCode".to_owned(),
+            serde_json::json!({"options": {
+                "settingSources": [],
+                "settings": {"disableAllHooks": true},
+                "allowDangerouslySkipPermissions": false
+            }}),
+        )])
+    })
+}
+
+fn isolation_error() -> AgentError {
+    EngineError::Admission(ReadinessReason::IsolationUnsupported).into()
+}
+
+/// A fresh, exclusive directory, never a previously configured user profile.
+pub(crate) struct RunDirectory(PathBuf);
+
+impl RunDirectory {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn create() -> Result<Self, AgentError> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| isolation_error())?;
+        let path =
+            std::env::temp_dir().join(format!("octog-run-{:032x}", u128::from_le_bytes(nonce)));
+        if !path.is_absolute() {
+            return Err(isolation_error());
+        }
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+        builder.create(&path).map_err(|_| isolation_error())?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            tracing::warn!("failed to clean up isolated session directory");
+        }
+    }
+}
 
 /// Environment variables copied from the host when present (spec §5 item 3).
 ///
@@ -35,11 +130,17 @@ const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 /// One ACP agent's launch and timing configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpEngineConfig {
+    // The isolation test observes session/new before set_mode can overwrite a user setting.
+    #[cfg(all(test, windows))]
+    pub(super) initial_mode: std::sync::Arc<std::sync::OnceLock<String>>,
     command: String,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     data_dir: PathBuf,
     profile_dir: Option<PathBuf>,
+    isolated: bool,
+    service: bool,
+    service_cache: Option<PathBuf>,
     handshake_timeout: Duration,
     shutdown_grace: Duration,
     prompt_timeout: Duration,
@@ -50,11 +151,16 @@ impl AcpEngineConfig {
     /// Builds a configuration for `command`, with profiles under `data_dir`.
     pub fn new(command: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
+            #[cfg(all(test, windows))]
+            initial_mode: Default::default(),
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
             data_dir: data_dir.into(),
             profile_dir: None,
+            isolated: false,
+            service: false,
+            service_cache: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             prompt_timeout: DEFAULT_PROMPT_TIMEOUT,
@@ -202,6 +308,97 @@ impl AcpEngineConfig {
         Ok(())
     }
 
+    /// The service router selects a concrete engine after its caller created the
+    /// default options. Only this trusted construction path may bind that default.
+    pub(super) fn for_service(mut self) -> Self {
+        self.service = true;
+        self
+    }
+
+    pub(super) fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    /// Credentials never enter protocol messages. Only the isolated child receives the value.
+    pub(super) fn has_provider_key(&self, engine: &str) -> bool {
+        self.isolated
+            && preset::PRESETS
+                .iter()
+                .find(|preset| preset.engine_id == engine)
+                .and_then(AcpPreset::run_key)
+                .is_some_and(|(target, _)| self.env.contains_key(target))
+    }
+
+    /// Bind safe defaults after routing. The generic transport has no declarative
+    /// role mapping and cannot host a brain or a worker with an explicit sandbox.
+    pub(super) fn prepare_session(
+        &mut self,
+        engine: &str,
+        options: &mut SessionOptions,
+    ) -> Result<Option<RunDirectory>, AgentError> {
+        let unsupported = || EngineError::Admission(ReadinessReason::ModeUnsupported);
+        let Some(preset) = preset::PRESETS.iter().find(|p| p.engine_id == engine) else {
+            if options.role != SessionRole::Worker
+                || options.permission_mode != PermissionMode::Default
+            {
+                return Err(unsupported().into());
+            }
+            return Ok(None);
+        };
+        if self.service && options.role == SessionRole::Worker {
+            if options.permission_mode == PermissionMode::Default {
+                options.permission_mode = preset.probe_mode();
+            }
+            // Reuse the package cache only, never the credentials or settings of a
+            // persistent profile. An explicitly configured cache takes precedence.
+            let home = self.profile_home(engine_id_suffix(engine));
+            self.service_cache = Some(
+                std::env::var_os("npm_config_cache")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .unwrap_or_else(|| {
+                        if cfg!(windows) {
+                            home.join("AppData").join("Local").join("npm-cache")
+                        } else {
+                            home.join(".npm")
+                        }
+                    }),
+            );
+        }
+        preset
+            .mode_id(options.permission_mode)
+            .ok_or_else(unsupported)?;
+        self.isolate(engine).map(Some)
+    }
+
+    /// A run session never reuses a profile. Keep the guard until the process tree exits.
+    pub(super) fn isolate(&mut self, engine: &str) -> Result<RunDirectory, AgentError> {
+        // Restrict the destination names too: env_as otherwise overrides HOME, hooks or
+        // bridge settings after env_clear (including case variants on Windows).
+        if self.env.keys().any(|key| match key.as_str() {
+            "npm_config_cache" => false,
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_BASE_URL" => {
+                engine != super::preset::CLAUDE_CODE.engine_id
+            }
+            "OPENAI_API_KEY" | "OPENAI_BASE_URL" => engine != super::preset::CODEX.engine_id,
+            _ => true,
+        }) {
+            return Err(isolation_error());
+        }
+        let dir = RunDirectory::create()?;
+        prepare_profile(&dir.0).map_err(|_| isolation_error())?;
+        if engine == super::preset::CODEX.engine_id {
+            let home = dir.0.join("bridge");
+            std::fs::create_dir(&home).map_err(|_| isolation_error())?;
+            // Permission mode is set over ACP, never in the file.
+            std::fs::write(home.join("config.toml"), b"# Isolated octog session\n")
+                .map_err(|_| isolation_error())?;
+        }
+        self.profile_dir = Some(dir.0.clone());
+        self.isolated = true;
+        Ok(dir)
+    }
+
     /// Builds the child command with a cleared environment and the explicit allowlist.
     ///
     /// `workdir` becomes the child's current directory and is also what the agent reports as the
@@ -265,6 +462,22 @@ impl AcpEngineConfig {
             command.env("TMP", profile.join("tmp"));
         }
 
+        if self.isolated {
+            // Only use the explicitly pre-warmed cache. Never install a missing bridge.
+            command.env("npm_config_offline", "true");
+            command.env("npm_config_ignore_scripts", "true");
+            command.env("npm_config_logs_max", "0");
+            if let Some(cache) = &self.service_cache {
+                command.env("npm_config_cache", cache);
+            }
+            if engine_id == super::preset::CODEX.engine_id {
+                command.env("CODEX_HOME", profile.join("bridge"));
+            }
+            #[cfg(windows)]
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", root);
+            }
+        }
         for (child_name, host_name) in &self.env {
             let value = std::env::var_os(host_name).ok_or_else(|| {
                 AgentError::Engine(EngineError::StartupFailed {
@@ -469,6 +682,95 @@ mod tests {
 
     /// A command that exists on every supported host, so resolution is not what is under test.
     const SHELL: &str = if cfg!(windows) { "cmd" } else { "sh" };
+
+    #[test]
+    fn runs_never_inherit_settings_or_share_bridge_homes() {
+        let id = super::super::preset::CODEX.engine_id;
+        let dir = tempfile::tempdir().unwrap();
+        let config = AcpEngineConfig::new(SHELL, dir.path()).profile_dir(dir.path());
+        for key in ["Home", "Codex_Home", "USERPROFILE", "NODE_OPTIONS"] {
+            assert!(matches!(
+                config.clone().env_as(key, "PATH").isolate(id),
+                Err(AgentError::Engine(EngineError::Admission(
+                    ReadinessReason::IsolationUnsupported
+                )))
+            ));
+        }
+        let mut first = config.clone();
+        let guard = first.isolate(id).unwrap();
+        let (command, profile) = first.build_command(id, dir.path()).unwrap();
+        let home = env_of(&command, "CODEX_HOME").unwrap();
+        assert_eq!(home, guard.0.join("bridge"));
+        assert_eq!(env_of(&command, "HOME"), Some(guard.0.clone()));
+        assert_eq!(env_of(&command, "npm_config_offline"), Some("true".into()));
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.toml"))
+                .unwrap()
+                .trim(),
+            "# Isolated octog session"
+        );
+        let second = config.clone().isolate(id).unwrap();
+        assert_ne!(profile, second.0);
+        drop(guard);
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn routed_defaults_preserve_isolation_and_only_reuse_the_package_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        for preset in preset::PRESETS {
+            let mut config = AcpEngineConfig::new(SHELL, dir.path()).for_service();
+            let mut options = SessionOptions::default();
+            let guard = config
+                .prepare_session(preset.engine_id, &mut options)
+                .unwrap()
+                .unwrap();
+            assert_eq!(options.permission_mode, preset.probe_mode());
+            assert!(preset.mode_id(options.permission_mode).is_some());
+            let (command, profile) = config.build_command(preset.engine_id, dir.path()).unwrap();
+            assert_eq!(guard.path(), profile);
+            let cache = env_of(&command, "npm_config_cache").unwrap();
+            assert!(!cache.starts_with(profile));
+            assert_eq!(env_of(&command, "npm_config_offline"), Some("true".into()));
+        }
+    }
+
+    #[test]
+    fn service_defaults_cannot_change_brain_options_or_admit_unknown_bridges() {
+        let config = AcpEngineConfig::new(SHELL, ".");
+        let mut brain = SessionOptions {
+            role: SessionRole::Brain,
+            ..SessionOptions::default()
+        };
+        assert!(
+            config
+                .clone()
+                .for_service()
+                .prepare_session(preset::CODEX.engine_id, &mut brain)
+                .is_err()
+        );
+        assert_eq!(brain.permission_mode, PermissionMode::Default);
+        assert!(
+            config
+                .clone()
+                .prepare_session("acp:other", &mut brain)
+                .is_err()
+        );
+        let mut ordinary = SessionOptions::default();
+        assert!(
+            config
+                .clone()
+                .prepare_session("acp:other", &mut ordinary)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            config
+                .clone()
+                .prepare_session(preset::CODEX.engine_id, &mut ordinary)
+                .is_err()
+        );
+    }
 
     fn build(dir: &Path) -> (Command, PathBuf) {
         AcpEngineConfig::new(SHELL, dir)

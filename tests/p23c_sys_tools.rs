@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use octog::adapters::engines::acp::descriptor;
 use octog::bootstrap::composition_root::{ToolGovernance, build_persistent_with_governance};
 use octog::bootstrap::config::Config;
 use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
@@ -526,7 +527,16 @@ async fn c05_get_info_reports_declared_agents_and_harnesses() {
     .await;
     let value = body(&outcome);
     assert_eq!(value["spawnable_agents"], serde_json::json!(["worker"]));
-    assert_eq!(value["configured_harnesses"][0]["harness"], "codex-native");
+    assert_eq!(value["agent_harnesses"][0]["agent"], "worker");
+    assert_eq!(value["agent_harnesses"][0]["harness"], "codex-native");
+    let rows = value["declared_package_harnesses"].as_object().unwrap();
+    assert_eq!(rows.len(), 2);
+    for &key in descriptor::READINESS_KEYS {
+        assert!(matches!(
+            rows[key].as_str(),
+            Some("binary-missing" | "needs-auth" | "version-too-low")
+        ));
+    }
 }
 
 /// `sys_session_get_history` returns the real event history of a descendant.
