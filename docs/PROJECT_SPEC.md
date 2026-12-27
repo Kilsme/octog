@@ -977,8 +977,8 @@ NeedsHumanCheck
 | WaitingChildren | Queued | Phase 23：子 Task 失败，或子 Task 完成且全部后代已终态；同批次合并为一次唤醒（RFC 0006） |
 | WaitingChildren | Cancelled | Phase 23：用户取消，且取消已向全部非终态后代传播 |
 | WaitingChildren | NeedsHumanCheck | Phase 23：等待超时、后代状态对账异常或取消无法完成 |
-| NeedsHumanCheck | Queued | 人工决定恢复，且重新校验通过 |
-| NeedsHumanCheck | Cancelled | 人工决定取消 |
+| NeedsHumanCheck | Queued | 人工决定恢复且重新校验通过，或 §12.4 的核验事务确认成功 |
+| NeedsHumanCheck | Cancelled | 人工决定取消，或 §12.4 的核验事务确认失败 |
 
 所有非法状态转换必须由 `domain/task_fsm.rs` 拒绝。
 
@@ -990,7 +990,9 @@ NeedsHumanCheck
 `WaitingChildren → Completed` 直接边：父 Task 完成（要求全部后代终态）发生在被唤醒的新 Attempt 内，走既有的
 `Running → Completed`。
 
-`NeedsHumanCheck` 表示运行时无法证明可以安全自动继续，属于等待人工介入的挂起检查态，不是 Task 终态。Scheduler 不得自动重新入队；只有人工作出显式决策，并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。人工也可以显式决定取消并转入 `Cancelled`。
+`NeedsHumanCheck` 是挂起检查态。Scheduler 不得自行重新入队。除 §12.4（RFC 0000）的只读核验外，
+只有人工作出显式决策并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。
+人工也可以显式决定取消并转入 `Cancelled`。任何路径都不得从挂起态直接继续执行原操作。
 
 ### 8.3 终态、人工挂起态与资源清理
 
@@ -1000,7 +1002,7 @@ NeedsHumanCheck
 - `Failed`
 - `Cancelled`
 
-`NeedsHumanCheck` 不是终态，而是停止自动执行并等待人工决策的挂起态。
+`NeedsHumanCheck` 是非终态。Task 停止自动执行，等待人工决策或 §12.4 限定的只读核验。
 
 Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 
@@ -1008,7 +1010,7 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - 释放所有资源锁。
 - 停止继续发起副作用操作。
 - 持久化状态、原因、相关 Operation/Approval 上下文及人工处理所需信息。
-- 等待审批或人工明确决定重新规划/恢复或取消。
+- 等待审批或人工明确决定重新规划、恢复或取消。仅对 `NeedsHumanCheck` 适用 §12.4 的例外。
 - 恢复时必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
 
 ### 8.4 Task / Attempt / Session / Operation 的生命周期分离
@@ -1569,6 +1571,11 @@ ManuallyClosed
 结论为 `ConfirmedFailure`；人工放弃续跑时结论为 `ManuallyClosed`。核验结论不得自动改写
 Operation 的执行事实，只作为人工决策依据。
 
+由 [RFC 0000](rfcs/0000-operation-review-and-reconciliation.md) 引入的 §12.4 是本节人工核验要求的限定例外。
+符合条件的系统核验同样受下述 Task 收口护栏约束。只有已提交的核验记录才解除该笔 `Unreviewed` 阻断。
+`operations.status` 仍为 `Unknown`，不改写 `completed_at`。系统只能提交 `ConfirmedSuccess` 或
+`ConfirmedFailure`，不得代为 `ManuallyClosed`，也不得重放原副作用。
+
 表结构：
 
 ```sql
@@ -1620,6 +1627,23 @@ Phase 8 Task 收口规则：
 5. 该护栏在持久化 `commit_transition` 边界统一执行，优先于合法 FSM 边；`TaskStateMachine::transition` 只判断状态边，账本护栏必须在同一数据库事务内检查未收口 Operation。存在未收口 Operation 时，唯一允许的新状态是 `NeedsHumanCheck`，或保持当前非终态。
 6. 人工核验必须持久化核验结论、核验时间和依据，并记录审计事件；依据可以是只读外部状态查询、幂等结果查询或人工提交的凭证，不得凭推测改写结果。
 7. 人工取消 Task 前必须先持久化人工关闭决定；相关 `Unknown` Operation 不得自动改写为成功，仍保持 `Unknown` 并标记为人工关闭。
+
+#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0000](rfcs/0000-operation-review-and-reconciliation.md) 引入）
+
+`POST /api/operations/{operation_id}/review` 只处理有 Task 归属的单笔 Operation。
+可信宿主逐请求认证、授权并注入与目标绑定的脱敏身份。缺少有效授权时，在解析正文和访问存储前
+统一返回 `401`。独立服务默认不提供认证器。客户端不得指定审查者、Task、核验 ID 或时间。
+
+正文仅含 `outcome`、`evidence_type` 和 `evidence_ref`。宿主通过内部只读查询取得目标归属，
+已授权请求查无目标时返回 `404`。宿主核实证据摘要或受控引用与目标及结论的绑定，拒绝证据正文、
+凭据和敏感路径。只将核实过的引用原样交给 `OperationReviewHostService::submit`。
+
+`OperationReviewRepository::submit` 是唯一写入口。仅当目标仍为 `Unknown` 且 `Unreviewed`、
+所属 Task 仍为 `NeedsHumanCheck` 且同一 Task 没有其他 `Executing` 或未核验的 `Unknown` 时，
+才允许在同一 `BEGIN IMMEDIATE` 事务内写入核验、更新 `review_status`、迁移 Task、写入审计与
+Outbox 并清理资源。三种结论均保留原始 `Unknown`。重新入队要求该 Task 所有 `Unknown` 的核验
+结论均为 `ConfirmedSuccess`。满足条件的确认成功进入 `Queued`，确认失败或人工关闭
+进入 `Cancelled`，不得自动重放。提交成功返回 `204`，状态冲突返回 `409` 且不产生部分写入。
 
 ### 11.5 外部工具调用的持久化顺序
 
@@ -1833,6 +1857,21 @@ Pending 能够证明外部调用尚未派发，依赖以下实现不变量：
 - 撤销所有无法确认归属或生命周期的旧 Task Token。
 - 对未完成 Outbox 继续至少一次投递。
 - 对账过程必须幂等，多次启动执行结果应一致。
+
+### 12.4 启动后的只读核验（由 [RFC 0000](rfcs/0000-operation-review-and-reconciliation.md) 引入）
+
+§12.1～§12.3 的持久化对账先独立提交。服务每次启动最多运行一轮只读核验。候选必须是 Task 唯一的
+未决操作，状态为 `Unknown + Unreviewed`，Task 仅因此处于 `NeedsHumanCheck`。允许其他已确定
+完成的操作，须在提交事务内重验原始外部关联、归属和唯一挂起原因，排除其他 `Executing`、`Unknown` 或未决操作、妨碍安全重新入队的历史
+核验及其他挂起原因。工具须通过 `ToolGovernance` 显式绑定可信只读核验器，且原操作具备可证明的
+外部关联。默认无绑定。
+
+每轮最多选取 32 笔、并发最多 4 笔，每笔至多查一次且限时 2 秒，整轮限时 10 秒。外查不持有数据库事务。
+仅当健康、完整且具备最终性的查询能唯一证明原操作成功，或能权威证明该操作从未生效时，才允许通过
+`OperationReviewRepository::submit` 提交 `ReadOnlyExternalQuery` 证据、受控引用和脱敏系统身份。
+核验、审计、Outbox、Task 转移和资源清理必须由同一事务保护。成功回到 `Queued` 等待正常调度校验，
+确认未生效转入 `Cancelled`。无法保证事务护栏、空列表、查询失败、覆盖不全或证据存疑时不提交，
+保留人工路径。已提交的核验不得重复，也不得据此自动恢复后续进度不明的 Task。
 
 ## 13. Context 与 Memory（Phase 5）
 
