@@ -16,6 +16,7 @@ use crate::contracts::models::{
 };
 use crate::contracts::operation_review::{ReviewTarget, ReviewTargetLookup};
 use crate::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
+use crate::contracts::reconciliation::Candidate;
 use crate::domain::task_fsm::is_allowed;
 
 use super::{begin_immediate, busy_as_conflict};
@@ -37,11 +38,18 @@ async fn next_event_seq(
     .map_err(busy_as_conflict)
 }
 
-/// SQLite Operation review repository: one atomic human-review closure transaction.
+/// SQLite Operation review repository: one atomic review and closure transaction.
 #[derive(Clone)]
 pub struct SqliteOperationReviewRepository {
     pool: SqlitePool,
-    target: Option<ReviewTarget>,
+    guard: ReviewGuard,
+}
+
+#[derive(Clone)]
+enum ReviewGuard {
+    TrustedCaller,
+    Human(ReviewTarget),
+    Automatic(Candidate, std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
 }
 
 impl std::fmt::Debug for SqliteOperationReviewRepository {
@@ -54,14 +62,29 @@ impl std::fmt::Debug for SqliteOperationReviewRepository {
 impl SqliteOperationReviewRepository {
     /// Builds the adapter over an already-migrated pool.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool, target: None }
+        Self {
+            pool,
+            guard: ReviewGuard::TrustedCaller,
+        }
     }
 
     /// Pin this submission to the operation whose evidence the host checked.
     pub(crate) fn for_target(&self, target: ReviewTarget) -> Self {
         Self {
             pool: self.pool.clone(),
-            target: Some(target),
+            guard: ReviewGuard::Human(target),
+        }
+    }
+
+    /// Bind a system review to the startup snapshot. This cannot be selected by HTTP input.
+    pub(crate) fn for_candidate(
+        &self,
+        candidate: Candidate,
+        binding_is_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            guard: ReviewGuard::Automatic(candidate, std::sync::Arc::new(binding_is_current)),
         }
     }
 }
@@ -128,13 +151,26 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
 
         // Evidence validation may have awaited the host. Recheck the exact binding
         // under the write lock so a stale voucher cannot settle a different call.
-        if self.target.as_ref().is_some_and(|target| {
-            target.operation_id != review.operation_id
-                || target.task_id != review.task_id
-                || target.attempt_id.as_str() != attempt_id
-                || target.tool_name != tool
-                || target.args_hash != args_hash
-        }) {
+        let bound = match &self.guard {
+            ReviewGuard::TrustedCaller => true,
+            ReviewGuard::Human(target) => {
+                target.operation_id == review.operation_id
+                    && target.task_id == review.task_id
+                    && target.attempt_id.as_str() == attempt_id
+                    && target.tool_name == tool
+                    && target.args_hash == args_hash
+            }
+            ReviewGuard::Automatic(candidate, binding_is_current) => candidate.operation_id
+                == review.operation_id
+                && candidate.task_id == review.task_id
+                && review.outcome != OperationReviewOutcome::ManuallyClosed
+                && review.evidence_type
+                    == crate::contracts::models::OperationReviewEvidenceType::ReadOnlyExternalQuery
+                && review.reviewer.starts_with("system:")
+                && super::reconciliation::still_eligible(&mut tx, candidate).await?
+                && binding_is_current(),
+        };
+        if !bound {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(rejected("review target changed".into()));
         }
