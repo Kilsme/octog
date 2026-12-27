@@ -5,19 +5,22 @@
 
 use std::sync::Arc;
 
+use octog::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
 use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
 #[cfg(target_os = "linux")]
 use octog::adapters::storage::sqlite::orchestration::LocalProcessProbe;
 use octog::adapters::storage::sqlite::orchestration::{
-    SqliteProcessStopEvidence, SqliteSubTaskRepository,
+    SqliteParentWaitRepository, SqliteProcessStopEvidence, SqliteSubTaskRepository,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
-use octog::contracts::models::{AttemptId, OperationId, TaskId};
+use octog::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId};
 use octog::contracts::orchestration::{
-    CreateChildRequest, DispatchRecord, FencedWrite, ProcessEvidence, ProcessStopEvidence, Purpose,
-    StopVerdict, SubTaskLineage, SubTaskRepository,
+    CreateChildRequest, DispatchRecord, FencedWrite, ParentWait, ParentWaitRepository, ParkOutcome,
+    ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict, SubTaskLineage, SubTaskRepository,
 };
-use octog::contracts::ports::{OperationOutcome, StartupReconciliation};
+use octog::contracts::ports::{
+    ApprovalRecord, ApprovalRepository, OperationOutcome, StartupReconciliation,
+};
 
 async fn pool() -> (sqlx::SqlitePool, tempfile::TempDir) {
     let temp = tempfile::TempDir::new().expect("temp dir");
@@ -342,22 +345,36 @@ async fn c18_real_process_is_confirmed_gone_after_kill() {
     );
 }
 
-/// C-07: the dispatch is still Executing and the child has queued its own child.
+async fn child_attempt(pool: &sqlx::SqlitePool) -> AttemptId {
+    let attempt: String =
+        sqlx::query_scalar("SELECT id FROM attempts WHERE task_id='child' AND ended_at IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    AttemptId::new(attempt)
+}
+
 #[tokio::test]
 async fn c07_restart_marks_dispatch_unknown_and_is_idempotent() {
+    assert_nested_recovery(false).await;
+}
+
+#[tokio::test]
+async fn c07_restart_notifies_both_parents_when_the_child_has_parked() {
+    assert_nested_recovery(true).await;
+}
+
+/// The dispatch is still Executing and the child has queued its own child.
+async fn assert_nested_recovery(park_child: bool) {
     let (pool, _t) = pool().await;
     let (repo, op) = dispatched(&pool, 3).await;
     let child = TaskId::new("child");
-    let attempt: String =
-        sqlx::query_scalar("SELECT id FROM attempts WHERE task_id='child' AND ended_at IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let attempt = child_attempt(&pool).await;
     repo.create_child(CreateChildRequest {
         lineage: SubTaskLineage {
             task_id: TaskId::new("grandchild"),
             parent_task_id: child.clone(),
-            parent_attempt_id: AttemptId::new(attempt),
+            parent_attempt_id: attempt.clone(),
             ..repo.lineage(&child).await.unwrap().unwrap()
         },
         quota_limit: 6,
@@ -365,6 +382,20 @@ async fn c07_restart_marks_dispatch_unknown_and_is_idempotent() {
     })
     .await
     .unwrap();
+    if park_child {
+        let parked = SqliteParentWaitRepository::new(pool.clone())
+            .park(
+                ParentWait {
+                    parent_task_id: child,
+                    parent_attempt_id: attempt,
+                    deadline_millis: 10_000,
+                },
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(parked, ParkOutcome::Parked);
+    }
     let reconcile = SqliteStartupReconciliation::new(pool.clone());
     let first = reconcile.startup_reconciliation().await.expect("reconcile");
     assert_eq!(op_status(&pool, op.as_str()).await, "Unknown");
@@ -409,4 +440,82 @@ async fn c07_restart_marks_dispatch_unknown_and_is_idempotent() {
     .await
     .unwrap();
     assert_eq!(counts, (3, 3, 1, 0));
+}
+
+fn child_approval(id: &str, attempt_id: AttemptId) -> ApprovalRecord {
+    ApprovalRecord {
+        approval_id: ApprovalId::new(id),
+        task_id: TaskId::new("child"),
+        attempt_id,
+        status: "requested".into(),
+        worktree_head: "head".into(),
+        snapshot_hash: "snapshot".into(),
+        created_at_millis: 3,
+        deadline_at_millis: Some(10_000),
+    }
+}
+
+#[tokio::test]
+async fn c07_open_approval_cannot_resume_an_uncertain_dispatch() {
+    let (pool, _t) = pool().await;
+    let (_, op) = dispatched(&pool, 1).await;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    // Another open request cannot make the interrupted attempt safe to resume.
+    approvals
+        .create(child_approval("older", AttemptId::new("c-att")))
+        .await
+        .unwrap();
+    approvals
+        .enter_waiting(
+            child_approval("ask", child_attempt(&pool).await),
+            Vec::new(),
+            3,
+        )
+        .await
+        .unwrap();
+    let reconcile = SqliteStartupReconciliation::new(pool.clone());
+    for now in [500, 600] {
+        let report = reconcile.startup_reconciliation_at(now).await.unwrap();
+        assert_eq!(op_status(&pool, op.as_str()).await, "Unknown");
+        let state: (String, i64) = sqlx::query_as(
+            "SELECT status, (SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent'
+             AND child_task_id='child' AND kind='notice') FROM tasks WHERE id='child'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, ("needs_human_check".into(), 1));
+        assert_eq!(report.tasks_suspended, if now == 500 { 2 } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn c07_a_past_dispatch_does_not_cut_short_another_attempts_approval() {
+    let (pool, _t) = pool().await;
+    let (repo, op) = dispatched(&pool, 1).await;
+    assert_eq!(
+        repo.complete_dispatch(&op, 1, OperationOutcome::Unknown, 3)
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+    seed_attempt(&pool, "child", "new", false).await;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    let request = child_approval("ask", AttemptId::new("new"));
+    approvals
+        .enter_waiting(request.clone(), Vec::new(), 4)
+        .await
+        .unwrap();
+    SqliteStartupReconciliation::new(pool.clone())
+        .startup_reconciliation_at(500)
+        .await
+        .unwrap();
+    assert_eq!(approvals.get(&request.approval_id).await.unwrap(), request);
+    let state: (String, i64) = sqlx::query_as(
+        "SELECT status, (SELECT COUNT(*) FROM agent_inbox) FROM tasks WHERE id='child'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("waiting_approval".into(), 0));
 }

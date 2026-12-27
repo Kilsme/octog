@@ -1131,6 +1131,30 @@ async fn reconcile_task(
     Ok(event_id)
 }
 
+// AgentInbox accepts caller-supplied keys, including those of already consumed messages.
+// BEGIN IMMEDIATE keeps a free key reserved until the notice and recovery commit together.
+async fn recovery_notice_key(
+    tx: &mut sqlx::SqliteConnection,
+    parent: &str,
+    event_id: &str,
+) -> Result<String, StorageError> {
+    let mut key = event_id.to_owned();
+    let mut suffix = 0_u64;
+    while sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE parent_task_id = ? AND key = ?)",
+    )
+    .bind(parent)
+    .bind(&key)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_row)?
+    {
+        suffix += 1;
+        key = format!("{event_id}:{suffix}");
+    }
+    Ok(key)
+}
+
 /// SQLite startup reconciliation (spec §12). One idempotent pass, `BEGIN IMMEDIATE`.
 #[derive(Debug, Clone)]
 pub struct SqliteStartupReconciliation {
@@ -1177,8 +1201,18 @@ impl SqliteStartupReconciliation {
         let mut tasks_suspended = 0;
         for (id, status, parent_id) in tasks {
             let task_id = TaskId::new(id);
+            // reserve_dispatch records the operation on the parent and opens
+            // attempt-<operation_id> on the child. An unfinished dispatch takes
+            // precedence over any approval; a closed attempt cannot block a new one.
             let uncertain = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? AND status IN ('Executing', 'Unknown'))",
+                "SELECT EXISTS(
+                     SELECT 1 FROM operations WHERE task_id = ?1 AND status IN ('Executing', 'Unknown')
+                 ) OR EXISTS(
+                     SELECT 1 FROM dispatches d
+                     JOIN operations o ON o.id = d.operation_id
+                     JOIN attempts a ON a.id = 'attempt-' || d.operation_id AND a.task_id = d.child_task_id
+                     WHERE d.child_task_id = ?1 AND o.status = 'Unknown' AND a.ended_at IS NULL
+                 )",
             )
             .bind(task_id.as_str())
             .fetch_one(&mut *tx)
@@ -1228,9 +1262,12 @@ impl SqliteStartupReconciliation {
             } else {
                 tasks_suspended += 1;
             }
-            let (Some(parent), "queued" | "running") = (parent_id, status.as_str()) else {
+            // A dispatched child can itself be parked on an approval or on grandchildren.
+            // Every child suspended by this pass notifies its own immediate parent.
+            let Some(parent) = parent_id else {
                 continue;
             };
+            let notice_key = recovery_notice_key(&mut tx, &parent, &event_id).await?;
             let seq = sqlx::query_scalar::<_, i64>(
                 "INSERT INTO orchestration_seq (parent_task_id, last_seq) VALUES (?, 1)
                  ON CONFLICT(parent_task_id) DO UPDATE SET last_seq = last_seq + 1
@@ -1246,7 +1283,7 @@ impl SqliteStartupReconciliation {
                  VALUES (?, ?, ?, 'notice', ?, ?)",
             )
             .bind(parent.as_str())
-            .bind(event_id)
+            .bind(notice_key)
             .bind(task_id.as_str())
             .bind(seq)
             .bind(now)

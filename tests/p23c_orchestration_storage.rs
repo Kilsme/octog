@@ -958,6 +958,41 @@ async fn c07_a_new_interruption_after_human_resume_has_its_own_notice() {
 }
 
 #[tokio::test]
+async fn c07_preexisting_inbox_keys_cannot_block_or_hide_a_recovery_notice() {
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    seed_task(&pool, "other", "completed").await;
+    let parent = TaskId::new("parent");
+    let inbox = SqliteAgentInbox::new(pool.clone());
+    let key = "task-reconciled-child-1";
+    for existing in [key.to_string(), format!("{key}:1")] {
+        inbox
+            .deliver(InboxDelivery {
+                parent_task_id: parent.clone(),
+                key: existing,
+                child_task_id: TaskId::new("other"),
+                kind: InboxKind::Completed,
+                timestamp_millis: 2,
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(inbox.consume(&parent, &[key.into()], 3).await.unwrap(), 1);
+    let reconcile = SqliteStartupReconciliation::new(pool.clone());
+    for now in [500, 600] {
+        reconcile.startup_reconciliation_at(now).await.unwrap();
+        assert_eq!(status(&pool, "child").await, "needs_human_check");
+        let unread = inbox.unread(&parent).await.unwrap();
+        assert_eq!(unread.len(), 2);
+        assert_eq!(unread[0].child_task_id.as_str(), "other");
+        assert_eq!(unread[0].kind, InboxKind::Completed);
+        assert_eq!(unread[1].child_task_id.as_str(), "child");
+        assert_eq!(unread[1].kind, InboxKind::Notice);
+        assert_eq!(unread[1].seq, unread[0].seq + 1);
+    }
+}
+
+#[tokio::test]
 async fn c07_inbox_failure_rolls_back_recovery_and_allows_retry() {
     let (pool, _temp) = pool().await;
     create_queued_child(&pool).await;
