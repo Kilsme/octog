@@ -78,6 +78,12 @@ Boundaries that must be stated accurately:
 - **Operation review** requires a trusted host policy injected through `build_persistent_with_review_host`.
   Verify default denial before rollout. The binary provides no login, session or CSRF protection.
   Withdraw the policy to stop new HTTP reviews. Preserve committed audit records.
+- **Automatic review** is disabled by default. A trusted host must register a read-only reader
+  with `ToolGovernance::with_verifier` and bind an exact tool name using `with_verifier_binding`.
+  A local idempotency key alone never permits a lookup. Use `ServiceLifecycle::serve` to run
+  the startup pass. It checks at most 32 operations with up to 4 concurrent lookups, 2 seconds
+  per lookup and 10 seconds total. Remove bindings to disable future passes. Removing the HTTP
+  policy alone has no effect on these bindings. Only scripted readers have been tested.
 - **Retention routes fail closed**: the main service has no authenticator, and authorization is
   fixed at `Unauthorized` when wired. These routes are reachable (not 404), but every protected
   request returns a uniform `401 {"error":"unauthorized"}` and is rejected before parsing bodies,

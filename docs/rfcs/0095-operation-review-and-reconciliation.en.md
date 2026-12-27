@@ -16,13 +16,14 @@ A missing result leaves two questions. Did the external action take effect, and 
 safely resume? The accompanying fix to the existing review transaction checks other operations
 on the same Task before it records a decision. It does not resolve multiple open operations.
 
-This RFC proposes two future capabilities. Part A lets an authorized operator submit evidence
-through a trusted host. Part B permits a bounded read-only check when a tool can prove the
-original external request and its outcome. Neither capability is implemented in this PR.
+Part A lets an authorized operator submit evidence through a trusted host. Part B permits a
+bounded read-only check when a tool can prove the original external request and its outcome.
+Both capabilities are wired into the persistent service. The binary supplies neither an
+authenticator nor any verifier bindings.
 
-Each part uses the acceptance IDs of its own issue. Merge this RFC and approve the revised
-criteria for each issue before implementing that part. Part B also requires the merged Part A
-implementation and a separately reviewed and delivered transactional check described in B.3.
+The two parts retain separate acceptance IDs. This PR stages the HTTP entry, transactional
+checks and bounded pass in that order. Tests use a trusted host fixture and scripted readers.
+External identity providers and real platform lookups require separate verification.
 
 ## A. Authenticated review through a trusted host
 
@@ -38,9 +39,9 @@ Review this part together with the [specification](../PROJECT_SPEC.md) §11.4.1.
 ### Motivation
 
 A process can exit after an external action succeeds but before the result is recorded.
-Startup recovery marks the Operation `Unknown` and suspends its Task for review. The existing
-`OperationReviewHostService` has no HTTP caller. The existing trusted-host routes receive only
-an authorization decision and cannot identify a reviewer.
+Startup recovery marks the Operation `Unknown` and suspends its Task for review. Before this
+change `OperationReviewHostService` had no HTTP caller. The retention authorization decision
+alone cannot identify an operation reviewer.
 [octog/octog#88](https://github.com/octog/octog/issues/88) requires traceable decisions backed
 by evidence and forbids replay of the original operation.
 
@@ -131,11 +132,11 @@ The review table, events and Outbox may carry the sanitized identity and verifie
 Keep references, evidence bodies, credentials and underlying error details out of logs and
 error responses. To revoke HTTP review access, stop injecting host grants. Keep committed facts intact.
 
-#### Proposed acceptance and prerequisites
+#### Acceptance
 
-Revise and reapprove the contract for [octog/octog#89](https://github.com/octog/octog/issues/89)
-using the following matrix. Use temporary SQLite and the real composition entry. Record each
-result, command and executed test count at the final commit.
+Use the following matrix for [octog/octog#89](https://github.com/octog/octog/issues/89).
+Run through the real composition entry with temporary SQLite. Record the command,
+result and executed test count for each case at the final commit.
 
 | Rows | Observable results |
 | --- | --- |
@@ -171,11 +172,9 @@ follows the trusted-host retention orchestration routes.
 
 ### Unresolved questions
 
-Before merge confirm that host injection satisfies A-12 and that default denial in the
-standalone service meets the delivery boundary. Before implementation revise the execution
-state expectations in A-01 and A-02, approve internal lookup and its file scope and confirm
-the cross-operation transaction guard is in place. Direct operator authentication in the
-standalone binary would require a separate design and approval.
+A-12 requires host authentication for each operation. The standalone service denies access.
+Direct operator authentication in the standalone binary would require a separate design
+and approval.
 
 ### Future possibilities
 
@@ -191,10 +190,8 @@ Tracking issue [octog/octog#90](https://github.com/octog/octog/issues/90)
 This proposal adds one bounded pass of read-only checks after startup for
 [octog/octog#88](https://github.com/octog/octog/issues/88). The system may submit a review
 only when external evidence proves the outcome. All other cases stay with the operator.
-The first implementation would use scripted adapters only. Implementation requires the
-merged implementation PR for [octog/octog#89](https://github.com/octog/octog/issues/89),
-approval and merge of this RFC, and an approved tracking issue with matching acceptance
-criteria. This document describes a proposal awaiting review.
+The first implementation uses scripted readers only. As in Part A, it goes through the
+existing host service and the same review transaction.
 
 ### Motivation and example
 
@@ -278,12 +275,17 @@ A candidate snapshot confers no authority to submit. The accompanying fix checks
 It cannot prove why the Task is suspended. Unlike Part A, automatic submission must exclude
 even another `Unknown` with a successful review.
 
-Before Part B can ship, a separate change must establish and recheck ownership, the original
-external binding, review status, the sole unresolved operation and the sole reason for suspension
-inside the transaction. Durable evidence must distinguish an isolated interruption from
-concurrent orchestration or approval blockers. Keep the Task suspended if proof is unavailable.
-Review and deliver these checks and any new persisted fields separately. Part B must reuse
-the guarded `submit` without further changes to it, the FSM, Scheduler or ledger rules.
+During recovery of a running Task, before approval cleanup, record `sole_operation_digest`
+in its `reconciled` event only for an eligible single operation. The digest binds its ID, Task,
+Attempt, tool, argument digest, original key and creation time. Exclude tasks involved in
+subtask orchestration or dispatch, open approval requests and any other pending or uncertain
+operation. An older event without this proof cannot authorize a lookup.
+
+The latest event must still describe the same transition and match the Task timestamp.
+Inside the write transaction recheck its sequence, digest, ownership, review state and all
+exclusions. Compare the original account, target and transmitted key against the host's
+immutable, preloaded attestation. No network I/O occurs under the lock. Without proof, keep
+the Task suspended. These checks preserve the existing `submit` interface, FSM and Scheduler.
 
 When manual and system submissions race, the first valid commit wins. The loser discards
 stale results without retry. A crash before commit allows another read-only lookup on the
@@ -294,9 +296,8 @@ uncertain, spec §12.2 still applies. Automatic replay is forbidden on every pat
 
 Use temporary SQLite, a controlled clock, scripted verifiers and the original persistent
 `ServiceLifecycle::serve`. Exercising a Router in isolation cannot test the background pass.
-Assert zero replays of the external write in every scenario. This table proposes
-amendments to the tracking issue. A-01 and A-02 check `review_status` per spec §11.4
-and require approval of the revised expectations first.
+Assert zero replays of the external write in every scenario. A-01 and A-02 check
+`review_status` per spec §11.4 and preserve the original execution fact.
 
 | ID | Input and observable result |
 | --- | --- |
@@ -324,7 +325,6 @@ audits. Withdrawing HTTP grants alone leaves those bindings in place.
 
 ### Open questions and future possibilities
 
-Before RFC merge, agree on the acceptance amendments and the plan for the prerequisite
-transaction check. Real adapters, browser lookups, durable cursors and live timeout triggers require separate review.
+Real adapters, browser lookups, durable cursors and live timeout triggers require separate review.
 Real adapters must demonstrate read-only transport, fixed destinations and query-only
 credentials from existing secret handling. This slice uses no real credentials or external network.
