@@ -71,8 +71,8 @@ for the new rule.
 - Historical fixtures unrelated to the layout are not re-recorded: the synthetic trees under
   `tools/archcheck/tests/fixtures/v*` keep `crates/octog-core` as a **synthetic** product crate
   name; they prove that the `crates/*` discovery rule still holds.
-- Historical design records (RFC 0268 / 0269) keep the `octog-core` wording: they record the
-  name of their time.
+- Historical design records (RFC 0268 / 0269) originally kept the `octog-core` wording; the
+  repository has not cut a release, so #75 later replaced it with the current name and paths.
 
 # Design
 

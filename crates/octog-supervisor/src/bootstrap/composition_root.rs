@@ -15,7 +15,7 @@ use crate::adapters::probe::ReqwestProber;
 use crate::adapters::process::TokioProcessRunner;
 use crate::bootstrap::run::{self, RunOutcome};
 use crate::contracts::ConfigError;
-use crate::contracts::parse_config_text;
+use crate::domain::config::parse_config_yaml;
 use crate::domain::decision::{Diagnostics, SupervisorConfig};
 
 /// Usage text; the two sub-commands of RFC 0269 §2 and §5.
@@ -147,7 +147,7 @@ pub async fn execute(command: Command, env: &dyn Fn(&str) -> Option<String>) -> 
     }
 }
 
-/// Reads and parses the `[supervisor]` file; a file that cannot be read or decoded is a
+/// Reads and parses the `supervisor` configuration file; a file that cannot be read or decoded is a
 /// `ConfigError` naming the `config` key only.
 pub fn load_config(
     path: &Path,
@@ -157,7 +157,7 @@ pub fn load_config(
         key: "config".to_owned(),
         reason: "the configuration file cannot be read",
     })?;
-    let pairs = parse_config_text(&text)?;
+    let pairs = parse_config_yaml(&text)?;
     SupervisorConfig::from_pairs_with(&pairs, home_directory(env).as_deref())
 }
 

@@ -34,7 +34,7 @@ use std::process::Command;
 use octog_archcheck::{Outcome, run};
 
 /// Number of cases the corpus must contain. A shrunk corpus is a failure, not a smaller run.
-const EXPECTED_CASES: usize = 72;
+const EXPECTED_CASES: usize = 74;
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -22,13 +22,13 @@ human.
 
 Three fixed boundaries:
 
-- **Identity facts** come from octog-core: a 128-bit random boot identity per process start,
+- **Identity facts** come from octog: a 128-bit random boot identity per process start,
   `/healthz` returns `{status, version, commit, boot_id}`, and `commit` comes from the build-time
   environment variable `OCTOG_COMMIT`.
 - **Decisions** are pure functions: probe budget, exit classification, rollback eligibility, the
   single-use counters and diagnostic sanitization are table-testable in `decision.rs`; processes, Git
   and HTTP stay behind adapters.
-- **Isolation** is enforced by archcheck: the Supervisor depends on neither octog-core, storage,
+- **Isolation** is enforced by archcheck: the Supervisor depends on neither octog, storage,
   engines, MCP nor model SDKs; no product crate depends on the Supervisor; Core can never modify a
   Supervisor path.
 
@@ -43,22 +43,24 @@ that Core must not modify the Supervisor's policy, stable anchor or rollback rec
 §17.22 fix the deliverables and the minimum test matrix. This document turns those items into an
 implementable, testable contract.
 
-Current code facts (`main@2b4be09`):
+Code facts when this RFC was written (`main@2b4be09`, Phase 21 accepted). Items that P22-B
+changed are marked; they are kept as the "before" state the three risks below refer to.
 
-- `crates/octog-core/src/adapters/http/health_api.rs`: `/healthz` returns the plain text `ok`,
+- `src/adapters/http/health_api.rs`: `/healthz` returns the plain text `ok`,
   `/readyz` returns `{ready: true|false}`. Neither proves which process or which commit is behind
   the port.
-- `crates/octog-core/src/main.rs`: startup writes one `octog starting (Phase 7 service lifecycle)`
+- `src/main.rs`: startup writes one `octog starting (Phase 7 service lifecycle)`
   log line carrying `version` and `bind`, with no process identity.
-- `crates/octog-core/src/contracts/evolution_core.rs`: `FORBIDDEN_CORE_PATHS` already reserves
+- `src/contracts/evolution_core.rs`: `FORBIDDEN_CORE_PATHS` already reserves
   `crates/octog-supervisor` and the archcheck fixture prefixes `v57_` / `v58_` / `v59_` / `v6`
   as permanently forbidden paths.
-- `crates/octog-core/src/runtime/watchdog.rs`: `TaskWatchdog` only moves Tasks to `Failed` on
+- `src/runtime/watchdog.rs`: `TaskWatchdog` only moves Tasks to `Failed` on
   timeout.
-- octog-core has no dedicated data-directory lease exit code and no `build.rs`; every startup
-  error ends with exit code 1.
+- octog has no dedicated data-directory lease exit code and no `build.rs`; every startup
+  error ends with exit code 1. (Changed by P22-B: exit codes 2/3/4 per §4a, and `build.rs`
+  declares `cargo:rerun-if-env-changed=OCTOG_COMMIT` per §1.)
 - Root `Cargo.toml` has `phase = 21`; `tools/archcheck`'s `PHASE_SCOPES` is implemented up to
-  Phase 21.
+  Phase 21. (Since raised: see `phase` in the root `Cargo.toml`.)
 
 Three open risks without this contract:
 
@@ -104,13 +106,14 @@ Three open risks without this contract:
   database.
 - No automatic merge, no automatic anchor writing, no multi-step rollback (back to "the previous
   stable", not "any point in history").
-- No new dependencies; nothing beyond Phase 22.
+- No new dependencies beyond `yaml_serde`; nothing beyond Phase 22. The parser is the same exact
+  pin the root package uses (`=0.10.7`); see the §4b implementation-time amendment.
 
 # Detailed design
 
 ## 1. Boot identity and the health response
 
-- **Boot identity**: on every process start octog-core draws 128 random bits with `getrandom`,
+- **Boot identity**: on every process start octog draws 128 random bits with `getrandom`,
   renders them as 32 lowercase hex characters and keeps them constant for the process lifetime;
   this is `BOOT_ID`. It is never persisted and goes nowhere except logs.
 - **Build commit**: `commit` comes from the compile-time environment variable `OCTOG_COMMIT`
@@ -119,7 +122,7 @@ Three open risks without this contract:
   is likewise `unknown` (validated by P22-B). The Supervisor treats `unknown` as
   **unprovable**: no anchor is written, nothing is judged healthy, no rollback (see E0 in §6).
   - Implementation constraint (P22-B): `option_env!` does not trigger a rebuild when the variable
-    changes, so octog-core must add a `build.rs` declaring
+    changes, so octog must add a `build.rs` declaring
     `cargo:rerun-if-env-changed=OCTOG_COMMIT`; otherwise the binary rebuilt after a rollback may
     still embed the old commit.
 - **`/healthz`**: `200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`.
@@ -130,7 +133,7 @@ Three open risks without this contract:
 - **Startup log**: the existing `octog starting` line in `main.rs` gains a `boot_id` field; logs
   still carry no credentials or prompts.
 - **Passing it to the child**: the Supervisor passes the boot identity it expects through exactly
-  **one** allow-listed environment variable, `OCTOG_BOOT_ID`. octog-core's rule: if
+  **one** allow-listed environment variable, `OCTOG_BOOT_ID`. octog's rule: if
   `OCTOG_BOOT_ID` is present at startup and is 32 hex characters, it becomes `BOOT_ID` (nothing is
   generated); otherwise one is generated. The Supervisor therefore knows which id this start must
   report, while an old process reports its own.
@@ -141,9 +144,9 @@ Three open risks without this contract:
 
 | Parameter | Key | Default | Meaning |
 |---|---|---|---|
-| Deadline | `[supervisor.probe] deadline_millis` | 60000 | Total budget from spawn to giving up |
-| Interval | `[supervisor.probe] interval_millis` | 500 | Wait between two probes |
-| Per-request timeout | `[supervisor.probe] request_timeout_millis` | 2000 | Upper bound of one HTTP request |
+| Deadline | `probe.deadline_millis` | 60000 | Total budget from spawn to giving up |
+| Interval | `probe.interval_millis` | 500 | Wait between two probes |
+| Per-request timeout | `probe.request_timeout_millis` | 2000 | Upper bound of one HTTP request |
 
 The probe URL is `http://<bind host:port>/healthz`; `bind` comes from the Supervisor's own
 configuration and must equal the `service.bind` the child is configured with (the Supervisor checks
@@ -206,9 +209,9 @@ therefore triggers no rollback; the child tree is terminated and the run `Stop`s
 decision to a human. This is consistent with §16 "stop when safety cannot be proven" and is a
 **tightening** of #222 v2, not a deviation (#222 v2 does not list the timeout as a rollback class).
 
-### 4a. Child exit-code contract (implemented in octog-core by P22-B)
+### 4a. Child exit-code contract (implemented in octog by P22-B)
 
-Today octog-core returns 1 for every startup error, so the Supervisor cannot tell a lease conflict
+Today octog returns 1 for every startup error, so the Supervisor cannot tell a lease conflict
 from any other failure. This RFC fixes:
 
 | Exit code | Meaning |
@@ -222,27 +225,52 @@ from any other failure. This RFC fixes:
 The Supervisor classifies a child's exit on the exit code alone and never parses stderr (the
 pre-spawn port pre-check is a second, exit-code-independent trigger of `PortOccupied`). The lease
 **acquisition mechanism** is out of this RFC's scope; it is delivered by P22-B together with
-octog-core's startup pre-check.
+octog's startup pre-check.
 
-### 4b. `[supervisor]` configuration
+### 4b. `supervisor` configuration
 
-The configuration is a strict table (same policy as `[[evolution]]`): an unknown key, a missing
-required key or a type mismatch → the Supervisor fails at startup with `ConfigError` and never
-spawns the child.
+The configuration is one strict YAML document (the same format and policy as the operator settings
+file): an unknown key, a missing required key or a type mismatch → the Supervisor fails at startup
+with `ConfigError` and never spawns the child.
+
+> **Implementation-time amendment (2026-12-24, YAML unification)**: this section originally used a
+> hand-written `key = value` text parser. After octog unified configuration on YAML, the Supervisor's
+> `--config` also became strict YAML: keys under the `supervisor:` mapping are scalars, while keys
+> under its `probe:` sub-mapping are read as `probe.<key>`. The §11 R1 allow-list correspondingly
+> gains `yaml_serde` (the same exact version as the root package, `=0.10.7`), and the fixtures
+> `v72_supervisor_yaml_serde_allowed` / `v73_supervisor_unlisted_dep_denied` pin that the allow-list
+> gained only this crate. Parsing is pure text work and lives in `src/domain/config.rs` (`contracts/`
+> names no external crate). Diagnostic semantics are unchanged: only a key or section name appears,
+> never a configuration value; the YAML parser's own message is never surfaced because it can echo
+> document content. The Non-goals statement "no new dependencies" is therefore amended to "no new
+> dependencies beyond `yaml_serde`". No TOML compatibility layer is provided.
 
 | Key | Required | Default | Meaning |
 |---|---|---|---|
 | `managed_root` | yes | — | The managed root; E5 requires the checkout to lie under it. Must not be a filesystem root or the current user's home directory, and must contain `checkout`; otherwise `ConfigError` |
 | `checkout` | yes | — | Path of the managed checkout (octog's Git worktree); reset and rebuild run only here |
 | `child_command` | yes | — | Command line (program + arguments) that starts the octog service |
-| `child_env` | no | see below | Allow-list of environment variable **names** passed to the child (names only, never values); the default is exactly the set octog-core reads, so the child can configure itself after `env_clear()` |
+| `child_env` | no | see below | Allow-list of environment variable **names** passed to the child (names only, never values); the default is exactly the set octog reads, so the child can configure itself after `env_clear()` |
 | `bind` | yes | — | Base of the health-probe URL, e.g. `127.0.0.1:8080`; must equal the `service.bind` the child is configured with |
-| `rebuild_command` | no | `cargo build --locked --release -p octog-core` | Rebuild command run inside the managed checkout after a rollback |
+| `rebuild_command` | no | `cargo build --locked --release -p octog` | Rebuild command run inside the managed checkout after a rollback |
 | `rebuild_timeout_millis` | no | `1800000` | Rebuild timeout |
-| `[supervisor.probe] deadline_millis` / `interval_millis` / `request_timeout_millis` | no | `60000` / `500` / `2000` | Probe budget of §2 |
+| `probe.deadline_millis` / `interval_millis` / `request_timeout_millis` | no | `60000` / `500` / `2000` | Probe budget of §2 |
 
-The default `child_env` allow-list is exactly the set of variables octog-core's
-`Config::from_env()` (`crates/octog-core/src/bootstrap/config.rs`) reads, listed one by one:
+```yaml
+supervisor:
+  managed_root: 'D:\octog'
+  checkout: 'D:\octog\src'
+  child_command: 'D:\octog\target\release\octog.exe'
+  bind: '127.0.0.1:8080'
+  rebuild_timeout_millis: 1800000
+  probe:
+    deadline_millis: 60000
+```
+
+Use single quotes for Windows paths: double-quoted strings interpret backslash escapes.
+
+The default `child_env` allow-list is exactly the set of variables octog's
+`Config::from_env()` (`src/bootstrap/config.rs`) reads, listed one by one:
 
 | Source | Variable names |
 |---|---|
@@ -252,9 +280,9 @@ The default `child_env` allow-list is exactly the set of variables octog-core's
 | `ENV_LLM_TASK_*` | `OCTOG_LLM_TASK_BASE_URL`, `OCTOG_LLM_TASK_MODEL`, `OCTOG_LLM_TASK_API_KEY_ENV`, `OCTOG_LLM_TASK_PROVIDER` |
 | `ENV_SERVICE_*` | `OCTOG_SERVICE_BIND`, `OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS` |
 | `ENV_SIGNAL_SOURCES_FILE` | `OCTOG_SIGNAL_SOURCES_FILE` |
-| Supervisor | `OCTOG_BOOT_ID`, `PATH`; plus `HOME` on Unix (octog-core's `default_data_dir` falls back to `HOME` when `OCTOG_DATA_DIR` is unset); plus `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` on Windows (AGENTS.md invariant 8) and `SystemRoot` (Winsock needs it; without it the child cannot bind its listen address) |
+| Supervisor | `OCTOG_BOOT_ID`, `PATH`; plus `HOME` on Unix (octog's `default_data_dir` falls back to `HOME` when `OCTOG_DATA_DIR` is unset); plus `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` on Windows (AGENTS.md invariant 8) and `SystemRoot` (Winsock needs it; without it the child cannot bind its listen address) |
 
-- **API key variables**: octog-core does not read a fixed key variable; it reads the *value* of
+- **API key variables**: octog does not read a fixed key variable; it reads the *value* of
   `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` (a variable **name**, e.g.
   `OPENAI_API_KEY`) and then reads the variable so named. Before spawning the child the Supervisor
   resolves those two names and adds the named variables to the forwarded set **by name**; neither
@@ -266,8 +294,8 @@ The default `child_env` allow-list is exactly the set of variables octog-core's
   by `OCTOG_LLM_*API_KEY_ENV`. Names starting with `OCTOG_SUPERVISOR_` are Supervisor-internal
   and form a **deny-list**: their presence is a `ConfigError`. There is no "`OCTOG_*` prefix is
   enough" rule.
-- **Keeping the list in step with the source**: the Supervisor cannot depend on octog-core, so
-  this list is a copy on the Supervisor side. P22-B adds an octog-core test that enumerates every
+- **Keeping the list in step with the source**: the Supervisor cannot depend on octog, so
+  this list is a copy on the Supervisor side. P22-B adds an octog test that enumerates every
   `ENV_*` constant in `bootstrap/config.rs` and compares it with the names in this table, failing
   when a constant is added without updating the RFC list; P22-C asserts on the Supervisor side that
   the default `child_env` equals that same set (test id
@@ -347,8 +375,8 @@ Once eligibility holds, the following runs in a fixed order; any failure → `St
    runs**, and operators must not modify it during `run`. **Never** run `git clean`, and **never**
    run a Git write operation on any repository other than the managed checkout.
 3. Exactly one rebuild: run the build command inside the managed checkout with the environment
-   `OCTOG_COMMIT=<anchor.commit>` (`[supervisor] rebuild_command`, default
-   `cargo build --locked --release -p octog-core`), under a timeout (`rebuild_timeout_millis`,
+   `OCTOG_COMMIT=<anchor.commit>` (`supervisor.rebuild_command`, default
+   `cargo build --locked --release -p octog`), under a timeout (`rebuild_timeout_millis`,
    default 1800000). Failure → `Stop`. The rebuild process also runs with `env_clear()` and only
    the same platform allow-list as the child (Windows `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` /
    `TEMP` / `TMP` / `SystemRoot`; Unix `HOME`) plus `PATH`, `CARGO_HOME`, `RUSTUP_HOME` and
@@ -409,15 +437,15 @@ exit codes. **Forbidden**: environment values, tokens, prompts, model output, ab
 | Process management | starts/terminates one child tree | none |
 | Replaces the deployment platform | **no** | no |
 
-The Supervisor does not depend on octog-core, so it cannot touch Task/Operation facts even at the
+The Supervisor does not depend on octog, so it cannot touch Task/Operation facts even at the
 type level. TaskWatchdog keeps handling only Task timeout transitions; the two share no state.
 
 ## 11. archcheck isolation rules (implemented in P22-B)
 
 | Rule | What is checked | Fixture (allow / deny) |
 |---|---|---|
-| R1 Dependency allow-list | The `[dependencies]` of `crates/octog-supervisor` may only contain `tokio`, `tokio-util`, `serde`, `serde_json`, `thiserror`, `anyhow`, `tracing`, `reqwest`, `getrandom` (`std` is not counted) | `v57_phase22_allowlist` (exit 0) |
-| R2 No business dependency | `crates/octog-supervisor` must not depend on `octog-core`, `sqlx`, `rmcp`, `agent-client-protocol`, `axum`, or any engine/model SDK | `v58_supervisor_depends_on_core_denied` (exit 1) |
+| R1 Dependency allow-list | The `[dependencies]` of `crates/octog-supervisor` may only contain `tokio`, `tokio-util`, `serde`, `serde_json`, `yaml_serde`, `thiserror`, `anyhow`, `tracing`, `reqwest`, `getrandom` (`std` is not counted) | `v57_phase22_allowlist` (exit 0), `v72_supervisor_yaml_serde_allowed` (exit 0) |
+| R2 No business dependency | `crates/octog-supervisor` must not depend on `octog`, `sqlx`, `rmcp`, `agent-client-protocol`, `axum`, or any engine/model SDK | `v58_supervisor_depends_on_core_denied` (exit 1) |
 | R3 No reverse dependency | No product crate under `crates/` other than `crates/octog-supervisor` itself may depend on `octog-supervisor` | `v59_core_depends_on_supervisor_denied` (exit 1) |
 | R4 Storage and SDKs | `crates/octog-supervisor` must not depend on storage drivers or protocol SDKs (the storage/SDK subset of R2) | `v60_supervisor_storage_dep_denied` (exit 1) |
 | R5 Phase | Root `Cargo.toml` has `phase = 22`; `PHASE_SCOPES` gains a Phase 22 row whose **cumulative set is identical to Phase 21** | `v55_phase21_allowlist` keeps pinning that the Phase 21 row is not removed |
@@ -444,6 +472,7 @@ crates/octog-supervisor/
   src/main.rs              # binary octog-supervisor: argument parsing, assembly, exit codes
   src/lib.rs               # pub mod contracts; pub mod domain; pub mod adapters;
   src/domain/decision.rs   # pure decision core: probe budget, classification, E0–E6, counters, sanitization
+  src/domain/config.rs     # configuration document parsing (strict YAML, §4b implementation-time amendment)
   src/adapters/process.rs  # spawn / env_clear / process-tree reaping
   src/adapters/probe.rs    # reqwest client with redirect::Policy::none()
   src/adapters/git.rs      # rev-parse / status / reset --hard, managed checkout as the only working directory
@@ -461,7 +490,7 @@ Test id prefixes: `C-` = `decision.rs` unit test (P22-C), `D-` = integration tes
 | §17.22 bullet | RFC section | Test id | Negative fixture |
 |---|---|---|---|
 | An old process answering 200 with a mismatched boot identity must not be judged healthy | §1, §2, §4, §6 | `C-01 classify_rejects_200_with_foreign_boot_id`, `C-02 classify_rejects_200_with_commit_mismatch` (three cases: expected commit `unknown`, observed commit `unknown`, short SHA → `unknown`; also asserts E0 `CommitUnknown` never rolls back), `D-01 old_process_answering_after_spawn_is_boot_mismatch_not_healthy` | — |
-| Port occupied, lease conflict and configuration error must not trigger a rollback | §4, §4a, §4b, §8 | `C-03 port_occupied_lease_conflict_config_error_never_rollback` (including exit code 4; also asserts `SpawnFailure`, `Exited(_)`, `RedirectRejected`, `UnhealthyTimeout`, `Cancelled`), `C-13 config_rejects_unknown_key_and_unsafe_managed_root` (including the `OCTOG_SUPERVISOR_*` deny-list and a named key variable absent from the list), `C-14 default_child_env_equals_config_env_constants` (the octog-core counterpart is added by P22-B), `D-02 occupied_port_stops_without_reset` (pre-spawn pre-check finds a foreign `boot_id`), `D-03 child_exit_code_4_is_port_occupied_without_reset`, `D-09 rebuild_env_forwards_toolchain_but_never_llm_keys` | — |
+| Port occupied, lease conflict and configuration error must not trigger a rollback | §4, §4a, §4b, §8 | `C-03 port_occupied_lease_conflict_config_error_never_rollback` (including exit code 4; also asserts `SpawnFailure`, `Exited(_)`, `RedirectRejected`, `UnhealthyTimeout`, `Cancelled`), `C-13 config_rejects_unknown_key_and_unsafe_managed_root` (including the `OCTOG_SUPERVISOR_*` deny-list and a named key variable absent from the list), `C-14 default_child_env_equals_config_env_constants` (the octog counterpart is added by P22-B), `D-02 occupied_port_stops_without_reset` (pre-spawn pre-check finds a foreign `boot_id`), `D-03 child_exit_code_4_is_port_occupied_without_reset`, `D-09 rebuild_env_forwards_toolchain_but_never_llm_keys` | — |
 | Refuse the rollback when the stable marker is missing/malformed, the worktree is dirty, the current commit already equals stable, or the first parent does not match | §5, §6 | `C-04 rollback_refused_on_missing_or_malformed_anchor`, `C-05 rollback_refused_on_dirty_worktree`, `C-15 rollback_refused_on_ignored_files_other_than_target`, `C-06 rollback_refused_when_head_equals_stable`, `C-07 rollback_refused_on_first_parent_mismatch`, `C-08 rollback_refused_outside_managed_root`, `C-16 rollback_refused_when_repository_root_is_not_the_checkout` (each also asserts: no reset call, counters at 0), `D-10 ignored_files_other_than_target_stop_without_reset`, `D-11 repository_root_outside_managed_root_is_refused_without_reset` | — |
 | When every condition holds, roll back at most once; still unhealthy after the rollback must stop, never loop | §7, §8 | `C-09 second_rollback_is_never_decided`, `C-10 second_rebuild_or_restart_is_never_decided`, `D-04 eligible_run_resets_rebuilds_restarts_once_then_stops` (including the cleanliness re-check before the reset), `D-05 healthy_after_rollback_exits_zero`, `D-07 anchor_requires_valid_identity_but_no_expected_boot_id`, `E-01 real_checkout_end_to_end` | — |
 | Supervisor cancellation, child exit, timeouts and diagnostic output are bounded and leak no sensitive environment | §2, §8, §9 | `C-11 diagnostics_carry_no_env_values_tokens_or_absolute_paths` (including `ConfigError` with key names only), `C-12 probe_request_budget_is_bounded`, `D-06 cancel_kills_child_tree_within_bound`, `D-08 child_exit_before_deadline_is_classified_within_bound` | — |
@@ -471,8 +500,8 @@ Rule-by-rule mapping to fixtures:
 
 | Rule | Allow fixture | Deny fixture |
 |---|---|---|
-| R1 Dependency allow-list | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied` (`sqlx`, outside the allow-list) |
-| R2 No `octog-core` | `v57_phase22_allowlist` | `v58_supervisor_depends_on_core_denied` |
+| R1 Dependency allow-list | `v57_phase22_allowlist`, `v72_supervisor_yaml_serde_allowed` | `v60_supervisor_storage_dep_denied` (`sqlx`, outside the allow-list), `v73_supervisor_unlisted_dep_denied` (`toml`, outside the allow-list) |
+| R2 No business dependency on `octog` | `v57_phase22_allowlist` | `v58_supervisor_depends_on_core_denied` |
 | R3 No reverse dependency | `v57_phase22_allowlist` | `v59_core_depends_on_supervisor_denied` |
 | R4 No storage/SDK | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied` |
 | R5 Phase 22 row = Phase 21 cumulative set | `v57_phase22_allowlist` | `v55_phase21_allowlist` / `v56_phase21_denied` unchanged |
@@ -490,7 +519,7 @@ Rule-by-rule mapping to fixtures:
   automatically and simply stops at `AnchorMissing`.
 - `run` assumes the spawned binary comes from the managed checkout's `HEAD`; a checkout advanced
   without a rebuild ends as one rollback — the conservative, intended outcome (§2).
-- Exit codes 2/3/4 are a new outward contract of octog-core; callers relying on "non-zero means
+- Exit codes 2/3/4 are a new outward contract of octog; callers relying on "non-zero means
   failure" are unaffected, but anyone who assigned another meaning to 2/3/4 must migrate.
 
 # Rationale and alternatives
@@ -522,7 +551,7 @@ Rule-by-rule mapping to fixtures:
 # Security considerations
 
 - **Environment isolation**: the child runs with `env_clear()` and only receives the default
-  `child_env` names of §4b (the variables octog-core reads, the platform-required ones,
+  `child_env` names of §4b (the variables octog reads, the platform-required ones,
   `OCTOG_BOOT_ID`); the rebuild process only adds the toolchain variables and `OCTOG_COMMIT`
   (§7). The Supervisor's own configuration (managed root, data directory) is not passed to the
   child, and `OCTOG_SUPERVISOR_*` is never forwarded.
@@ -532,7 +561,7 @@ Rule-by-rule mapping to fixtures:
   component by component; a symbolic link escaping the managed root → `OutsideManagedRoot`. Git
   write operations use only the managed checkout as working directory.
 - **Immutable supervision**: Core cannot modify `crates/octog-supervisor` or the `v57_`–`v60`
-  fixtures; the Supervisor does not depend on octog-core, so no Runtime configuration can rewrite
+  fixtures; the Supervisor does not depend on octog, so no Runtime configuration can rewrite
   its policy.
 - **Logs and diagnostics**: the forbidden list of §9; Git stderr, HTTP bodies and environment values
   never enter diagnostics.
@@ -586,7 +615,7 @@ None expected. Verification result:
   definition, the `src/domain` / `src/adapters` layout, the cleanliness re-check before the reset,
   `ConfigError` diagnostics and several clarifications.
 - 2026-12-20: second review revision (PR #281): the default `child_env` is now the exact set of
-  octog-core `ENV_*` constants, key variables named by `OCTOG_LLM_*API_KEY_ENV` are forwarded by
+  octog `ENV_*` constants, key variables named by `OCTOG_LLM_*API_KEY_ENV` are forwarded by
   name, the `OCTOG_SUPERVISOR_*` deny-list, and two tests keeping the list in step with the
   source; `anchor` step 1 uses the weak health definition; the rebuild process environment; E0
   applies to the observed commit only.
@@ -604,3 +633,6 @@ None expected. Verification result:
   is reset. Also fixed while implementing: cancellation is re-checked after the child is stopped
   and before the reset, the rebuild wait is cancellable and kills the build tree, and
   `UnhealthyAfterRollback` always exits with 23.
+- 2026-12-26 (#75): crate and path names updated to the root package `octog` (RFC 0291), and
+  the "code facts" list in the Motivation is now labelled as the state at `main@2b4be09` with
+  the two items P22-B superseded marked in place.

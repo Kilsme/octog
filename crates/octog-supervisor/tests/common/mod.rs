@@ -17,8 +17,9 @@ use octog_supervisor::adapters::git::CliGitCheckout;
 use octog_supervisor::adapters::probe::ReqwestProber;
 use octog_supervisor::adapters::process::TokioProcessRunner;
 use octog_supervisor::bootstrap::run::{self, EnvLookup, RunOutcome};
+use octog_supervisor::contracts::AnchorStore;
 use octog_supervisor::contracts::StableAnchor;
-use octog_supervisor::contracts::{AnchorStore, parse_config_text};
+use octog_supervisor::domain::config::parse_config_yaml;
 use octog_supervisor::domain::decision::SupervisorConfig;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -155,36 +156,48 @@ impl Repo {
     }
 }
 
-/// The `[supervisor]` text of a run.
+/// A single-quoted YAML scalar: the quoting keeps Windows paths and command lines literal, and a
+/// quote inside the value is doubled as YAML requires.
+fn yaml_scalar(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The `supervisor` configuration document of a run.
 pub fn config_text(repo: &Repo, bind: &str, child_command: &str, rebuild_command: &str) -> String {
     format!(
-        "[supervisor]\n\
-         managed_root = \"{root}\"\n\
-         checkout = \"{checkout}\"\n\
-         child_command = \"{child_command}\"\n\
-         bind = \"{bind}\"\n\
-         rebuild_command = \"{rebuild_command}\"\n\
-         child_env = \"{child_env}\"\n\
-         rebuild_timeout_millis = 60000\n\
-         [supervisor.probe]\n\
-         deadline_millis = 4000\n\
-         interval_millis = 100\n\
-         request_timeout_millis = 500\n",
-        root = path(&repo.root),
-        checkout = path(&repo.checkout),
+        concat!(
+            "supervisor:\n",
+            "  managed_root: {root}\n",
+            "  checkout: {checkout}\n",
+            "  child_command: {child_command}\n",
+            "  bind: {bind}\n",
+            "  rebuild_command: {rebuild_command}\n",
+            "  child_env: {child_env}\n",
+            "  rebuild_timeout_millis: 60000\n",
+            "  probe:\n",
+            "    deadline_millis: 4000\n",
+            "    interval_millis: 100\n",
+            "    request_timeout_millis: 500\n",
+        ),
+        root = yaml_scalar(&path(&repo.root)),
+        checkout = yaml_scalar(&path(&repo.checkout)),
+        child_command = yaml_scalar(child_command),
+        bind = yaml_scalar(bind),
+        rebuild_command = yaml_scalar(rebuild_command),
         // A subset of the default list plus the key variable named by `OCTOG_LLM_API_KEY_ENV`;
         // `SystemRoot` only exists in the Windows default list.
-        child_env = if cfg!(windows) {
+        child_env = yaml_scalar(if cfg!(windows) {
             "OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH SystemRoot OPENAI_API_KEY"
         } else {
             "OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OPENAI_API_KEY"
-        },
+        }),
     )
 }
 
-/// Parses the text the way the binary does.
+/// Parses the document the way the binary does.
 pub fn parse(text: &str) -> SupervisorConfig {
-    SupervisorConfig::from_pairs(&parse_config_text(text).expect("config text")).expect("config")
+    SupervisorConfig::from_pairs(&parse_config_yaml(text).expect("config document"))
+        .expect("config")
 }
 
 /// A lookup over a map.
@@ -234,6 +247,20 @@ pub fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         output.status.success()
+    }
+}
+
+/// Wait for the child to publish its pid before signalling it.
+pub async fn wait_for_file(path: &Path) -> Vec<u8> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => return bytes,
+            _ if Instant::now() >= deadline => panic!("{} was never written", path.display()),
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
     }
 }
 

@@ -234,6 +234,26 @@ macro_rules! id_newtype {
 }
 
 id_newtype!(TaskId, "Task");
+
+impl TaskId {
+    /// Maximum size of a new task identifier in bytes (spec §8.0).
+    pub const MAX_BYTES: usize = 255;
+
+    /// Validate new identities without preventing reads of pre-existing records.
+    pub fn is_valid(&self) -> bool {
+        let value = self.as_str();
+        value.len() <= Self::MAX_BYTES
+            && value
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && !value.contains("__")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+}
+
 id_newtype!(SessionId, "Agent session");
 id_newtype!(AttemptId, "Task attempt");
 id_newtype!(OperationId, "Side-effect operation");

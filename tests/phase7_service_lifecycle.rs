@@ -11,12 +11,11 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use octog::adapters::http::{ProcessIdentity, health_router};
-use octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
-use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
-use octog::bootstrap::service_config_from_values;
+use octog::adapters::storage::sqlite::open;
+use octog::bootstrap::{Config, build_persistent, service_config_from_values};
 use octog::contracts::errors::StorageError;
 use octog::contracts::ports::ServiceHealth;
-use octog::runtime::service_lifecycle::{ServiceLifecycle, ServiceShutdownHook, StorageReadiness};
+use octog::runtime::service_lifecycle::{ServiceLifecycle, ServiceShutdownHook};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
@@ -65,22 +64,6 @@ impl ServiceShutdownHook for RecordingHook {
     }
 }
 
-async fn readiness() -> (Arc<StorageReadiness>, tempfile::TempDir) {
-    let temp = tempfile::TempDir::new().expect("temporary directory");
-    let pool = open(&temp.path().join("octog.db"))
-        .await
-        .expect("open SQLite");
-    migration_delta_after_second_run(&pool)
-        .await
-        .expect("run migrations");
-    (
-        Arc::new(StorageReadiness::new(Arc::new(
-            octog::runtime::task_manager::TaskManager::new(Arc::new(SqliteTaskLedger::new(pool))),
-        ))),
-        temp,
-    )
-}
-
 #[tokio::test]
 async fn a01_liveness_and_readiness_are_distinguished() {
     let ready = health_router(Arc::new(AlwaysReady), TEST_IDENTITY)
@@ -98,8 +81,33 @@ async fn a01_liveness_and_readiness_are_distinguished() {
 
 #[tokio::test]
 async fn a01_storage_backed_readiness_uses_the_task_boundary() {
-    let (readiness, _temp) = readiness().await;
-    readiness.ready().await.expect("valid storage is ready");
+    let temp = tempfile::TempDir::new().unwrap();
+    let (composition, _publisher) = build_persistent(&Config::new(temp.path())).await.unwrap();
+    let readiness = composition.health().unwrap();
+    readiness.ready().await.expect("an empty store is ready");
+
+    // Introduce corruption only after startup, which validates every task.
+    let pool = open(&temp.path().join("octog.db")).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(id,status,created_at,updated_at) VALUES
+         ('b','created',2,-1), ('a','created',1,1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(composition.task_manager().unwrap().list().await.is_err());
+    readiness
+        .ready()
+        .await
+        .expect("only the first ID is probed");
+    sqlx::query("DELETE FROM tasks WHERE id='a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        readiness.ready().await,
+        Err(StorageError::Corrupt { .. })
+    ));
 }
 
 #[tokio::test]

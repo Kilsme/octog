@@ -977,6 +977,8 @@ const SUPERVISOR_ALLOWED_DEPS: &[&str] = &[
     "tokio-util",
     "serde",
     "serde_json",
+    // The unified configuration parser (RFC 0269 §4b YAML amendment), at the root package's pin.
+    "yaml_serde",
     "thiserror",
     "anyhow",
     "tracing",

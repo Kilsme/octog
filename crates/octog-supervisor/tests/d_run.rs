@@ -292,16 +292,18 @@ async fn d06_cancel_kills_child_tree_within_bound() {
     repo.write_anchor();
     let pidfile = repo.temp.path().join("pid");
     let (text, port) = setup(&repo, "hang", "", &format!("--pidfile {}", path(&pidfile)));
+    let config = parse(&text);
+    let env = repo.environment();
     drop(port);
     let cancel = CancellationToken::new();
-    let trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        trigger.cancel();
+    // Startup has its own bound. Measure cancellation from the signal itself.
+    let (outcome, cancelled_at) = tokio::join!(supervise_with(&config, &env, &cancel), async {
+        common::wait_for_file(&pidfile).await;
+        let now = Instant::now();
+        cancel.cancel();
+        now
     });
-    let started = Instant::now();
-    let outcome = supervise_with(&parse(&text), &repo.environment(), &cancel).await;
-    let elapsed = started.elapsed();
+    let elapsed = cancelled_at.elapsed();
     assert_eq!(reason(&outcome), StopReason::Cancelled);
     assert_eq!(outcome.exit_code, run::EXIT_CANCELLED);
     assert!(elapsed < Duration::from_secs(10), "bounded: {elapsed:?}");
@@ -331,7 +333,21 @@ async fn d08_child_exit_before_deadline_is_classified_within_bound() {
     drop(port);
     let started = Instant::now();
     let outcome = supervise(&parse(&text), &repo.environment()).await;
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // The supervisor records the exit before cleaning up the tree. Windows runs
+    // taskkill even for a reaped leader, with a separate deadline for that pass.
+    let classification = Duration::from_millis(outcome.diagnostics.child.ran_millis);
+    let bound = Duration::from_secs(3);
+    assert!(
+        classification < bound,
+        "exit classification: {classification:?}"
+    );
+    let total_bound = if cfg!(windows) {
+        bound + run::KILL_BOUND
+    } else {
+        bound
+    };
+    let elapsed = started.elapsed();
+    assert!(elapsed < total_bound, "including cleanup: {elapsed:?}");
     assert_eq!(outcome.diagnostics.verdict, "Exited");
     assert_eq!(outcome.exit_code, EXIT_CHILD_EXITED);
     assert_eq!(outcome.diagnostics.child.exit_code, Some(7));

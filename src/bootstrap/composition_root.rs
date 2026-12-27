@@ -28,6 +28,7 @@ use crate::adapters::engines::llm::ModelProviderEngine;
 use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
 use crate::adapters::engines::registry::EngineCatalog;
 use crate::adapters::gates::cargo::CargoGateRunner;
+use crate::adapters::http::operation_review::{self, ReviewHost, ReviewSubmit};
 use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
 use crate::adapters::mcp::{McpServerSpec, McpToolProxy};
 use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
@@ -49,6 +50,7 @@ use crate::adapters::storage::sqlite::orchestration::{
     SqliteReviewSnapshotRepository, SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
     SqliteWorktreeBaselineRepository, SqliteWorktreeRecordStore,
 };
+use crate::adapters::storage::sqlite::reconciliation::SqliteCandidates;
 use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
 use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
 use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
@@ -58,11 +60,9 @@ use crate::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
 use crate::adapters::worktree::snapshot::GitReviewSnapshots;
 use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
 use crate::contracts::agent_spec::AgentSpecError;
-use crate::contracts::errors::{AgentError, EngineError};
+use crate::contracts::errors::{AgentError, EngineError, StorageError};
 use crate::contracts::events::DomainEvent;
-use crate::contracts::harness::{
-    HarnessReadiness, PluginLoadResult, ReadinessReason, ReadinessStatus,
-};
+use crate::contracts::harness::{PluginLoadResult, ReadinessReason, ReadinessStatus};
 use crate::contracts::notices::NoticeRepository;
 use crate::contracts::orchestration::{
     AgentResolver, ChildWorktrees, LaunchCommand, WorkerLauncher,
@@ -71,26 +71,29 @@ use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, SessionRole,
     StartupReconciliation, ToolExecutor, ToolOperationLedger,
 };
+use crate::contracts::reconciliation::{CandidateSource, ExternalBinding, SideEffectVerifier};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
 use crate::kernel::routing::{EngineRouting, FallbackPolicy};
 use crate::kernel::scoped_token::ScopedTokenManager;
 use crate::kernel::tool_registry::InternalToolRegistry;
+use crate::runtime::approval_control::ApprovalControl;
 use crate::runtime::background_track::{BackgroundTrack, TaskRunner, TaskSpec};
 use crate::runtime::evolution_core::{CorePipeline, CorePolicy, EvolutionMetrics};
 use crate::runtime::evolution_skill::{Clock, SkillPipeline};
 use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
 use crate::runtime::interactive_track::InteractiveTrack;
 use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
-use crate::runtime::operation_review_host::OperationReviewHostService;
+use crate::runtime::operation_review_host::{OperationReviewHostError, OperationReviewHostService};
 use crate::runtime::orchestration::{
-    Harnesses, OperatorGrant, OrchestrationPorts, SessionInfo, SubTaskOrchestrator,
-    SystemToolRouter, register_sys_tools,
+    DEFAULT_ASK_TIMEOUT_MILLIS, Harnesses, OperatorGrant, OrchestrationPorts, SessionInfo,
+    SubTaskOrchestrator, SystemToolRouter, register_sys_tools,
 };
 use crate::runtime::orchestrator::{
     Application, EngineSessionFactory, Orchestrator, SessionFactory,
 };
 use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::reconciliation::{self, Bindings, ReviewSubmitter};
 use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
 use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
 use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
@@ -381,6 +384,13 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
     })
 }
 
+/// One resolved harness row shown by `octog agents validate`.
+pub(super) struct ReportedHarness {
+    pub key: String,
+    pub harness_id: String,
+    pub status: ReadinessStatus,
+}
+
 /// Only the fields safe to display leave the validation path. In particular the report
 /// never contains a prompt, a Skill body, launcher arguments or a raw plugin rejection.
 pub(super) struct ValidationReport {
@@ -388,7 +398,7 @@ pub(super) struct ValidationReport {
     pub version: u32,
     pub executor: String,
     pub peers: usize,
-    pub harnesses: Vec<HarnessReadiness>,
+    pub harnesses: Vec<ReportedHarness>,
     pub skills: Vec<String>,
     pub quarantined: Vec<PathBuf>,
     pub errors: Vec<String>,
@@ -403,7 +413,7 @@ pub(super) fn validate_agent_directory(
     let directory = AgentDirectory::load_located(root)
         .map_err(|(path, error)| validation_error(&path, error))?;
     let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
-        Some(path) => config::agent_defaults_from_file(Some(&path))
+        Some(path) => config::agent_defaults_from_yaml_file(Some(&path))
             .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))?,
         None => Vec::new(),
     };
@@ -437,10 +447,8 @@ pub(super) fn validate_agent_directory(
                 } else {
                     missing
                 };
-                (Some(harness.id), status)
+                (harness.id, status)
             }
-            // Conditional aliases are valid declarations even without a local bridge.
-            Resolution::Unresolved(UnresolvedReason::NoUpstreamBridge) => (None, missing),
             Resolution::Unresolved(UnresolvedReason::UnknownName) => {
                 errors.push(format!(
                     "{}: executor.config.harness: unknown harness {key:?}",
@@ -449,7 +457,7 @@ pub(super) fn validate_agent_directory(
                 continue;
             }
         };
-        harnesses.push(HarnessReadiness {
+        harnesses.push(ReportedHarness {
             key: key.clone(),
             harness_id,
             status,
@@ -528,6 +536,7 @@ pub struct Composition {
     /// blocks Session creation (the sink is best-effort by design).
     events: mpsc::Receiver<DomainEvent>,
     task_ledger: Option<SqliteTaskLedger>,
+    approval_control: Option<ApprovalControl<SqliteApprovalRepository, SqliteTaskLedger>>,
     operation_ledger: Option<SqliteOperationLedger>,
     outbox: Option<SqliteOutbox>,
     reconciliation: Option<SqliteStartupReconciliation>,
@@ -544,9 +553,9 @@ pub struct Composition {
     evolution_repository: Option<Arc<SqliteEvolutionRepository>>,
     evolution_skill: Option<Arc<SkillPipeline>>,
     /// Phase 21 Tool validator. The only place the Docker Sandbox adapter is assembled
-    /// (spec section 17.6, RFC 0268 v2), and only when `[evolution]` is configured.
+    /// (spec section 17.6, RFC 0268 v2), and only when `evolution` is configured.
     evolution_tool: Option<Arc<ToolValidator>>,
-    /// Phase 21 Core core-change pipeline, assembled only when `[evolution]` is configured.
+    /// Phase 21 Core core-change pipeline, assembled only when `evolution` is configured.
     evolution_core: Option<Arc<CoreStack>>,
     /// Phase 23-A internal application entry; present when persistence was wired.
     application: Option<Arc<Application>>,
@@ -602,6 +611,52 @@ impl std::fmt::Debug for ToolExecutorHandle {
 pub struct ToolGovernance {
     policies: Vec<NamedPolicy>,
     mcp_servers: Vec<McpServerSpec>,
+    verifier_registry: VerifierRegistry,
+    verifier_bindings: Vec<(String, String)>,
+}
+
+#[derive(Clone, Default)]
+struct VerifierRegistry(Vec<(String, Arc<dyn SideEffectVerifier>)>);
+
+impl std::fmt::Debug for VerifierRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifierRegistry")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+struct SystemReviews {
+    repository: Arc<SqliteOperationReviewRepository>,
+    bindings: Bindings,
+}
+
+#[async_trait::async_trait]
+impl ReviewSubmitter for SystemReviews {
+    async fn submit(
+        &self,
+        binding: ExternalBinding,
+        review: crate::contracts::ports::OperationReviewRequest,
+    ) -> Result<(), OperationReviewHostError> {
+        let (_, reader) = self
+            .bindings
+            .get(&binding.candidate.tool_name)
+            .filter(|(id, _)| review.reviewer == format!("system:{id}"))
+            .ok_or_else(|| StorageError::OperationReviewRejected {
+                reason: "unbound verifier".into(),
+            })?;
+        // Only consult the preloaded attestation under the write lock. The async
+        // external lookup has already finished and cannot be invoked by storage.
+        let reader = reader.clone();
+        let repository = self
+            .repository
+            .for_candidate(binding.candidate.clone(), move || {
+                reader.binding(&binding.candidate).as_ref() == Some(&binding)
+            });
+        OperationReviewHostService::new(Arc::new(repository))
+            .submit(review)
+            .await
+    }
 }
 
 impl ToolGovernance {
@@ -620,6 +675,58 @@ impl ToolGovernance {
     pub fn with_mcp_server(mut self, spec: McpServerSpec) -> Self {
         self.mcp_servers.push(spec);
         self
+    }
+
+    /// Registers a trusted read-only implementation. Registration alone permits no lookup.
+    pub fn with_verifier(
+        mut self,
+        id: impl Into<String>,
+        verifier: Arc<dyn SideEffectVerifier>,
+    ) -> Self {
+        self.verifier_registry.0.push((id.into(), verifier));
+        self
+    }
+
+    /// Grants one normalized tool a startup lookup through a named verifier.
+    /// No wildcards or implicit fallback to a different verifier are permitted.
+    pub fn with_verifier_binding(mut self, tool: impl Into<String>, id: impl Into<String>) -> Self {
+        self.verifier_bindings.push((tool.into(), id.into()));
+        self
+    }
+
+    fn resolve_verifiers(&self) -> Result<Bindings, StorageError> {
+        let invalid = || StorageError::InvalidConfiguration {
+            reason: "invalid, duplicate or unresolved operation verifier binding".into(),
+        };
+        let mut registry = std::collections::BTreeMap::new();
+        for (id, reader) in &self.verifier_registry.0 {
+            if id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || registry.insert(id, reader).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        let mut bindings = Bindings::new();
+        for (tool, id) in &self.verifier_bindings {
+            let reader = registry.get(id).ok_or_else(invalid)?;
+            if tool.is_empty()
+                || tool.len() > 512
+                || tool.contains('*')
+                || tool.contains(char::is_whitespace)
+                || tool.contains(char::is_control)
+                || crate::kernel::tool_name::normalize_tool_call(Some(tool), None).is_err()
+                || bindings
+                    .insert(tool.clone(), (id.clone(), Arc::clone(reader)))
+                    .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(bindings)
     }
 
     /// Configured named policies.
@@ -673,6 +780,13 @@ impl Composition {
     /// Durable Task ledger, when persistence was wired.
     pub fn task_ledger(&self) -> Option<&SqliteTaskLedger> {
         self.task_ledger.as_ref()
+    }
+
+    /// The persistent approval gate for agent turns, independent of the Core pipeline.
+    pub fn approval_control(
+        &self,
+    ) -> Option<&ApprovalControl<SqliteApprovalRepository, SqliteTaskLedger>> {
+        self.approval_control.as_ref()
     }
 
     /// Durable operations ledger, when persistence was wired.
@@ -750,24 +864,24 @@ impl Composition {
         self.evolution_repository.as_ref()
     }
 
-    /// Phase 21 Skill Tier pipeline, present when persistence and `[evolution]` are wired.
+    /// Phase 21 Skill Tier pipeline, present when persistence and `evolution` are wired.
     /// Core is not assembled in this phase.
     pub fn evolution_skill(&self) -> Option<&Arc<SkillPipeline>> {
         self.evolution_skill.as_ref()
     }
 
-    /// Phase 21 Tool offline tool validation pipeline, present when `[evolution]` is configured.
+    /// Phase 21 Tool offline tool validation pipeline, present when `evolution` is configured.
     pub fn evolution_tool(&self) -> Option<&Arc<ToolValidator>> {
         self.evolution_tool.as_ref()
     }
 
-    /// Phase 21 Core core-change pipeline, present when `[evolution]` is configured.
+    /// Phase 21 Core core-change pipeline, present when `evolution` is configured.
     pub fn evolution_core(&self) -> Option<&Arc<CoreStack>> {
         self.evolution_core.as_ref()
     }
 
     /// Sanitized evolution counters of the Core pipeline (`evolution_requests_total`,
-    /// `evolution_gate_failures_total`); `None` without `[evolution]`.
+    /// `evolution_gate_failures_total`); `None` without `evolution`.
     pub fn evolution_metrics(&self) -> Option<&Arc<EvolutionMetrics>> {
         self.evolution_core
             .as_ref()
@@ -832,6 +946,7 @@ fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition 
         fallback,
         events: event_rx,
         task_ledger: None,
+        approval_control: None,
         operation_ledger: None,
         outbox: None,
         reconciliation: None,
@@ -886,7 +1001,19 @@ pub async fn build_persistent_with_governance(
     ),
     crate::contracts::errors::StorageError,
 > {
-    build_persistent_with_registry(config, None, governance, None).await
+    build_persistent_with_registry(config, None, governance, None, None).await
+}
+
+/// Supplies a trusted per-request authorization and evidence policy for operation review only.
+///
+/// Hosts must authenticate the caller and authorize the exact operation. Other routes retain
+/// their existing policies. The default binary never supplies this capability.
+pub async fn build_persistent_with_review_host(
+    config: &Config,
+    governance: ToolGovernance,
+    host: Arc<dyn ReviewHost>,
+) -> Result<(Composition, Arc<OutboxPublisher>), StorageError> {
+    build_persistent_with_registry(config, None, governance, None, Some(host)).await
 }
 
 /// Builds the persistent runtime with an explicit Core source checkout.
@@ -908,12 +1035,13 @@ pub async fn build_persistent_with_core_source(
         None,
         ToolGovernance::default(),
         core_source_override,
+        None,
     )
     .await
 }
 
-/// The `[evolution.core]` inputs once validated: the policy, the resolved primary checkout
-/// and the Worktree root. `None` when `[evolution]` is absent.
+/// The ``evolution.core`` inputs once validated: the policy, the resolved primary checkout
+/// and the Worktree root. `None` when `evolution` is absent.
 struct CoreInputs {
     policy: CorePolicy,
     source: PathBuf,
@@ -978,7 +1106,7 @@ fn preflight_core_with(
         .map(|cwd| cwd.join(config.data_dir()))
         .map_err(|_| {
             environment(
-                "[evolution] cannot resolve the data directory: the working directory is $NL                 not available",
+                "evolution cannot resolve the data directory: the working directory is not available",
             )
         })?
         .join(evolution.worktree_root());
@@ -989,13 +1117,13 @@ fn preflight_core_with(
     // The adapters receive the resolved directory, never a path with `..`.
     let root = std::fs::canonicalize(&source).map_err(|_| {
         invalid(
-            "[evolution] requires a Git source checkout at the build-time workspace; \
+            "evolution requires a Git source checkout at the build-time workspace; \
                      see docs/DEPLOYMENT.md",
         )
     })?;
     if !root.join(".git").is_dir() {
         return Err(invalid(
-            "[evolution] requires a primary Git checkout (.git directory) at the \
+            "evolution requires a primary Git checkout (.git directory) at the \
                      build-time workspace; linked worktrees are not supported; see \
                      docs/DEPLOYMENT.md",
         ));
@@ -1054,7 +1182,7 @@ fn checkout_query_error(
     match error {
         crate::adapters::worktree::git::GitCommandError::NotRunnable(_) => {
             crate::contracts::errors::StorageError::PreconditionFailed {
-                reason: "git cannot be run against the [evolution] source checkout; Git must be \
+                reason: "git cannot be run against the evolution source checkout; Git must be \
                          installed and executable; see docs/DEPLOYMENT.md"
                     .to_string(),
             }
@@ -1065,7 +1193,7 @@ fn checkout_query_error(
 
 fn checkout_error() -> crate::contracts::errors::StorageError {
     crate::contracts::errors::StorageError::InvalidConfiguration {
-        reason: "[evolution] requires a primary Git checkout (.git directory) at the \
+        reason: "evolution requires a primary Git checkout (.git directory) at the \
                  build-time workspace that Git recognizes as the repository root; linked \
                  worktrees are not supported; see docs/DEPLOYMENT.md"
             .to_string(),
@@ -1077,6 +1205,7 @@ async fn build_persistent_with_registry(
     registry: Option<EngineCatalog>,
     governance: ToolGovernance,
     core_source_override: Option<&Path>,
+    review_host: Option<Arc<dyn ReviewHost>>,
 ) -> Result<
     (
         Composition,
@@ -1108,25 +1237,60 @@ async fn build_persistent_with_registry(
     // must fail startup before migration or reconciliation changes any persisted Task or
     // approval (reconciliation prunes approvals of Tasks it suspends).
     let core_inputs = preflight_core(config, core_source_override)?;
+    let bindings = governance.resolve_verifiers()?;
+    let directory = config
+        .agent_dir()
+        .map(AgentDirectory::load)
+        .transpose()
+        .map_err(|_| StorageError::InvalidConfiguration {
+            reason: "invalid agent directory; check it with octog agents validate".to_string(),
+        })?;
+    let timeouts = agent_wait_timeouts(
+        directory
+            .as_ref()
+            .and_then(|dir| dir.spec.guardrails.ask_timeout),
+    )?;
     let pool = open(&config.database_path()).await?;
     migration_delta_after_second_run(&pool).await?;
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     reconciliation.startup_reconciliation().await?;
+    // Recovery commits independently. No verifier runs until the original service
+    // starts, and no database transaction is held while consulting an external reader.
+    let candidates = if bindings.is_empty() {
+        Vec::new()
+    } else {
+        let tools = bindings.keys().cloned().collect::<Vec<_>>();
+        match SqliteCandidates(pool.clone())
+            .candidates(&tools, reconciliation::MAX_LOOKUPS)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                tracing::warn!("operation review snapshot unavailable; leaving tasks suspended");
+                Vec::new()
+            }
+        }
+    };
     let permission_handler: Arc<dyn PermissionHandler> = Arc::new(
         NamedPolicyPermissionHandler::new(governance.policies().to_vec()),
     );
     let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    // Use the same validated declaration and launcher descriptors for D7 and dispatch.
+    let commands = harness_launch_commands(config);
+    let root_vendor = directory.as_ref().and_then(|agent| {
+        commands
+            .iter()
+            .find(|(id, _)| id == &agent.spec.executor.config.harness)
+            .and_then(|(_, command)| command.vendor.clone())
+    });
     // The `sys_*` orchestration tools sit upstream of the governed executor (RFC 0006 §2.5
     // item 5): every call still passes the PermissionHandler and gets its `Executing` row
     // before the orchestrator runs. The router forwards every other tool to the MCP proxy.
-    let orchestration = Arc::new(build_orchestration(
-        config,
-        &pool,
-        core_inputs.as_ref(),
-        None,
-    ));
+    let orchestration =
+        build_orchestration(config, &pool, core_inputs.as_ref(), directory, commands)
+            .with_ask_timeout_millis(timeouts.parent_millis);
     let upstream = Arc::new(SystemToolRouter::new(
-        orchestration,
+        Arc::new(orchestration),
         Arc::new(McpToolProxy::new(governance.mcp_servers().to_vec())),
     ));
     let governed_executor: Arc<dyn ToolExecutor> = Arc::new(LedgerBoundToolExecutor::new(
@@ -1147,13 +1311,13 @@ async fn build_persistent_with_registry(
     let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
     let evolution_skill = match config.evolution() {
         Some(evolution) => {
-            // Every [evolution] configuration failure exits with the same code as Tool/Core.
+            // Every evolution configuration failure exits with the same code as Tool/Core.
             let precondition = |error: crate::contracts::evolution_skill::SkillFileError| {
                 crate::contracts::errors::StorageError::InvalidConfiguration {
                     reason: error.to_string(),
                 }
             };
-            // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6).
+            // `evolution` paths are stored relative to `data_dir` (RFC 0268 section 6).
             let data_dir = config.data_dir();
             let skills_dir = data_dir.join(evolution.skills_dir());
             let audit_dir = data_dir.join(evolution.audit_repo_dir());
@@ -1166,8 +1330,8 @@ async fn build_persistent_with_registry(
         }
         None => None,
     };
-    // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6). This is the
-    // only assembly of the Docker Sandbox adapter; without `[evolution]` nothing Tool exists.
+    // `evolution` paths are stored relative to `data_dir` (RFC 0268 section 6). This is the
+    // only assembly of the Docker Sandbox adapter; without `evolution` nothing Tool exists.
     let evolution_tool = config.evolution().map(|evolution| {
         let tool = evolution.tool();
         Arc::new(
@@ -1191,20 +1355,54 @@ async fn build_persistent_with_registry(
     let notice_metrics = Arc::new(NoticeMetrics::default());
     notice_metrics.record_unknown(recovered_notices);
     let task_ledger = SqliteTaskLedger::new(pool.clone());
+    // Validate all rows through grouped predicates and parse each status at
+    // startup. Subsequent readiness probes read at most one task.
+    task_ledger.task_summary(&[]).await?;
+    let approvals = SqliteApprovalRepository::new(pool.clone());
+    composition.approval_control = Some(
+        ApprovalControl::new(
+            approvals.clone(),
+            task_ledger.clone(),
+            Arc::new(std::sync::Mutex::new(ScopedTokenManager::new())),
+        )
+        .with_ask_timeout_millis(timeouts.approval_millis),
+    );
     let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
     let watchdog_feed = TaskWatchdogFeed::new(64);
     let watchdog = Arc::new(
-        TaskWatchdog::new(
+        TaskWatchdog::paged(
             Arc::new(task_ledger.clone()),
             Duration::from_secs(5),
             Duration::from_secs(300),
         )
+        .with_approval_expiry(Arc::new(approvals))
         .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
     );
-    let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
+    let health_ledger = task_ledger.clone();
+    let health = Arc::new(StorageReadiness::from_probe(move || {
+        let ledger = health_ledger.clone();
+        async move { ledger.probe().await }
+    }));
     let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
-    let operation_review_host =
-        Arc::new(OperationReviewHostService::new(operation_review_repository));
+    let operation_review_host = Arc::new(OperationReviewHostService::new(
+        operation_review_repository.clone(),
+    ));
+    let repository = operation_review_repository.clone();
+    let submit: ReviewSubmit = Arc::new(move |target, request| {
+        let service = OperationReviewHostService::new(Arc::new(repository.for_target(target)));
+        Box::pin(async move {
+            service.submit(request).await.map_err(|error| match error {
+                OperationReviewHostError::Repository(error) => error,
+                OperationReviewHostError::InvalidRequest(_) => {
+                    StorageError::OperationReviewRejected {
+                        reason: "invalid review request".into(),
+                    }
+                }
+            })
+        })
+    });
+    let review_routes =
+        operation_review::router(review_host, operation_review_repository.clone(), submit);
     let resource_locks = SqliteResourceLockRepository::new(pool.clone());
     let outbox = SqliteOutbox::new(pool.clone());
     let publisher = std::sync::Arc::new(
@@ -1243,11 +1441,11 @@ async fn build_persistent_with_registry(
         ))
     };
     // Phase 21 Core (RFC 0268 section 4): the only assembly of the Git Core Worktree adapter and
-    // the cargo gate runner, inside the same `[evolution]` guard. The Worktree root is
+    // the cargo gate runner, inside the same `evolution` guard. The Worktree root is
     // relative to `data_dir`; the source checkout is the workspace this binary was built from
     // (RFC 0268 section 6 has no setting for it). The scheduler re-acquires the Task's own
     // declared resources on resume, so no additional resource is pinned here.
-    // Fail fast when `[evolution]` is configured: without a Git checkout the Core pipeline
+    // Fail fast when `evolution` is configured: without a Git checkout the Core pipeline
     // could never create a Worktree. `core_source_override` is a seam for the composition
     // tests; production passes `None` and gets the build-time workspace.
     let evolution_core = config
@@ -1292,12 +1490,12 @@ async fn build_persistent_with_registry(
             .map(str::to_string)
             .collect(),
     )
+    .with_task_summary(|ledger, selected| Box::pin(ledger.task_summary(selected)))
     .with_clock(Arc::new(system_epoch_millis));
     composition.watchdog = Some(watchdog.clone());
     composition.watchdog_feed = Some(watchdog_feed.clone());
     composition.health = Some(health.clone());
-    // The main service ships no authenticator, so every trusted-host route fails closed. Wiring
-    // them anyway keeps the routes reachable and proves the rejection path is the one in force.
+    // A review grant does not authorize retention. The standalone service has neither grant.
     let retention_repository = Arc::new(SqliteRetentionOrchestrationRepository::new(pool.clone()));
     let trusted_host_routes = crate::runtime::retention_orchestration_http::router(
         TrustedHostAuthorizationExtractor::Unauthorized,
@@ -1319,6 +1517,7 @@ async fn build_persistent_with_registry(
     ))
     .with_watchdog_feed(watchdog_feed, ingress.clone())
     .with_trusted_host_routes(trusted_host_routes)
+    .with_trusted_host_routes(review_routes)
     .with_inbox(notice_repository.clone())
     .build();
     composition.monitoring = Some(monitor);
@@ -1329,6 +1528,17 @@ async fn build_persistent_with_registry(
         .with_task(move |background| {
             Box::pin(async move { publisher_for_service.run(background).await })
         });
+    if !candidates.is_empty() {
+        let submitter = Arc::new(SystemReviews {
+            repository: operation_review_repository,
+            bindings: bindings.clone(),
+        });
+        service = service.with_task(move |background| {
+            Box::pin(reconciliation::run(
+                candidates, bindings, submitter, background,
+            ))
+        });
+    }
     if let Some(watcher) = signal_monitor.clone() {
         service = service
             .with_task(move |background| Box::pin(async move { watcher.run(background).await }));
@@ -1383,7 +1593,7 @@ async fn build_persistent_with_registry(
                 inputs.worktree_root.join("reviews"),
                 // The implementer vendor is the vendor of the harness the root agent runs on;
                 // it is recorded per snapshot so D7 compares what actually ran.
-                root_harness_vendor(config),
+                root_vendor,
             )),
             Arc::new(SqliteReviewSnapshotRepository::new(
                 pool.clone(),
@@ -1394,9 +1604,32 @@ async fn build_persistent_with_registry(
     Ok((composition, publisher))
 }
 
+struct AgentWaitTimeouts {
+    parent_millis: u64,
+    approval_millis: Option<u64>,
+}
+
+/// With no agent setting, the parent still has a bounded wait but approvals do not expire.
+fn agent_wait_timeouts(seconds: Option<u64>) -> Result<AgentWaitTimeouts, StorageError> {
+    let approval_millis = seconds
+        .map(|seconds| {
+            seconds
+                .checked_mul(1_000)
+                .filter(|millis| i64::try_from(*millis).is_ok())
+                .ok_or_else(|| StorageError::InvalidConfiguration {
+                    reason: "guardrails.ask_timeout exceeds the supported duration".to_string(),
+                })
+        })
+        .transpose()?;
+    Ok(AgentWaitTimeouts {
+        parent_millis: approval_millis.unwrap_or(DEFAULT_ASK_TIMEOUT_MILLIS),
+        approval_millis,
+    })
+}
+
 /// The production `SubTaskOrchestrator` over the SQLite orchestration stores.
 ///
-/// The agent directory comes from `[agent_defaults] agent_dir`; when it is configured but
+/// The agent directory comes from `agent_defaults.agent_dir`; when it is configured but
 /// cannot be loaded, startup fails rather than silently offering no spawnable peer. The
 /// process-stop probe is the local one (C-18); on Windows it conservatively keeps a live PID
 /// alive, so a cancel of a live worker is reported unconfirmed there.
@@ -1404,24 +1637,14 @@ fn build_orchestration(
     config: &Config,
     pool: &crate::adapters::storage::sqlite::Pool,
     core_inputs: Option<&CoreInputs>,
-    run: Option<(AgentDirectory, Harnesses)>,
+    directory: Option<AgentDirectory>,
+    commands: Vec<(String, LaunchCommand)>,
 ) -> SubTaskOrchestrator<
     SqliteSubTaskRepository,
     SqliteAgentInbox,
     SqliteParentWaitRepository,
     SqliteTaskLedger,
 > {
-    let (directory, harnesses) = match run {
-        Some((directory, snapshot)) => (Some(directory), snapshot),
-        None => (
-            config.agent_dir().map(|dir| {
-                AgentDirectory::load(dir).unwrap_or_else(|error| {
-                    panic!("agent directory {} is invalid: {error}", dir.display())
-                })
-            }),
-            Harnesses::Declarations(unverified_harnesses()),
-        ),
-    };
     let (agents, root_harness): (Arc<dyn AgentResolver>, String) = match directory {
         Some(directory) => {
             let harness = directory.spec.executor.config.harness.clone();
@@ -1451,34 +1674,23 @@ fn build_orchestration(
                     Arc::new(system_epoch_millis),
                 )) as Arc<dyn ChildWorktrees>
             }),
-            launcher: Some(
-                Arc::new(LocalWorkerLauncher::new(harness_launch_commands(config)))
-                    as Arc<dyn WorkerLauncher>,
-            ),
+            launcher: Some(Arc::new(LocalWorkerLauncher::new(commands)) as Arc<dyn WorkerLauncher>),
             baselines: Some(Arc::new(SqliteWorktreeBaselineRepository::new(
                 pool.clone(),
             ))),
         },
         Arc::new(system_epoch_millis),
-    )
-    .with_harnesses(harnesses);
-    // The operator standing authorization (RFC §2.3) is declared under `[agent_defaults]`.
+    );
+    // The operator standing authorization (RFC §2.3) is declared under `agent_defaults`.
     // The TTL is converted from seconds to milliseconds because the persisted deadline is
     // compared against the epoch-millisecond clock (RFC §2.4 unit rule).
-    if let Some(grant) = config.standing_authorization() {
-        let purpose = crate::contracts::orchestration::Purpose::parse(&grant.purpose)
-            .unwrap_or_else(|| {
-                panic!(
-                    "invalid standing_authorization_purpose `{}`: expected one of implement, review, explore, search",
-                    grant.purpose
-                )
-            });
+    if let Some(grant) = config.validated_standing_authorization() {
         orchestrator = orchestrator.with_operator_grant(OperatorGrant {
             principal: "operator".to_string(),
             harness_id: root_harness,
-            purpose,
-            tool_set: serde_json::to_string(&grant.tools).expect("tool names serialize"),
-            ttl_millis: grant.ttl_secs.saturating_mul(1000),
+            purpose: grant.purpose,
+            tool_set: serde_json::to_string(&grant.settings.tools).expect("tool names serialize"),
+            ttl_millis: grant.settings.ttl_secs.saturating_mul(1000),
         });
     }
     orchestrator
@@ -1489,16 +1701,12 @@ fn build_orchestration(
 /// Resolution is the same one the engine registry uses, so a child is always started by the
 /// launcher its harness resolves to, never by a separately configured command.
 fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
-    let allowlisted = match std::env::var_os(config::ENV_SIGNAL_SOURCES_FILE) {
-        Some(path) => config::agent_defaults_from_file(Some(&path))
-            .map_err(|error| anyhow::anyhow!("{}: {error}", Path::new(&path).display()))
-            .expect("the agent defaults file was validated at startup"),
-        None => Vec::new(),
-    };
+    // Use the settings validated before opening storage. Re-reading the YAML here could
+    // reject a different version of the file after reconciliation has already committed.
     let loaded = plugin::load(&plugin::PluginDiscovery {
         user_level_dir: config::user_plugin_dir(),
-        cli_enabled: config.workspace_plugin_paths().to_vec(),
-        allowlisted,
+        allowlisted: config.workspace_plugin_paths().to_vec(),
+        ..Default::default()
     });
     let plugins = loaded.list();
     descriptor::builtins()
@@ -1516,20 +1724,6 @@ fn harness_launch_commands(config: &Config) -> Vec<(String, LaunchCommand)> {
             )
         })
         .collect()
-}
-
-/// The model vendor of the harness the root agent resolves to (RFC D7), when declared.
-fn root_harness_vendor(config: &Config) -> Option<String> {
-    let root_harness = match config.agent_dir() {
-        Some(dir) => AgentDirectory::load(dir)
-            .ok()
-            .map(|directory| directory.spec.executor.config.harness.clone())?,
-        None => return None,
-    };
-    harness_launch_commands(config)
-        .into_iter()
-        .find(|(id, _)| *id == root_harness)
-        .and_then(|(_, command)| command.vendor)
 }
 
 /// The agent resolver used when no agent directory is declared: nothing is spawnable.
@@ -1823,6 +2017,180 @@ impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueStat
     }
 }
 
+#[cfg(test)]
+mod monitoring_tests {
+    use super::*;
+    use crate::contracts::models::{TaskId, TaskStatus};
+    use crate::contracts::ports::{CreateTaskRequest, TaskRepository, TaskTransition};
+    use crate::runtime::watchdog::TaskTimeoutSink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn monitoring_keeps_the_aggregate_with_either_builder_order() {
+        use crate::contracts::ports::RuntimeMonitoring;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("octog.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
+        let ledger = SqliteTaskLedger::new(pool.clone());
+        for (id, status) in [
+            ("queued", TaskStatus::Queued),
+            ("failed", TaskStatus::Failed),
+        ] {
+            ledger
+                .create(CreateTaskRequest {
+                    task_id: TaskId::new(id),
+                    status,
+                    created_at_millis: 1,
+                })
+                .await
+                .unwrap();
+        }
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let with_reader =
+            |monitor: RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>| {
+                monitor.with_task_summary(|ledger, selected| {
+                    READS.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(ledger.task_summary(selected))
+                })
+            };
+        fn queued(status: TaskStatus) -> bool {
+            status == TaskStatus::Queued
+        }
+        for reader_first in [true, false] {
+            let monitor = RuntimeStatusMonitor::new(
+                ledger.clone(),
+                SqliteResourceLockRepository::new(pool.clone()),
+                RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let monitor = if reader_first {
+                with_reader(monitor).with_error_source(queued)
+            } else {
+                with_reader(monitor.with_error_source(queued))
+            };
+            let before = READS.load(Ordering::Relaxed);
+            let snapshot = monitor.snapshot().await.unwrap();
+            assert_eq!(READS.load(Ordering::Relaxed), before + 1);
+            assert_eq!(
+                snapshot.tasks.recent_failed_task_id.as_deref(),
+                Some("queued")
+            );
+        }
+    }
+
+    // Deterministically interleave committed state transitions after A times out and
+    // before the watchdog reaches B on the same page of the persistent store.
+    struct RequeueAfterFirst(SqliteTaskLedger);
+    impl TaskTimeoutSink for RequeueAfterFirst {
+        fn timed_out(&self, id: &str) {
+            if id != "a" {
+                return;
+            }
+            let ledger = self.0.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        use TaskStatus::{Queued, Running, WaitingApproval};
+                        for (from, to) in [
+                            (Running, WaitingApproval),
+                            (WaitingApproval, Queued),
+                            (Queued, Running),
+                        ] {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64;
+                            ledger
+                                .commit_transition(TaskTransition {
+                                    task_id: TaskId::new("b"),
+                                    from,
+                                    to,
+                                    event_kind: format!("test.{}", to.as_str()),
+                                    event_payload: "{}".into(),
+                                    outbox_event_id: format!("b-{}", to.as_str()),
+                                    outbox_topic: "task.lifecycle".into(),
+                                    timestamp_millis: now,
+                                })
+                                .await
+                                .unwrap();
+                        }
+                        let fresh = ledger.get(&TaskId::new("b")).await.unwrap();
+                        assert_eq!(fresh.status, Running);
+                        assert!(fresh.updated_at_millis > 1);
+                    });
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewed_task_must_not_time_out_from_an_old_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("octog.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
+        let ledger = SqliteTaskLedger::new(pool);
+        for id in ["a", "b"] {
+            ledger
+                .create(CreateTaskRequest {
+                    task_id: TaskId::new(id),
+                    status: TaskStatus::Running,
+                    created_at_millis: 1,
+                })
+                .await
+                .unwrap();
+        }
+        let watcher = TaskWatchdog::paged(
+            Arc::new(ledger.clone()),
+            Duration::from_secs(5),
+            Duration::from_secs(300),
+        )
+        .with_timeout_sink(Arc::new(RequeueAfterFirst(ledger.clone())));
+        let expired = watcher.scan().await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].task_id.as_str(), "a");
+        let b = ledger.get(&TaskId::new("b")).await.unwrap();
+        assert_eq!(b.status, TaskStatus::Running);
+        let events = ledger.events(&b.task_id).await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|event| event.kind != "task.timeout"));
+    }
+}
+
+#[cfg(test)]
+mod agent_wait_tests {
+    use super::{DEFAULT_ASK_TIMEOUT_MILLIS, StorageError, agent_wait_timeouts};
+
+    #[test]
+    fn agent_wait_defaults_apply_only_to_the_parent() {
+        let defaults = agent_wait_timeouts(None).unwrap();
+        assert_eq!(defaults.parent_millis, DEFAULT_ASK_TIMEOUT_MILLIS);
+        assert_eq!(defaults.approval_millis, None);
+        for (seconds, millis) in [(0, 0), (2, 2_000), (86_400, 86_400_000)] {
+            let configured = agent_wait_timeouts(Some(seconds)).unwrap();
+            assert_eq!(configured.parent_millis, millis);
+            assert_eq!(configured.approval_millis, Some(millis));
+        }
+    }
+
+    #[test]
+    fn agent_wait_rejects_unrepresentable_durations() {
+        for value in [i64::MAX as u64 / 1_000 + 1, u64::MAX] {
+            assert!(matches!(
+                agent_wait_timeouts(Some(value)),
+                Err(StorageError::InvalidConfiguration { .. })
+            ));
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1931,8 +2299,8 @@ mod tests {
         let data_directory = tempfile::TempDir::new().expect("tempdir");
         let root = tempfile::TempDir::new().expect("root");
         std::fs::write(root.path().join("entry.txt"), "external change").expect("write input");
-        let toml = format!(
-            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='{}'",
+        let yaml = format!(
+            "signal_sources:\n  - id: docs\n    kind: directory\n    root: '{}'\n",
             root.path().display()
         );
         let config = Config::new(data_directory.path())
@@ -1940,7 +2308,7 @@ mod tests {
                 EngineRouting::new("llm:signal-probe", "llm:signal-probe"),
                 FallbackPolicy::default(),
             )
-            .with_signal_sources_toml(&toml)
+            .with_signal_sources_yaml(&yaml)
             .expect("configuration");
         let engine_calls = Arc::new(AtomicUsize::new(0));
         let tool = Arc::new(ProbeTool {
@@ -1957,6 +2325,7 @@ mod tests {
             &config,
             Some(registry),
             ToolGovernance::default(),
+            None,
             None,
         )
         .await
@@ -2123,7 +2492,8 @@ mod preflight_tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config::new(temp.path());
         let pool = open(&config.database_path()).await.unwrap();
-        let service = build_orchestration(&config, &pool, None, Some((directory, snapshot)));
+        let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new())
+            .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
         let result = service
             .session_send(
@@ -2191,18 +2561,12 @@ mod preflight_tests {
             data.is_relative(),
             "fixture data directory must be relative"
         );
-        let toml = format!(
-            "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-             [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-             timeout_millis = 30000\n\
-             [evolution.core]\nstable_commit = \"{}\"\n\
-             allowed_paths = [\"src/runtime/\"]\n\
-             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
+        let yaml = format!(
+            "evolution:\n  skills_dir: skills\n  audit_repo_dir: evolution-audit\n  tools_registry: tools/registry.json\n  worktree_root: worktrees\n  tool:\n    cpu_count: 1\n    memory_bytes: 268435456\n    process_limit: 64\n    timeout_millis: 30000\n  core:\n    stable_commit: \"{}\"\n    allowed_paths:\n      - src/runtime/\n    gate_timeout_millis: 1800000\n    worktree_retention_millis: 604800000\n",
             "e".repeat(40)
         );
         let config = Config::new(&data)
-            .with_signal_sources_toml(&toml)
+            .with_signal_sources_yaml(&yaml)
             .expect("config");
         let inputs = preflight_core(&config, Some(&root))
             .expect("preflight")
@@ -2300,15 +2664,9 @@ mod preflight_tests {
     }
 
     fn evolution_config(data_dir: &Path) -> Config {
-        let toml = "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-             [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
-             timeout_millis = 30000\n\
-             [evolution.core]\nstable_commit = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
-             allowed_paths = [\"src/runtime/\"]\n\
-             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n";
+        let yaml = "evolution:\n  skills_dir: skills\n  audit_repo_dir: evolution-audit\n  tools_registry: tools/registry.json\n  worktree_root: worktrees\n  tool:\n    cpu_count: 1\n    memory_bytes: 268435456\n    process_limit: 64\n    timeout_millis: 30000\n  core:\n    stable_commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    allowed_paths:\n      - src/runtime/\n    gate_timeout_millis: 1800000\n    worktree_retention_millis: 604800000\n";
         Config::new(data_dir)
-            .with_signal_sources_toml(toml)
+            .with_signal_sources_yaml(yaml)
             .expect("config")
     }
 }

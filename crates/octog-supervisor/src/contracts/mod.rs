@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Port traits (`ProcessRunner` / `Prober` / `GitCheckout` / `AnchorStore` / `Clock`), the values
-//! they exchange and the text parser of the `[supervisor]` configuration (RFC 0269 §4b).
+//! they exchange and the configuration error (RFC 0269 §4b, §9).
 //!
 //! Nothing here names an infrastructure crate: the traits return boxed futures built from `std`
 //! so the executor in `bootstrap/` drives any implementation, real or scripted, the same way.
@@ -175,7 +175,7 @@ pub trait Clock: Send + Sync {
     fn sleep(&self, millis: u64) -> BoxFuture<'static, ()>;
 }
 
-/// Error of `[supervisor]` configuration parsing; carries key names and static reasons only,
+/// Error of `supervisor` configuration parsing; carries key names and static reasons only,
 /// never a configured value (RFC 0269 §9).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -225,71 +225,5 @@ impl ConfigError {
             Self::ForbiddenEnvName { .. } => "ForbiddenEnvName",
             Self::NamedKeyNotListed { .. } => "NamedKeyNotListed",
         }
-    }
-}
-
-/// Parses the `[supervisor]` configuration text into the pairs
-/// [`crate::domain::decision::SupervisorConfig::from_pairs`]
-/// consumes. Accepted lines: blank, `#`/`;` comments, `[supervisor]`, `[supervisor.probe]` (keys
-/// below it get the `probe.` prefix) and `key = value` with optional double quotes around the
-/// value. Anything else is a `ConfigError` that names the key or section only, never a value.
-pub fn parse_config_text(text: &str) -> Result<Vec<(String, String)>, ConfigError> {
-    let mut pairs = Vec::new();
-    let mut section = String::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(name) = line
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            section = match name.trim() {
-                "supervisor" => String::new(),
-                "supervisor.probe" => "probe.".to_owned(),
-                other => {
-                    // A section header is free text: only a key-shaped name is echoed, anything
-                    // else (a path, an assignment) is reported as redacted (RFC 0269 §9).
-                    return Err(ConfigError::UnknownKey {
-                        key: format!("[{}]", key_or_redacted(other.trim())),
-                    });
-                }
-            };
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(ConfigError::UnknownKey {
-                key: key_or_redacted(line),
-            });
-        };
-        let key = key.trim();
-        if !is_key_name(key) {
-            return Err(ConfigError::UnknownKey {
-                key: key_or_redacted(key),
-            });
-        }
-        let mut value = value.trim();
-        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-            value = &value[1..value.len() - 1];
-        }
-        pairs.push((format!("{section}{key}"), value.trim().to_owned()));
-    }
-    Ok(pairs)
-}
-
-/// Key names are `[A-Za-z0-9_.]`; a line that is not one is reported as a redacted key.
-fn is_key_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
-}
-
-fn key_or_redacted(value: &str) -> String {
-    if is_key_name(value) && value.len() <= 64 {
-        value.to_owned()
-    } else {
-        "Redacted".to_owned()
     }
 }

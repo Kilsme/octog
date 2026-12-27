@@ -12,6 +12,7 @@ use crate::contracts::ports::{RuntimeMonitoring, ServiceHealth, TaskManagement};
 
 pub mod health_api;
 pub mod inbox_api;
+pub mod operation_review;
 pub mod protocol;
 pub mod status_api;
 pub mod task_api;

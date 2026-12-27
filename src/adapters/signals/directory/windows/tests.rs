@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::*;
+use crate::contracts::signals::{ExternalSignal, SignalFileState};
 
 fn write(root: &Path, rel: &str, content: &[u8]) {
     let path = root.join(rel);
@@ -79,6 +80,7 @@ fn baseline_yields_one_signal_per_non_empty_regular_file() {
     assert_eq!(signals[0].key, "a.txt");
     assert_eq!(signals[1].key, "sub/b.txt");
     assert_eq!(signals[0].headline, "a.txt");
+    assert_eq!(signals[1].headline, "b.txt");
     assert_eq!(files.len(), 3);
     assert_eq!(cursor.resume_after, None);
     assert!(!budget_exhausted);
@@ -289,6 +291,35 @@ fn root_through_junction_is_rejected_and_ancestor_junctions_are_allowed() {
     assert!(nested.root().ends_with("root\\sub"));
     assert_eq!(changed(nested.scan(None).unwrap()).0.len(), 1);
     fs::remove_dir(link).unwrap();
+}
+
+#[test]
+fn a_sharing_violation_keeps_the_last_successful_counters_until_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "a", b"a");
+    write(root, "b", b"b");
+    let source = source(root);
+    source.scan(None).unwrap();
+    let prior = source.counters();
+    assert_eq!(prior.files_read, 2);
+
+    let exclusive = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(root.join("b"))
+        .unwrap();
+    assert!(matches!(
+        source.scan(None),
+        Err(SignalSourceError::Transport { .. })
+    ));
+    assert_eq!(source.counters(), prior);
+    drop(exclusive);
+    write(root, "c", b"c");
+    source.scan(None).unwrap();
+    assert_eq!(source.counters().files_read, 3);
 }
 
 #[test]

@@ -20,6 +20,52 @@ use octog::contracts::ports::{
 };
 use tempfile::TempDir;
 
+fn grant_yaml(purpose: &str) -> String {
+    format!(
+        "agent_defaults:\n  standing_authorization_purpose: '{purpose}'\n  standing_authorization_tools: [sys_read_inbox]\n  standing_authorization_ttl_secs: 60\n"
+    )
+}
+
+fn invalid_grants() -> [String; 5] {
+    [
+        grant_yaml("PRIVATE_PURPOSE"),
+        grant_yaml(""),
+        "agent_defaults:\n  standing_authorization_purpose:\n".into(),
+        "agent_defaults:\n  standing_authorization_purpose: null\n".into(),
+        "agent_defaults:\n  standing_authorization_purpose: ~\n  standing_authorization_tools: null\n  standing_authorization_ttl_secs:\n".into(),
+    ]
+}
+
+fn start_with_grant(dir: &std::path::Path, yaml: &str, expected: i32) {
+    let settings = dir.join("settings.yaml");
+    std::fs::write(&settings, yaml).unwrap();
+    // A valid configuration reaches bind after reconciliation and exits with 4. Holding
+    // the port also prevents a broken validation path from starting a long-lived service.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_octog"));
+    command.current_dir(dir).env_clear();
+    #[cfg(windows)]
+    command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    let output = command
+        .env("OCTOG_HOME", dir.join("home"))
+        .env("OCTOG_DATA_DIR", dir)
+        .env("OCTOG_SIGNAL_SOURCES_FILE", settings)
+        .env("OCTOG_SERVICE_BIND", held.local_addr().unwrap().to_string())
+        .output()
+        .expect("run octog");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(expected), "{stderr}");
+    if expected == 2 {
+        assert!(
+            stderr.contains("standing_authorization_purpose"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        assert!(!stderr.contains("PRIVATE_PURPOSE"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE_PURPOSE"));
+    }
+}
+
 async fn pool() -> (sqlx::SqlitePool, TempDir) {
     let temp = TempDir::new().expect("temporary directory");
     let pool = open(&temp.path().join("octog.db"))
@@ -312,6 +358,60 @@ async fn a07_executing_operations_reconcile_to_unknown_and_suspend_the_task() {
     assert_eq!(second.tasks_suspended, 0);
 }
 
+#[test]
+fn invalid_grant_purpose_creates_no_database() {
+    for yaml in invalid_grants() {
+        let dir = TempDir::new().unwrap();
+        start_with_grant(dir.path(), &yaml, 2);
+        assert!(!dir.path().join("octog.db").exists());
+    }
+}
+
+#[tokio::test]
+async fn invalid_grant_purpose_preserves_the_ledger_until_corrected() {
+    let (pool, dir) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    seed_granted_approval(&pool, "task").await;
+    SqliteOperationLedger::new(pool.clone())
+        .begin_execution(execution_request("task", "ticket"))
+        .await
+        .expect("commit the interrupted operation");
+
+    // Compare on one connection so any other connection's commit, including cleanup of
+    // the approval, ticket, event or Outbox row, would change the observed data version.
+    let mut observer = pool.acquire().await.unwrap();
+    let version = sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+        .fetch_one(&mut *observer)
+        .await
+        .unwrap();
+    for yaml in invalid_grants() {
+        start_with_grant(dir.path(), &yaml, 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA data_version")
+                .fetch_one(&mut *observer)
+                .await
+                .unwrap(),
+            version
+        );
+        assert_eq!(task_status(&pool, "task").await, "running");
+        assert_eq!(operation_status(&pool, "operation").await, "Executing");
+    }
+    for _ in 0..2 {
+        start_with_grant(dir.path(), &grant_yaml("review"), 4);
+        assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+        assert_eq!(operation_status(&pool, "operation").await, "Unknown");
+        let counts = sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM operations),
+                    (SELECT COUNT(*) FROM task_events WHERE kind = 'reconciled'),
+                    (SELECT COUNT(*) FROM outbox WHERE topic = 'task.lifecycle')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1, 1), "no replay or duplicate recovery");
+    }
+}
+
 #[tokio::test]
 async fn a08_running_without_uncertain_effects_requeues_the_task() {
     let (pool, _temp) = pool().await;
@@ -340,16 +440,15 @@ async fn a09_waiting_approval_suspends_instead_of_replaying() {
 async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
     let (pool, _temp) = pool().await;
     seed_task(&pool, "task", "running").await;
+    seed_task(&pool, "done", "completed").await;
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('lock', 'task', 0)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) VALUES
+         ('expired', 'done', 'attempt-done', 9000), ('boundary', 'task', 'attempt', 10000),
+         ('missing', 'gone', 'attempt-gone', 130000), ('requeued', 'task', 'attempt', 130000)",
     )
     .execute(&pool)
     .await
-    .expect("seed expired lock");
-    sqlx::query("INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('orphan', 'gone', 100)")
-        .execute(&pool)
-        .await
-        .expect("seed orphan lock");
+    .expect("seed expired and orphaned locks");
     let outbox = SqliteOutbox::new(pool.clone());
     outbox
         .append(OutboxMessage {
@@ -362,19 +461,23 @@ async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
         .expect("append");
     let reconciliation = SqliteStartupReconciliation::new(pool.clone());
     let first = reconciliation
-        .startup_reconciliation()
+        .startup_reconciliation_at(10000)
         .await
         .expect("first run");
-    assert_eq!(first.pending_outbox, 1);
+    assert_eq!(first.pending_outbox, 2, "existing message plus recovery");
+    assert_eq!(first.expired_locks_removed, 2);
+    assert_eq!(first.orphan_locks_removed, 2);
     let locks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM resource_locks")
         .fetch_one(&pool)
         .await
         .expect("locks");
     assert_eq!(locks, 0);
     let second = reconciliation
-        .startup_reconciliation()
+        .startup_reconciliation_at(10000)
         .await
         .expect("second run");
+    assert_eq!(second.expired_locks_removed, 0);
+    assert_eq!(second.orphan_locks_removed, 0);
     assert_eq!(second.pending_outbox, first.pending_outbox);
 }
 
@@ -406,7 +509,11 @@ async fn a11_crash_points_one_two_three_four_and_nine_recover_deterministically(
         .await
         .expect("point 2");
     assert_eq!(task_status(&pool, "crash-after-commit").await, "queued");
-    assert_eq!(outbox.pending().await.expect("pending").len(), 1);
+    let pending = outbox.pending().await.expect("pending");
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|row| row.event_id == "committed"));
+    assert!(pending.iter().any(|row| row.topic == "task.lifecycle"
+        && row.event_id == "task-reconciled-crash-after-commit-1"));
 
     seed_task(&pool, "crash-executing", "running").await;
     sqlx::query("INSERT INTO attempts (id, task_id, session_id, reason, started_at) VALUES ('attempt-executing', 'crash-executing', 'session', 'initial', 1)").execute(&pool).await.expect("seed attempt");
@@ -478,4 +585,62 @@ async fn complete_execution_records_unknown_without_replaying() {
         .await
         .expect("reconcile");
     assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+}
+
+#[tokio::test]
+async fn recovery_publishes_every_real_transition_once_with_its_commit_time() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    let recovery = SqliteStartupReconciliation::new(pool.clone());
+    for (now, expected) in [(10000, 1), (20000, 2)] {
+        let first = recovery.startup_reconciliation_at(now).await.unwrap();
+        assert_eq!(first.tasks_requeued, 1);
+        let again = recovery.startup_reconciliation_at(now + 1).await.unwrap();
+        assert_eq!(again.tasks_requeued, 0);
+        assert_eq!(again.pending_outbox, expected);
+        let rows = sqlx::query_as::<_, (String, i64, i64, i64, String)>(
+            "SELECT t.status,t.updated_at,e.created_at,o.created_at,o.payload FROM tasks t
+             JOIN task_events e ON t.id=e.task_id
+             JOIN outbox o ON o.payload=e.payload AND o.created_at=e.created_at
+             WHERE t.id='task' AND e.kind='reconciled' AND o.topic='task.lifecycle'
+             ORDER BY e.seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), expected);
+        let (status, updated, event, outbox, payload) = rows.last().unwrap();
+        assert_eq!(status, "queued");
+        assert_eq!([*updated, *event, *outbox], [now as i64; 3]);
+        let value: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(value["task_id"], "task");
+        assert_eq!(value["to"], "queued");
+        if expected == 1 {
+            sqlx::query("UPDATE tasks SET status='running' WHERE id='task'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_outbox_failure_rolls_back_state_and_event() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    sqlx::query(
+        "CREATE TRIGGER stop_recovery BEFORE INSERT ON outbox
+        BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let recovery = SqliteStartupReconciliation::new(pool.clone());
+    assert!(recovery.startup_reconciliation_at(10000).await.is_err());
+    assert_eq!(task_status(&pool, "task").await, "running");
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
 }

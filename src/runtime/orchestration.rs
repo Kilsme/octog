@@ -67,7 +67,7 @@ pub struct SubTaskOrchestrator<S, I, W, T> {
     launcher: Option<Arc<dyn WorkerLauncher>>,
     /// Worktree baselines for the Drift Check; `None` disables it (every check is `NoBaseline`).
     baselines: Option<Arc<dyn WorktreeBaselineRepository>>,
-    /// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3),
+    /// The operator standing authorization declared under `agent_defaults` (RFC §2.3),
     /// bound to a Task/Attempt the first time that Attempt dispatches. `None` when the
     /// operator declared none: no dispatch is allowed (fail-closed).
     operator_grant: Option<OperatorGrant>,
@@ -455,6 +455,35 @@ where
     W: ParentWaitRepository,
     T: TaskRepository,
 {
+    // Preserve simple names when the last separator unambiguously identifies the
+    // title. For all other slots hash the unmodified pair, including non-ASCII titles.
+    // A digest ID has no dash, so it cannot alias a simple parent-title pair.
+    async fn child_task_id(&self, parent: &TaskId, title: &str) -> Result<TaskId, StorageError> {
+        if title.len() < TaskId::MAX_BYTES
+            && parent.as_str().len() < TaskId::MAX_BYTES - title.len()
+            && title
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            let id = TaskId::new(format!("{parent}-{title}"));
+            if id.is_valid() {
+                // Older versions normalized different titles into this key. A
+                // pre-existing key is reserved. The atomic (parent, title) lookup
+                // in create_child still wins for retries, regardless of this hint.
+                match self.tasks.get(&id).await {
+                    Err(StorageError::NotFound { .. }) => return Ok(id),
+                    Err(error) => return Err(error),
+                    Ok(_) => {}
+                }
+            }
+        }
+        let digest = crate::kernel::json_digest::canonical_sha256(&serde_json::json!([
+            parent.as_str(),
+            title
+        ]));
+        Ok(TaskId::new(format!("child.{digest}")))
+    }
+
     /// Creates (or re-enters) the `(parent, title)` slot. Quota and creation commit together.
     pub async fn session_send(
         &self,
@@ -481,7 +510,7 @@ where
             .authorized_purpose(parent, &request.agent, tool_names::SESSION_SEND)
             .await?;
         let lineage = SubTaskLineage {
-            task_id: TaskId::new(format!("{}-{}", parent.task_id.as_str(), slug(&title))),
+            task_id: self.child_task_id(&parent.task_id, &title).await?,
             parent_task_id: parent.task_id.clone(),
             parent_attempt_id: parent.attempt_id.clone(),
             root_task_id: parent.root_task_id.clone(),
@@ -543,19 +572,20 @@ where
             }
             .into());
         }
+        let purpose = self
+            .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE)
+            .await?;
         let created = self
             .subtasks
             .create_child(CreateChildRequest {
                 lineage: SubTaskLineage {
-                    task_id: TaskId::new(format!("{}-{}", parent.task_id.as_str(), slug(&title))),
+                    task_id: self.child_task_id(&parent.task_id, &title).await?,
                     parent_task_id: parent.task_id.clone(),
                     parent_attempt_id: parent.attempt_id.clone(),
                     root_task_id: parent.root_task_id.clone(),
                     title,
                     agent: agent.name.clone(),
-                    purpose: self
-                        .authorized_purpose(parent, &request.agent, tool_names::SESSION_CREATE)
-                        .await?,
+                    purpose,
                     snapshot_hash: parent.snapshot_hash.clone(),
                     prompt: request.message.clone(),
                 },
@@ -1193,7 +1223,7 @@ pub struct OrchestrationPorts {
     pub baselines: Option<Arc<dyn WorktreeBaselineRepository>>,
 }
 
-/// The operator standing authorization declared under `[agent_defaults]` (RFC §2.3).
+/// The operator standing authorization declared under `agent_defaults` (RFC §2.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorGrant {
     /// Principal the grant is issued to (the operator).
@@ -1232,18 +1262,6 @@ async fn has_pending_children<T: TaskRepository>(
     }
     // Every child is terminal: nothing is pending.
     Ok(false)
-}
-
-fn slug(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_ascii_alphanumeric() {
-            out.push(character.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').to_string()
 }
 
 /// Routes `sys_*` calls to the orchestrator and every other tool to the next executor.

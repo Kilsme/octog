@@ -42,7 +42,9 @@ pub const MAX_DEPTH_LIMIT: usize = 64;
 /// Limits of one directory source; every value must be positive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLimits {
-    /// Files read and hashed per poll.
+    /// Files successfully hashed per poll, including empty files (RFC 0229 §2).
+    /// Skips count toward the enumeration limit and any bytes read still count
+    /// toward the total byte limit.
     pub max_files_per_poll: usize,
     /// Per-file size cap; larger files are skipped and counted.
     pub max_file_bytes: u64,
@@ -96,7 +98,7 @@ impl DirectoryLimits {
     }
 }
 
-/// Counters of the most recent scan; only typed counts, never names or contents.
+/// Counters of the most recent successful scan, excluding names and contents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanCounters {
     /// Regular files read and hashed.
@@ -109,6 +111,10 @@ pub struct ScanCounters {
     /// Regular files above `max_file_bytes`; they yield no signal.
     pub skipped_too_large: usize,
 }
+
+// Only the native adapters enumerate candidates. Unsupported targets fail at construction.
+#[cfg(any(unix, windows))]
+mod scan;
 
 #[cfg(unix)]
 mod unix;

@@ -6,6 +6,8 @@
 //! These tests use a fake `Sandbox` and a fake ledger. They prove the Runtime's orchestration,
 //! not that Docker isolates anything; the Docker arguments are asserted by the adapter tests.
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1056,24 +1058,24 @@ async fn composition_assembles_tool_only_when_evolution_is_configured() {
     let without = tempfile::tempdir().unwrap();
     let (composition, _publisher) = build_persistent(&Config::new(without.path()))
         .await
-        .expect("composition without [evolution] boots");
+        .expect("composition without evolution boots");
     assert!(composition.evolution_tool().is_none());
     assert!(composition.evolution_repository().is_some());
 
     let with = tempfile::tempdir().unwrap();
     let stable_commit = "0123456789abcdef0123456789abcdef01234567";
-    let toml = format!(
-        "[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n\
-         [evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
-         tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
-         [evolution.tool]\ncpu_count = 2\nmemory_bytes = 536870912\nprocess_limit = 64\n\
-         timeout_millis = 30000\n\
-         [evolution.core]\nstable_commit = \"{stable_commit}\"\n\
-         allowed_paths = [\"src/runtime/\"]\n\
-         gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n"
+    let yaml = common::settings::evolution_yaml(
+        stable_commit,
+        "src/runtime/",
+        Some(common::settings::ToolLimits {
+            cpu_count: 2.0,
+            memory_bytes: 536_870_912,
+            process_limit: 64,
+            timeout_millis: 30_000,
+        }),
     );
     let config = Config::new(with.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
 
     // The Core preflight accepts a primary checkout only; the workspace this binary was
@@ -1081,7 +1083,7 @@ async fn composition_assembles_tool_only_when_evolution_is_configured() {
     let (_primary, source) = primary_checkout();
     let (composition, _publisher) = build_persistent_with_core_source(&config, Some(&source))
         .await
-        .expect("composition with [evolution] boots");
+        .expect("composition with evolution boots");
 
     let validator = composition.evolution_tool().expect("tool validator");
     // The configured relative registry path resolved against `data_dir`, not the cwd.
@@ -1603,7 +1605,25 @@ async fn tool_unrepresentable_file_name_is_rejected_not_skipped() {
     let fixture = new_fixture(Behavior::Pass, 60_000).await;
     let tool_dir = fixture.data_dir.join(TOOL_DIRECTORY);
     let name = std::ffi::OsStr::from_bytes(b"\xff.py");
-    std::fs::write(tool_dir.join(name), "print(1)\n").unwrap();
+    let created = std::fs::write(tool_dir.join(name), "print(1)\n");
+    // Only byte-preserving filesystems exercise the validator and audit below.
+    // APFS on Apple silicon returned EILSEQ at fixture creation (octog/octog#49).
+    // The direct Unix dependency rustix supplies libc's mapping. Any other
+    // creation error must fail the test so a change in OS behavior is visible.
+    // The in-memory manifest test covers the same raw bytes on every Unix host.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &created
+        && error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error())
+    {
+        assert!(
+            std::fs::read_dir(&tool_dir)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() != name)
+        );
+        assert_eq!(fixture.sandbox.with_state().create_calls, 0);
+        return;
+    }
+    created.expect("write raw filename for manifest validation");
     let request_id = requested(&fixture, "req-nonutf8").await;
 
     let outcome = validate(&fixture, &request_id).await.unwrap();
@@ -1791,7 +1811,7 @@ async fn tool_temporary_registry_link_is_never_followed() {
 }
 
 /// Source-level isolation test (spec section 17.6): across every product source file, the Docker
-/// Sandbox adapter is constructed exactly once, inside the `[evolution]`-guarded Tool block of the
+/// Sandbox adapter is constructed exactly once, inside the `evolution`-guarded Tool block of the
 /// composition root, no public signature (sync or async) hands out a `Sandbox`, and `main.rs`
 /// never touches it.
 #[test]
@@ -1884,6 +1904,6 @@ fn composition_does_not_expose_sandbox_outside_tool() {
     }
     assert!(
         guarded,
-        "the adapter must be built inside the `[evolution]` guard"
+        "the adapter must be built inside the `evolution` guard"
     );
 }

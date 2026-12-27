@@ -42,7 +42,7 @@ fn without_a_configured_run_it_prints_the_usage_and_exits_with_2() {
         &[][..],
         &["run"][..],
         &["--help"][..],
-        &["--config", "missing.toml"][..],
+        &["--config", "missing.yaml"][..],
         &["run", "anchor", "--config", "x"][..],
     ] {
         let (code, stdout, stderr) = supervisor(arguments, &[]);
@@ -65,7 +65,7 @@ fn unreadable_or_invalid_config_exits_2_with_key_names_only() {
     let data_dir = path(&repo.data_dir);
     let env = [("OCTOG_DATA_DIR", data_dir.as_str())];
 
-    let (code, stdout, stderr) = supervisor(&["run", "--config", "missing.toml"], &env);
+    let (code, stdout, stderr) = supervisor(&["run", "--config", "missing.yaml"], &env);
     assert_eq!(code, Some(2));
     assert!(
         stdout.contains("\"config_error_keys\":[\"config\"]"),
@@ -76,7 +76,7 @@ fn unreadable_or_invalid_config_exits_2_with_key_names_only() {
     let unknown = temp.path().join("unknown.conf");
     std::fs::write(
         &unknown,
-        "[supervisor]\nmanaged_root = \"/secret/value\"\nbogus_key = \"secret-value\"\n",
+        "supervisor:\n  managed_root: '/secret/value'\n  bogus_key: 'secret-value'\n",
     )
     .expect("config");
     let (code, stdout, _) = supervisor(&["run", "--config", &path(&unknown)], &env);
@@ -96,8 +96,8 @@ fn unreadable_or_invalid_config_exits_2_with_key_names_only() {
     std::fs::write(
         &forbidden,
         format!(
-            "[supervisor]\nmanaged_root = \"{}\"\ncheckout = \"{}\"\n\
-             child_command = \"true\"\nchild_env = \"OCTOG_SUPERVISOR_X=/private/key\"\n",
+            "supervisor:\n  managed_root: '{}'\n  checkout: '{}'\n\
+             \x20 child_command: 'true'\n  child_env: 'OCTOG_SUPERVISOR_X=/private/key'\n",
             path(&repo.root),
             path(&repo.checkout)
         ),
@@ -119,7 +119,7 @@ fn unreadable_or_invalid_config_exits_2_with_key_names_only() {
         "stdout: {stdout} stderr: {stderr}"
     );
     let section = temp.path().join("section.conf");
-    std::fs::write(&section, "[/private/config]\n").expect("config");
+    std::fs::write(&section, "'/private/config': {}\n").expect("config");
     let (code, stdout, stderr) = supervisor(&["run", "--config", &path(&section)], &env);
     assert_eq!(code, Some(2));
     assert!(
@@ -133,7 +133,7 @@ fn unreadable_or_invalid_config_exits_2_with_key_names_only() {
     std::fs::write(
         &missing,
         format!(
-            "[supervisor]\nmanaged_root = \"{}\"\n",
+            "supervisor:\n  managed_root: '{}'\n",
             path(&temp.path().join("secret/value"))
         ),
     )

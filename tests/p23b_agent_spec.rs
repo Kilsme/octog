@@ -84,18 +84,10 @@ fn b01_polly_validates_and_compiles_into_the_declared_spec() {
     assert_eq!(spec.os_env.cwd, ".");
     assert_eq!(
         spec.tools.agents,
-        [
-            "claude_code",
-            "codex",
-            "opencode",
-            "cursor",
-            "hermes",
-            "agy",
-            "pi"
-        ],
-        "the seven workers in document order"
+        ["claude_code", "codex"],
+        "the two supported workers in document order"
     );
-    assert_eq!(directory.peers.len(), 7, "8 YAML = root + 7 agents");
+    assert_eq!(directory.peers.len(), 2, "3 YAML = root + 2 agents");
     assert_eq!(spec.guardrails.ask_timeout, Some(86_400));
     assert_eq!(spec.guardrails.policies.len(), 3);
     match &spec.guardrails.policies[&PolicyName::SpawnBounds] {

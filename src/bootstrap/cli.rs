@@ -116,11 +116,12 @@ fn print_report(report: ValidationReport) -> ExitCode {
     // No process is started. A successful lookup says nothing about authentication.
     println!("Harnesses (launcher lookup only):");
     for harness in report.harnesses {
-        if let Some(id) = harness.harness_id {
-            println!("  {} -> {} ({})", harness.key, id, harness.status.as_str());
-        } else {
-            println!("  {} (no-upstream-bridge)", harness.key);
-        }
+        println!(
+            "  {} -> {} ({})",
+            harness.key,
+            harness.harness_id,
+            harness.status.as_str()
+        );
     }
     for slug in &report.skills {
         println!("Skill: {slug}");

@@ -10,8 +10,8 @@
 | 配置面 | 入口 | 说明 |
 | --- | --- | --- |
 | 主服务环境变量 | `OCTOG_*` | 由 `src/bootstrap/config.rs` 的 `Config::from_env` 加载 |
-| Signal / Notification Policy / Evolution | `OCTOG_SIGNAL_SOURCES_FILE` 指向的 TOML | 严格逐行解析；未知键、缺失键或类型错误在启动前拒绝 |
-| Supervisor | `octog-supervisor run|anchor --config <file>` | 严格的 `key = value` 表；只允许整行 `#` / `;` 注释 |
+| Signal / Notification Policy / Evolution | `OCTOG_SIGNAL_SOURCES_FILE` 指向的 YAML | 按单个严格 YAML 文档解析；未知键、缺失键或类型错误在启动前拒绝 |
+| Supervisor | `octog-supervisor run|anchor --config <file>` | 一份严格 YAML 文档：顶层为 `supervisor` 映射，可选 `probe` 子映射；不提供 TOML 兼容层 |
 
 示例模板见 [config/octog.example.env](../config/octog.example.env)。仓库不提供完整生产配置；
 没有认证和 TLS，不要把服务暴露到公网。
@@ -54,10 +54,10 @@
 
 ## Signal、Notification Policy 与 Evolution 文件
 
-设置 `OCTOG_SIGNAL_SOURCES_FILE` 后，octog 从一个 UTF-8 TOML 文件读取三个严格配置面。文件可以只包含
-其中一部分；`[evolution…]` 表存在时，对应能力才会装配到 Composition，但仍然没有 HTTP 入口。
+设置 `OCTOG_SIGNAL_SOURCES_FILE` 后，octog 从一个 UTF-8 YAML 文件读取三个严格配置面。文件可以只包含
+其中一部分；`evolution` 映射存在时，对应能力才会装配到 Composition，但仍然没有 HTTP 入口。
 
-### `[[signal_sources]]`
+### `signal_sources`
 
 | 字段 | 适用 kind | 语义 |
 | --- | --- | --- |
@@ -70,16 +70,25 @@
 
 未知字段不会被视为扩展点；跨 kind 使用错误字段也会拒绝启动。
 
-### `[notification_policy]`
+目录源的 `max_files_per_poll` 只统计成功计算哈希的文件，包括空文件（RFC 0229 §2）。
+跳过的文件不占用这一额度，但计入目录枚举上限 `max_dir_entries_per_poll`，跳过前已读取的字节也计入
+`max_total_bytes`。超过枚举上限时，本轮轮询返回 `TooLarge`，不提交任何状态。
+
+目录扫描跳过候选文件后，断点会越过该路径，本轮清单不记录该文件，也不发送信号。
+若文件可在新一轮预算内读完、仅本轮剩余预算不足，则留待续扫。续扫完成后的下一次全量扫描
+会重新检查跳过的路径。可通过跳过计数排查文件持续超过单文件限额等问题。
+轮询取消或读取不可靠时，保留上一次成功轮询的计数和断点。
+
+### `notification_policy`
 
 所有字段可选，但一旦出现就按 RFC 0246 校验：`threshold`、`min_delta`、`normal_delta`、
 `urgent_delta`、`dismiss_penalty`、`cooldown_secs`、`daily_quota`、`priority_cap`，以及
-`[notification_policy.quiet_hours]` 的 `start`、`end`、`utc_offset`。时间和 UTC 偏移必须是规定格式，偏移范围
+`notification_policy.quiet_hours` 的 `start`、`end`、`utc_offset`。时间和 UTC 偏移必须是规定格式，偏移范围
 有限制。畸形 quiet gate 在 watcher 启动前失败。
 
-### `[evolution]`
+### `evolution`
 
-`[evolution]`、`[evolution.tool]` 和 `[evolution.core]` 的完整契约由 RFC 0268 固定。关键运行规则：
+`evolution`、`evolution.tool` 和 `evolution.core` 的完整契约由 RFC 0268 固定。关键运行规则：
 
 - 四个根路径都必须相对 `OCTOG_DATA_DIR` 且解析后仍严格位于数据目录内。
 - `worktree_root` 额外要求向上找不到任何 `.git`；因此 data directory 不能放在源代码仓库内。

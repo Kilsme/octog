@@ -368,29 +368,43 @@ async fn c09_cancel_writes_terminal_only_after_stop_evidence() {
 
 const ROOT_YAML: &str = "spec_version: 1\nname: root\ndescription: brain\nspawn: true\nexecutor:\n  type: acp\n  config:\n    harness: claude-sdk\nprompt: brain\nasync: true\ncancellable: true\ntimers: false\nos_env:\n  cwd: .\n";
 const WORKER_YAML: &str = "spec_version: 1\nname: worker\ndescription: worker\nexecutor:\n  type: acp\n  config:\n    harness: codex-native\nprompt: worker\nos_env:\n  cwd: .\n";
-/// An agent directory with one spawnable `worker` peer, plus the TOML that declares it.
-fn agent_directory() -> (tempfile::TempDir, String) {
+/// An agent directory with one spawnable `worker` peer, plus the YAML that declares it.
+///
+/// `with_grant` controls whether the YAML also declares the standing authorization; C-11 needs
+/// the directory declared and the grant absent, which cannot be produced by editing lines of a
+/// YAML document.
+fn agent_directory(with_grant: bool) -> (tempfile::TempDir, String) {
     let dir = tempfile::TempDir::new().expect("agent dir");
     let root = dir.path().join("agents");
     std::fs::create_dir_all(root.join("worker")).expect("mkdir");
     std::fs::write(dir.path().join("config.yaml"), ROOT_YAML).expect("root yaml");
     std::fs::write(root.join("worker/config.yaml"), WORKER_YAML).expect("worker yaml");
-    let toml = format!(
-        "[agent_defaults]\nagent_dir = \"{}\"\n\
-         standing_authorization_purpose = \"implement\"\n\
-         standing_authorization_tools = [\"sys_session_send\", \"sys_session_create\"]\n\
-         standing_authorization_ttl_secs = 3600\n",
-        dir.path().display().to_string().replace('\\', "/")
+    let agent_dir = dir.path().display().to_string().replace('\\', "/");
+    let grant = if with_grant {
+        concat!(
+            "  standing_authorization_purpose: implement\n",
+            "  standing_authorization_tools:\n",
+            "    - sys_session_send\n",
+            "    - sys_session_create\n",
+            "  standing_authorization_ttl_secs: 3600\n",
+        )
+    } else {
+        ""
+    };
+    let yaml = format!(
+        concat!("agent_defaults:\n", "  agent_dir: '{dir}'\n", "{grant}"),
+        dir = agent_dir,
+        grant = grant
     );
-    (dir, toml)
+    (dir, yaml)
 }
 
 async fn runtime_with_agents(tools: &[&str]) -> (Runtime, tempfile::TempDir) {
     // The directory guard must outlive the composition build: it holds the agent files.
-    let (agents, toml) = agent_directory();
+    let (agents, yaml) = agent_directory(true);
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config = Config::new(temp.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     let governance =
         ToolGovernance::new().with_policy(NamedPolicy::new("test", tools.iter().copied()));
@@ -741,15 +755,9 @@ async fn c23_read_only_child_cannot_spawn_an_implement_child() {
 async fn c11_no_operator_grant_means_no_dispatch() {
     let temp = tempfile::TempDir::new().expect("temp dir");
     // The directory guard must outlive the composition build: it holds the agent files.
-    let (agent_dir_guard, toml) = agent_directory();
-    // Strip the authorization keys: the directory is declared, the grant is not.
-    let toml: String = toml
-        .lines()
-        .filter(|line| !line.contains("standing_authorization"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (agent_dir_guard, yaml) = agent_directory(false);
     let config = Config::new(temp.path())
-        .with_signal_sources_toml(&toml)
+        .with_signal_sources_yaml(&yaml)
         .expect("config");
     assert!(config.standing_authorization().is_none());
     let governance =
@@ -802,4 +810,111 @@ async fn c11_no_operator_grant_means_no_dispatch() {
         .unwrap();
     assert_eq!((grants, children, used), (0, 0, 0));
     drop(agent_dir_guard);
+}
+
+async fn check_child_reopen(parent_length: usize, title: &str, tool: &str) {
+    let (rt, _agents) = runtime_with_agents(&[tool]).await;
+    let parent = "p".repeat(parent_length);
+    seed(&rt, &parent, TaskStatus::Running, "a1").await;
+    let outcome = call(
+        &rt,
+        &parent,
+        "a1",
+        tool,
+        serde_json::json!({ "agent": "worker", "title": title, "message": "m" }),
+    )
+    .await;
+    assert!(outcome.ok);
+    let child = body(&outcome)["child_task_id"].as_str().unwrap().to_owned();
+    assert!(TaskId::new(&child).is_valid());
+    if parent_length + 1 + title.len() == 255 {
+        assert_eq!(child, format!("{parent}-{title}"));
+    }
+    assert_eq!(status(&rt, &child).await, TaskStatus::Queued);
+    let dir = rt._temp;
+    rt.pool.close().await;
+    drop(rt.tools);
+    drop(rt.tasks);
+    octog::bootstrap::build_persistent(&Config::new(dir.path()))
+        .await
+        .expect("reopen after creating a child");
+}
+
+#[tokio::test]
+async fn child_at_limit_can_reopen() {
+    check_child_reopen(248, "worker", tool_names::SESSION_SEND).await;
+}
+
+#[tokio::test]
+async fn send_with_long_title_survives_reopen() {
+    check_child_reopen(6, &"x".repeat(249), tool_names::SESSION_SEND).await;
+}
+
+#[tokio::test]
+async fn create_with_long_parent_survives_reopen() {
+    check_child_reopen(249, "worker", tool_names::SESSION_CREATE).await;
+}
+
+#[tokio::test]
+async fn distinct_titles_create_distinct_slots() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    for title in [
+        "review api",
+        "review-api",
+        "\u{4f60}\u{597d}",
+        "\u{4e16}\u{754c}",
+        "review api",
+    ] {
+        let outcome = call(
+            &rt,
+            "parent",
+            "a1",
+            tool_names::SESSION_SEND,
+            serde_json::json!({ "agent": "worker", "title": title, "message": "m" }),
+        )
+        .await;
+        assert!(outcome.ok, "{title} refused: {}", outcome.output_json);
+    }
+    let slots: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM subtasks WHERE parent_task_id='parent'")
+            .fetch_one(&rt.pool)
+            .await
+            .unwrap();
+    assert_eq!(slots, 4);
+}
+
+#[tokio::test]
+async fn new_slot_does_not_collide_with_a_legacy_normalized_title() {
+    let (rt, _agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    // Before the ID fix, "Review" and "review" both mapped to parent-review.
+    rt.tasks
+        .create(CreateTaskRequest {
+            task_id: TaskId::new("parent-review"),
+            status: TaskStatus::Queued,
+            created_at_millis: 1,
+        })
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO subtasks (task_id, parent_task_id, parent_attempt_id, root_task_id,
+         title, agent, purpose, snapshot_hash, prompt, created_at_millis)
+         VALUES ('parent-review','parent','a1','parent','Review','worker','implement','snap','m',1)")
+        .execute(&rt.pool).await.unwrap();
+    let mut ids = Vec::new();
+    for title in ["Review", "review", "review"] {
+        let outcome = call(
+            &rt,
+            "parent",
+            "a1",
+            tool_names::SESSION_SEND,
+            serde_json::json!({"agent":"worker","title":title,"message":"m"}),
+        )
+        .await;
+        assert!(outcome.ok, "{title} refused: {}", outcome.output_json);
+        ids.push(body(&outcome)["child_task_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids[0], "parent-review");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids[1], ids[2]);
 }

@@ -5,13 +5,18 @@
 
 use std::sync::Arc;
 
+use crate::contracts::errors::StorageError;
 use crate::contracts::models::TaskStatus;
 use crate::contracts::monitoring::{
     EngineStatusSummary, ResourceLeaseStatus, RuntimeQueueSummary, RuntimeRecentError,
-    RuntimeSnapshot, RuntimeSnapshotError, TaskStatusCount, TaskStatusSummary,
+    RuntimeSnapshot, RuntimeSnapshotError, TaskStatusSummary,
 };
 use crate::contracts::ports::{ResourceLockRepository, TaskRepository};
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+
+type SummaryReader<T> =
+    for<'a> fn(&'a T, &'a [TaskStatus]) -> BoxFuture<'a, Result<TaskStatusSummary, StorageError>>;
 
 /// Aggregates existing persistence and scheduler state into one sanitized snapshot.
 pub struct RuntimeStatusMonitor<
@@ -21,6 +26,7 @@ pub struct RuntimeStatusMonitor<
     E = Box<dyn Fn() -> Option<RuntimeRecentError> + Send + Sync>,
 > {
     tasks: T,
+    summary_reader: Option<SummaryReader<T>>,
     locks: L,
     queue: RuntimeQueue,
     engine_ids: Vec<String>,
@@ -60,6 +66,7 @@ impl<T, L> RuntimeStatusMonitor<T, L> {
     ) -> Self {
         Self {
             tasks,
+            summary_reader: None,
             locks,
             queue,
             engine_ids,
@@ -78,7 +85,59 @@ where
     F: Fn(TaskStatus) -> bool,
     E: Fn() -> Option<RuntimeRecentError> + Send + Sync + 'static,
 {
-    /// Selects the Task status used for the recent failure summary.
+    /// The persistent service can aggregate its task history in one storage snapshot.
+    pub(crate) fn with_task_summary(mut self, reader: SummaryReader<T>) -> Self {
+        self.summary_reader = Some(reader);
+        self
+    }
+
+    async fn task_summary(&self) -> Result<TaskStatusSummary, RuntimeSnapshotError>
+    where
+        T: TaskRepository,
+    {
+        if let Some(read) = self.summary_reader {
+            let selected: Vec<_> = TaskStatus::ALL
+                .into_iter()
+                .filter(|status| (self.recent_error_source)(*status))
+                .collect();
+            return read(&self.tasks, &selected)
+                .await
+                .map_err(RuntimeSnapshotError::from_storage);
+        }
+        let tasks = self
+            .tasks
+            .list()
+            .await
+            .map_err(RuntimeSnapshotError::from_storage)?;
+        let mut summary = TaskStatusSummary::empty();
+        for task in tasks {
+            let index = summary
+                .counts
+                .iter()
+                .position(|summary| summary.status == task.status)
+                .ok_or_else(|| RuntimeSnapshotError::Corrupt {
+                    reason: "task status outside the state machine".to_string(),
+                })?;
+            summary.counts[index].count += 1;
+            let task_id = task.task_id.as_str();
+            if task.status == TaskStatus::Running {
+                summary.current_task_id = TaskStatusSummary::visible_id(task_id);
+            }
+            if (self.recent_error_source)(task.status)
+                && summary
+                    .recent_failed_at_millis
+                    .is_none_or(|seen| task.updated_at_millis > seen)
+            {
+                summary.recent_failed_task_id = TaskStatusSummary::visible_id(task_id);
+                summary.recent_failed_at_millis = Some(task.updated_at_millis);
+            }
+        }
+
+        Ok(summary)
+    }
+
+    /// Selects statuses for the recent failure summary. The predicate should be pure.
+    /// A storage reader evaluates it once per status, regardless of builder order.
     pub fn with_error_source(mut self, source: F) -> Self {
         self.recent_error_source = source;
         self
@@ -118,11 +177,7 @@ where
 {
     async fn snapshot(&self) -> Result<RuntimeSnapshot, RuntimeSnapshotError> {
         let now_millis = self.clock.as_ref().map_or(self.now_millis, |clock| clock());
-        let tasks = self
-            .tasks
-            .list()
-            .await
-            .map_err(RuntimeSnapshotError::from_storage)?;
+        let tasks = self.task_summary().await?;
         let mut resources: Vec<ResourceLeaseStatus> = self
             .locks
             .active_leases()
@@ -133,48 +188,15 @@ where
                 lease.expires_at_millis > now_millis
                     && lease.key.len() <= 255
                     && lease.owner_task_id.len() <= 255
+                    && lease.owner_attempt_id.len() <= 255
             })
             .map(|lease| ResourceLeaseStatus {
                 key: sanitize_resource_key(&lease.key),
                 owner_task_id: lease.owner_task_id,
+                owner_attempt_id: lease.owner_attempt_id,
                 expires_at_millis: lease.expires_at_millis,
             })
             .collect();
-
-        let mut counts = TaskStatus::ALL
-            .iter()
-            .map(|status| TaskStatusCount {
-                status: *status,
-                count: 0,
-            })
-            .collect::<Vec<_>>();
-        let mut current_task_id = None;
-        let mut recent_failed_task_id = None;
-        let mut recent_failed_at_millis = None;
-        for task in tasks {
-            let index = counts
-                .iter()
-                .position(|summary| summary.status == task.status)
-                .ok_or_else(|| RuntimeSnapshotError::Corrupt {
-                    reason: "task status outside the state machine".to_string(),
-                })?;
-            counts[index].count += 1;
-            let task_id = task.task_id.as_str();
-            if task.status == TaskStatus::Running {
-                current_task_id = Some(task_id.to_string());
-            }
-            if task_id.len() > 255 {
-                return Err(RuntimeSnapshotError::Corrupt {
-                    reason: "task identity exceeds the monitoring safety limit".to_string(),
-                });
-            }
-            if (self.recent_error_source)(task.status)
-                && recent_failed_at_millis.is_none_or(|seen| task.updated_at_millis > seen)
-            {
-                recent_failed_task_id = Some(task_id.to_string());
-                recent_failed_at_millis = Some(task.updated_at_millis);
-            }
-        }
 
         resources.sort_by(|left, right| {
             (&left.key, &left.owner_task_id).cmp(&(&right.key, &right.owner_task_id))
@@ -188,12 +210,7 @@ where
         };
 
         Ok(RuntimeSnapshot {
-            tasks: TaskStatusSummary {
-                counts,
-                current_task_id,
-                recent_failed_task_id,
-                recent_failed_at_millis,
-            },
+            tasks,
             queue,
             engines: EngineStatusSummary {
                 registered: self.engine_ids.clone(),

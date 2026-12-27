@@ -5,9 +5,9 @@
 //!
 //! These tests launch real child processes and run the real protocol stack, but the "agent" is a
 //! shell script. That is enough to pin the properties this change is responsible for: a child that
-//! dies is reported with its stderr and exit status, a silent child produces a timeout instead of
-//! a hang, and the child sees only the allowlisted environment. A happy-path conversation with a
-//! real ACP agent is **not** covered here.
+//! dies is reported with its exit status and the size of its stderr (never the text), a silent
+//! child produces a timeout instead of a hang, and the child sees only the allowlisted environment.
+//! A happy-path conversation with a real ACP agent is **not** covered here.
 
 #![cfg(unix)]
 
@@ -67,7 +67,7 @@ async fn create_session_error(engine: &AcpEngine, options: SessionOptions) -> Ag
 }
 
 #[tokio::test]
-async fn an_agent_that_exits_immediately_reports_its_stderr_and_status() {
+async fn an_agent_that_exits_immediately_reports_its_status_and_stderr_size() {
     let dir = TempDir::new().expect("temporary directory");
     let engine = engine(
         dir.path(),
@@ -79,8 +79,12 @@ async fn an_agent_that_exits_immediately_reports_its_stderr_and_status() {
     let message = error.to_string();
 
     assert!(
-        message.contains("boom: credentials missing"),
-        "the agent's stderr must reach the caller: {message}"
+        !message.contains("boom: credentials missing"),
+        "the agent's stderr text must not reach the caller: {message}"
+    );
+    assert!(
+        message.contains("[withheld: 26 bytes]"),
+        "the size of the stderr must be reported: {message}"
     );
     assert!(
         message.contains('7'),
@@ -123,26 +127,37 @@ async fn a_handshake_timeout_stops_the_child_process() {
 #[tokio::test]
 async fn the_agent_sees_only_the_allowlisted_environment() {
     let dir = TempDir::new().expect("temporary directory");
-    let engine = engine(dir.path(), "env >&2; exit 3", Duration::from_secs(10));
+    // The environment is read from a file in the workdir, the child's working directory. The
+    // startup error used to carry it, back when the error quoted the agent's stderr.
+    let engine = engine(
+        dir.path(),
+        "env > .agent-environment; exit 3",
+        Duration::from_secs(10),
+    );
 
     let error = create_session_error(&engine, options(dir.path())).await;
-    let message = error.to_string();
+    assert!(
+        matches!(error, AgentError::Engine(_)),
+        "the agent exits before the handshake: {error}"
+    );
+    let environment = std::fs::read_to_string(dir.path().join(".agent-environment"))
+        .expect("the agent wrote its environment");
 
     let profile = dir.path().join("agents").join("test").join("home");
     assert!(
-        message.contains(&format!("HOME={}", profile.display())),
-        "HOME must point at the isolated profile: {message}"
+        environment.contains(&format!("HOME={}", profile.display())),
+        "HOME must point at the isolated profile: {environment}"
     );
     assert!(
-        message.contains(&format!(
+        environment.contains(&format!(
             "XDG_CONFIG_HOME={}",
             profile.join("config").display()
         )),
-        "the XDG directories must be redirected too: {message}"
+        "the XDG directories must be redirected too: {environment}"
     );
     assert!(
-        !message.contains("CARGO_MANIFEST_DIR="),
-        "a variable outside the allowlist must not be inherited: {message}"
+        !environment.contains("CARGO_MANIFEST_DIR="),
+        "a variable outside the allowlist must not be inherited: {environment}"
     );
 }
 

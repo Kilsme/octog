@@ -665,7 +665,7 @@ Phase 0 落地 `contracts/ports.rs` 时即适用。
 4. 为不同 Agent 配置隔离的 HOME/profile。
 5. 握手必须有超时。
 6. 握手期间同时监控子进程是否提前退出。
-7. 子进程提前退出时收集并返回 stderr。
+7. 子进程提前退出时必须持续读取 stderr 并统计其字节数，但不得保留、返回或记录 stderr 的文本（stderr 来自不可信进程，可能含凭据、私有路径或转录内容）；错误与日志只报告退出状态与字节数（`[withheld: N bytes]`）。
 8. 正确传播 Cancellation。
 9. Session 关闭时清理子进程及相关资源。
 
@@ -977,8 +977,8 @@ NeedsHumanCheck
 | WaitingChildren | Queued | Phase 23：子 Task 失败，或子 Task 完成且全部后代已终态；同批次合并为一次唤醒（RFC 0006） |
 | WaitingChildren | Cancelled | Phase 23：用户取消，且取消已向全部非终态后代传播 |
 | WaitingChildren | NeedsHumanCheck | Phase 23：等待超时、后代状态对账异常或取消无法完成 |
-| NeedsHumanCheck | Queued | 人工决定恢复，且重新校验通过 |
-| NeedsHumanCheck | Cancelled | 人工决定取消 |
+| NeedsHumanCheck | Queued | 人工决定恢复且重新校验通过，或 §12.4 的核验事务确认成功 |
+| NeedsHumanCheck | Cancelled | 人工决定取消，或 §12.4 的核验事务确认失败 |
 
 所有非法状态转换必须由 `domain/task_fsm.rs` 拒绝。
 
@@ -990,7 +990,9 @@ NeedsHumanCheck
 `WaitingChildren → Completed` 直接边：父 Task 完成（要求全部后代终态）发生在被唤醒的新 Attempt 内，走既有的
 `Running → Completed`。
 
-`NeedsHumanCheck` 表示运行时无法证明可以安全自动继续，属于等待人工介入的挂起检查态，不是 Task 终态。Scheduler 不得自动重新入队；只有人工作出显式决策，并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。人工也可以显式决定取消并转入 `Cancelled`。
+`NeedsHumanCheck` 是挂起检查态。Scheduler 不得自行重新入队。除 §12.4（RFC 0095）的只读核验外，
+只有人工作出显式决策并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。
+人工也可以显式决定取消并转入 `Cancelled`。任何路径都不得从挂起态直接继续执行原操作。
 
 ### 8.3 终态、人工挂起态与资源清理
 
@@ -1000,7 +1002,7 @@ NeedsHumanCheck
 - `Failed`
 - `Cancelled`
 
-`NeedsHumanCheck` 不是终态，而是停止自动执行并等待人工决策的挂起态。
+`NeedsHumanCheck` 是非终态。Task 停止自动执行，等待人工决策或 §12.4 限定的只读核验。
 
 Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 
@@ -1008,7 +1010,7 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - 释放所有资源锁。
 - 停止继续发起副作用操作。
 - 持久化状态、原因、相关 Operation/Approval 上下文及人工处理所需信息。
-- 等待审批或人工明确决定重新规划/恢复或取消。
+- 等待审批或人工明确决定重新规划、恢复或取消。仅对 `NeedsHumanCheck` 适用 §12.4 的例外。
 - 恢复时必须重新校验工作区、资源锁、权限和相关审批上下文；不得直接从挂起点盲目续跑。
 
 ### 8.4 Task / Attempt / Session / Operation 的生命周期分离
@@ -1046,9 +1048,9 @@ SQLite 表：
 
 ```sql
 CREATE TABLE resource_locks (
-    resource_key TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    acquired_at INTEGER NOT NULL,
+    key TEXT PRIMARY KEY,
+    owner_task_id TEXT NOT NULL,
+    owner_attempt_id TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
 ```
@@ -1058,8 +1060,12 @@ CREATE TABLE resource_locks (
 - TTL。
 - 续期。
 - 主动释放。
-- `release_all(task_id)`。
+- `release_all(task_id, attempt_id)`。
 - 过期锁清理。
+
+锁所有权属于 Task 的一次 Attempt，而不是整个 Task。`AttemptId` 就是所有权代次；同一 Task 的新
+Attempt 与旧 Attempt 是不同所有者。只有同一 Attempt 重复获取才是幂等操作。
+Attempt 级所有权与续期校验由 RFC 0071 引入。
 
 默认参数：
 
@@ -1085,19 +1091,20 @@ CREATE TABLE resource_locks (
 
 `LockRepository::acquire_batch` 必须在单个 `BEGIN IMMEDIATE` 事务内完成：
 
-1. 清理过期锁。
-2. 检查所有目标资源键。
-3. 任意资源已被其他 Task 持有时，整体返回冲突，不得留下部分锁。
-4. 全部可用时，一次性插入所有锁。
-5. 对同一 Task 重复获取时，定义幂等语义。
-6. 对已有锁的续期或重新获取，必须验证锁所有权。
+1. 校验请求中的 Attempt 存在、属于当前 Task 且 `ended_at IS NULL`；否则整体拒绝，且不修改现有租约。
+2. 清理过期锁。
+3. 检查所有目标资源键。
+4. 任意资源已被其他 Attempt 持有时，整体返回冲突，不得留下部分锁。
+5. 全部可用时，一次性插入所有锁。
+6. 对同一 Attempt 重复获取时，定义幂等语义。
+7. 对已有锁的续期或重新获取，必须验证锁所有权。
 
 SQLite WAL 不代表多写者并发。仍需考虑 SQLite 单写者特征、`busy_timeout` 和事务竞争。
 
 锁表索引：
 
 ```sql
-CREATE INDEX idx_resource_locks_task ON resource_locks(task_id);
+CREATE INDEX idx_resource_locks_owner ON resource_locks(owner_task_id, owner_attempt_id);
 CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 ```
 
@@ -1108,39 +1115,56 @@ CREATE INDEX idx_resource_locks_expires ON resource_locks(expires_at);
 // 并发下可能直接 SQLITE_BUSY，busy_timeout 无法解决这种锁升级冲突。
 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-// 1. 清理过期锁。
+// 1. 校验 Attempt 存在、属于当前 Task 且未结束。
+let active = sqlx::query_scalar::<_, i64>(
+    "SELECT EXISTS(
+       SELECT 1 FROM attempts
+       WHERE id = ? AND task_id = ? AND ended_at IS NULL
+     )",
+)
+.bind(attempt_id)
+.bind(task_id)
+.fetch_one(&mut *tx)
+.await?;
+if active != 1 {
+    tx.rollback().await?;
+    return Err(LockError::AttemptNotActive { /* 当前 Task 与 Attempt */ });
+}
+
+// 2. 清理过期锁。
 sqlx::query("DELETE FROM resource_locks WHERE expires_at <= ?")
     .bind(now)
     .execute(&mut *tx)
     .await?;
 
-// 2. 查询已存在的持有者。
-let rows = sqlx::query_as::<_, (String, String)>(
-    "SELECT resource_key, task_id
+// 3. 查询已存在的持有者。
+let rows = sqlx::query_as::<_, (String, String, String)>(
+    "SELECT key, owner_task_id, owner_attempt_id
      FROM resource_locks
-     WHERE resource_key IN (SELECT value FROM json_each(?))",
+     WHERE key IN (SELECT value FROM json_each(?))",
 )
 .bind(serde_json::to_string(&keys)?)
 .fetch_all(&mut *tx)
 .await?;
 
-// 3. 任一目标键被其他 Task 占用，整体回滚。
-if rows.iter().any(|(_, owner)| owner != task_id) {
+// 4. 任一目标键被其他 Attempt 占用，整体回滚。
+if rows.iter().any(|(_, owner, attempt)| owner != task_id || attempt != attempt_id) {
     tx.rollback().await?;
     return Err(LockError::Conflict { /* 被占用的键 */ });
 }
 
-// 4. 全部可用：新增键归属当前 Task，已有键只刷新租约。
+// 5. 全部可用：新增键归属当前 Attempt，已有键只刷新租约。
 for key in keys {
     sqlx::query(
-        "INSERT INTO resource_locks (resource_key, task_id, acquired_at, expires_at)
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
          VALUES (?, ?, ?, ?)
-         ON CONFLICT(resource_key) DO UPDATE SET expires_at = excluded.expires_at
-         WHERE resource_locks.task_id = excluded.task_id",
+         ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at
+         WHERE resource_locks.owner_task_id = excluded.owner_task_id
+           AND resource_locks.owner_attempt_id = excluded.owner_attempt_id",
     )
     .bind(key.as_str())
     .bind(task_id.as_str())
-    .bind(now)
+    .bind(attempt_id.as_str())
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
@@ -1151,14 +1175,17 @@ tx.commit().await?;
 
 要点：
 
-- `ON CONFLICT ... WHERE resource_locks.task_id = excluded.task_id` 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
-- 释放锁与续期必须带 `AND task_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
+- `ON CONFLICT ... WHERE` 同时匹配 Task 与 Attempt 是关键：所有权不匹配时不更新任何行，而前一步已经拦下这种情况；即使判断有遗漏，这里也不会静默抢走别人的锁。
+- 释放锁与续期必须带 `AND owner_task_id = ? AND owner_attempt_id = ?`，影响行数为 0 视为所有权丢失，按冲突处理。
 - 不要在 `SELECT` 之后依赖 `busy_timeout` 兜住写锁升级；`IMMEDIATE` 才是正确做法。
 
 ### 9.4 租约续期
 
 - 任务执行期间定期续期。
-- 续期必须验证 Task 对锁的所有权。
+- 续期必须验证 Attempt 仍存在、属于当前 Task 且未结束；否则返回 `AttemptNotActive`。
+- 续期必须验证 Attempt 对完整预期资源集合的所有权；部分丢失、被其他 Attempt 接管或缺失任一键都使整个续期失败，不得只续期剩余子集。
+- 续期只在原租约仍有效时允许。租约已过期但尚未被接管时返回 `LeaseExpired`；已被接管或所有权缺失时返回 `NotOwner`。过期后不得由旧 Attempt 续期复活，只能由后续符合条件的执行重新获取。
+- 所有权检查与完整集合续期必须在同一个 `BEGIN IMMEDIATE` 事务内完成。
 - 续期失败后，Task 不得继续发起新的副作用操作。
 - 必须取消或停止当前可安全停止的执行流程。
 - 不得仅依靠 TTL 过期后自动恢复任务。
@@ -1174,7 +1201,7 @@ tx.commit().await?;
    - 更新 Task 为 `WaitingApproval`。
    - 插入 Approval 记录。
    - 撤销该 Task 的所有 Active Scoped Token，并持久化撤销状态。
-   - 释放该 Task 的全部资源锁。
+   - 释放该 Attempt 已获取的全部资源锁。
    - 插入对应 `task_events`。
    - 插入 Outbox 事件。
 2. 提交事务。
@@ -1225,11 +1252,11 @@ Task 状态、Approval、Token 撤销、资源锁释放、Task Event 和 Outbox 
 5. 将 Task 从 `WaitingApproval` 转换为 `Queued`，持久化审批结果。
 6. 唤醒 Scheduler。
 7. Scheduler 重新调度 Task，并重新竞争该 Task 所需的全部资源锁。
-8. Scheduler 成功获取全部资源锁后，再次确认锁所有权。
+8. Scheduler 成功获取全部资源锁后，再次确认锁仍属于当前 Attempt。
 9. Scheduler 校验 Worktree 快照、权限、Approval 有效性和 Operation 参数。
 10. Scheduler 原子更新 Task 状态为 `Running`，写入 `task_events` 和 Outbox。
 11. 恢复执行，并为该 Task 签发新的 Scoped MCP Token。
-12. 在即将发起原敏感工具调用之前，再次校验 Task 仍为 `Running`、资源锁仍属于该 Task、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致。
+12. 在即将发起原敏感工具调用之前，再次校验 Task 仍为 `Running`、资源锁仍属于当前 Attempt、Approval 仍有效，且工具名、参数摘要、工作目录和网络权限均与审批内容一致。
 13. 在同一个数据库事务中签发并消费 45 秒一次性执行票据。
 14. 只有上述校验和票据消费成功后，才允许立即调用外部工具。
 
@@ -1276,7 +1303,7 @@ lock_wait_timeout_seconds = 60
 
 1. 立即停止锁竞争。
 2. 终止恢复流程。
-3. 释放该 Task 已获取的全部资源锁。
+3. 释放该 Attempt 已获取的全部资源锁。
 4. 撤销 Task Token。
 5. 不得消费执行票据。
 6. 不得调用原工具。
@@ -1544,6 +1571,11 @@ ManuallyClosed
 结论为 `ConfirmedFailure`；人工放弃续跑时结论为 `ManuallyClosed`。核验结论不得自动改写
 Operation 的执行事实，只作为人工决策依据。
 
+由 [RFC 0095](rfcs/0095-operation-review-and-reconciliation.md) 引入的 §12.4 是本节人工核验要求的限定例外。
+符合条件的系统核验同样受下述 Task 收口护栏约束。只有已提交的核验记录才解除该笔 `Unreviewed` 阻断。
+`operations.status` 仍为 `Unknown`，不改写 `completed_at`。系统只能提交 `ConfirmedSuccess` 或
+`ConfirmedFailure`，不得代为 `ManuallyClosed`，也不得重放原副作用。
+
 表结构：
 
 ```sql
@@ -1596,6 +1628,23 @@ Phase 8 Task 收口规则：
 6. 人工核验必须持久化核验结论、核验时间和依据，并记录审计事件；依据可以是只读外部状态查询、幂等结果查询或人工提交的凭证，不得凭推测改写结果。
 7. 人工取消 Task 前必须先持久化人工关闭决定；相关 `Unknown` Operation 不得自动改写为成功，仍保持 `Unknown` 并标记为人工关闭。
 
+#### 11.4.1 可信宿主的人工核验 HTTP 入口（由 [RFC 0095](rfcs/0095-operation-review-and-reconciliation.md) 引入）
+
+`POST /api/operations/{operation_id}/review` 只处理有 Task 归属的单笔 Operation。
+可信宿主逐请求认证、授权并注入与目标绑定的脱敏身份。缺少有效授权时，在解析正文和访问存储前
+统一返回 `401`。独立服务默认不提供认证器。客户端不得指定审查者、Task、核验 ID 或时间。
+
+正文仅含 `outcome`、`evidence_type` 和 `evidence_ref`。宿主通过内部只读查询取得目标归属，
+已授权请求查无目标时返回 `404`。宿主核实证据摘要或受控引用与目标及结论的绑定，拒绝证据正文、
+凭据和敏感路径。只将核实过的引用原样交给 `OperationReviewHostService::submit`。
+
+`OperationReviewRepository::submit` 是唯一写入口。仅当目标仍为 `Unknown` 且 `Unreviewed`、
+所属 Task 仍为 `NeedsHumanCheck` 且同一 Task 没有其他 `Executing` 或未核验的 `Unknown` 时，
+才允许在同一 `BEGIN IMMEDIATE` 事务内写入核验、更新 `review_status`、迁移 Task、写入审计与
+Outbox 并清理资源。三种结论均保留原始 `Unknown`。重新入队要求该 Task 所有 `Unknown` 的核验
+结论均为 `ConfirmedSuccess`。满足条件的确认成功进入 `Queued`，确认失败或人工关闭
+进入 `Cancelled`，不得自动重放。提交成功返回 `204`，状态冲突返回 `409` 且不产生部分写入。
+
 ### 11.5 外部工具调用的持久化顺序
 
 每次可能产生外部副作用的工具调用必须遵循以下顺序。
@@ -1605,7 +1654,7 @@ Phase 8 Task 收口规则：
 在单个数据库事务内完成：
 
 1. 校验 Task 状态为 `Running`。
-2. 校验资源锁仍属于当前 Task。
+2. 校验资源锁仍属于当前 Attempt。
 3. 校验 Permission Decision。
 4. 校验 Approval 和一次性执行票据的绑定关系。
 5. 校验票据未过期、未消费，且工具名、参数摘要、工作目录、Session 和快照摘要均匹配。若票据尚不存在（§10.5 的不预签发路径），则同一事务按 §10.3 第 13 步签发票据，这些条件在签发即消费的更新上校验。
@@ -1809,6 +1858,26 @@ Pending 能够证明外部调用尚未派发，依赖以下实现不变量：
 - 对未完成 Outbox 继续至少一次投递。
 - 对账过程必须幂等，多次启动执行结果应一致。
 
+### 12.4 启动后的只读核验（由 [RFC 0095](rfcs/0095-operation-review-and-reconciliation.md) 引入）
+
+§12.1～§12.3 的持久化对账先独立提交。服务每次启动最多运行一轮只读核验。候选必须是 Task 唯一的
+未决操作，状态为 `Unknown + Unreviewed`，Task 仅因此处于 `NeedsHumanCheck`。允许其他已确定
+完成的操作。提交事务内重验原始外部关联、归属和唯一挂起原因，排除其他 `Executing`、`Unknown`
+或未决操作、妨碍安全重新入队的历史核验及其他挂起原因。工具须通过 `ToolGovernance` 显式绑定
+可信只读核验器，且原操作具备可证明的外部关联。默认无绑定。
+
+首次恢复时，只有因单笔操作从运行态挂起、无未决审批且不涉及子任务编排或派发的 Task，才可在
+清理审批前把 `sole_operation_digest` 记入 `reconciled` 事件。摘要绑定操作、Task、Attempt、工具、
+参数摘要、原始关联键和创建时间，不向事件写入原始键。历史记录缺少证明时不补造。
+核验时要求最新事件仍为该次迁移。持锁期间只复核预载的外部关联凭证，不发起外部查询。
+
+每轮最多选取 32 笔、并发最多 4 笔，每笔至多查一次且限时 2 秒，整轮限时 10 秒。外查不持有数据库事务。
+仅当健康、完整且具备最终性的查询能唯一证明原操作成功，或能权威证明该操作从未生效时，才允许通过
+`OperationReviewRepository::submit` 提交 `ReadOnlyExternalQuery` 证据、受控引用和脱敏系统身份。
+核验、审计、Outbox、Task 转移和资源清理必须由同一事务保护。成功回到 `Queued` 等待正常调度校验，
+确认未生效转入 `Cancelled`。无法保证事务护栏、空列表、查询失败、覆盖不全或证据存疑时不提交，
+保留人工路径。已提交的核验不得重复，也不得据此自动恢复后续进度不明的 Task。
+
 ## 13. Context 与 Memory（Phase 5）
 
 Phase 5 才实现，不阻塞 MVP。
@@ -1861,9 +1930,9 @@ workspace/
 
 - ACP 子进程必须由同一个 Adapter 拥有启动、协议管道、stderr 捕获、取消和进程树回收职责；这些职责不得分散到 Engine、Session 和调用方之间。
 - Unix 启动时必须建立独立进程组，终止时向进程组发送 `TERM` / `KILL`；Windows 不得只杀直接子进程，当前实现使用 §5.2 的强制树回收等价机制。
-- stderr 捕获必须有有界上限与截断标记，防止不可信子进程耗尽内存。
+- stderr 捕获必须防止不可信子进程耗尽内存：Adapter 只保留 stderr 的字节计数（饱和计数），不保留任何文本，因此不设文本上限，也没有截断标记；stderr 文本不得进入内存缓冲、领域错误、日志或事件。
 - 关闭顺序必须是 stdin EOF → 有界等待 → 分级强制回收 → 有界 reap；任何阶段不得无限阻塞 `close()`。
-- 调用方只能看到领域错误与已截断诊断摘要，不得拿到原始无限流或继承子进程环境。
+- 调用方只能看到领域错误与有界诊断摘要（退出状态、stderr 字节数），不得拿到 stderr 文本、原始无限流或继承子进程环境。
 
 ### 14.1 分层隔离
 
@@ -1943,11 +2012,11 @@ Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 | Trusted Host Audit Projection | 现有 runtime / storage 契约 | Phase 16（只读、脱敏、分页；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Trusted Host Audit HTTP Transport | 现有 Axum | Phase 17（仅暴露 Phase 16 审计投影；不新增依赖、认证协议、权限模型、Runtime 执行器或外部副作用） |
 | Runtime Closure | 现有 Tokio / Axum / SQLite | Phase 18（优先复用现有依赖；补齐 Outbox、审批恢复、SSE、监控与 trusted-host 路由的生产装配） |
-| Zero-Cost Signal Ingestion | 现有 Tokio / Reqwest / SQLite；`cap-primitives 4.0.3`（仅 Windows） | Phase 19（目录与 Feed 信号源；显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs`（Unix 目录源）；按 RFC 0229 A3 唯一新增 Windows 直接依赖 `cap-primitives = "=4.0.3"`，用于句柄相对打开、重解析点拒绝与文件身份读取，`Cargo.lock` 仅随之更新） |
+| Zero-Cost Signal Ingestion | 现有 Tokio / Reqwest / SQLite；`cap-primitives 4.0.3`（仅 Windows） | Phase 19（目录与 Feed 信号源；显式启用已有依赖的 feature：`tokio` 的 `net`（Feed 校验 DNS 解析器）与 `rustix` 的 `fs` 与 `std`（Unix 目录源，`std` 提供目录迭代、标准库路径与 I/O 错误适配，见 RFC 0229 §6）；按 RFC 0229 A3 唯一新增 Windows 直接依赖 `cap-primitives = "=4.0.3"`，用于句柄相对打开、重解析点拒绝与文件身份读取，`Cargo.lock` 仅随之更新） |
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（Skill/Tool/Core；不新增依赖；Tool 经既有 Docker `Sandbox` Port 验证；默认不允许 Core 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
-| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（仅用于 Adapter 解析 Agent 声明目录；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006） |
+| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（统一配置解析器：用于 Adapter 解析 Agent 声明目录、操作者设置文件与 Supervisor `--config`；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006 与 RFC 0269 §4b） |
 | Evaluation Harness | 现有 Tokio / serde / serde_json / sha2 能力 | Phase 24（仅 `tools/octog-eval` dev-only 工具 crate；不新增产品依赖、生产接口或运行模式；契约见 RFC 0015） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
@@ -2487,7 +2556,7 @@ Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作�
 
 - ACP 子进程秒退测试。
 - ACP 握手超时测试。
-- ACP stderr 捕获测试。
+- ACP stderr 捕获测试：`acp_process::an_agent_that_exits_immediately_reports_its_status_and_stderr_size`（秒退时错误不含 stderr 文本，但保留退出状态与字节数）与 `sensitive_output_boundary::child_process::acp_agent_stderr_with_a_credential_reaches_no_output`（秒退与握手超时两条路径的 stderr 文本都不进入错误的任何渲染形式与 `tracing` 字段）。
 - ACP Tool Name 归一化测试。
 - 非法 ServerName / ToolName HardDeny 测试。
 - ModelProvider Tool Loop 测试。
@@ -2850,7 +2919,7 @@ Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作�
 
 ### 18.2 实施任务
 
-1. 在确认后的目标项目根目录创建 Cargo Workspace 和 `crates/octog-core`（当时的布局；Phase 22 之后产品包已迁到仓库根目录，见 RFC 0291）；不得盲目嵌套项目目录。
+1. 在确认后的目标项目根目录创建 Cargo Workspace 和根包 `octog`（`[package]` 与 `[workspace]` 同在根 `Cargo.toml`，见 RFC 0291）；不得盲目嵌套项目目录。
 2. 创建根目录 `rust-toolchain.toml`，固定使用明确的 Rust Stable 工具链版本，并显式包含 `clippy`、`rustfmt` 两个组件。工具链版本应选择实施时已发布且团队可用的稳定版本，不使用 `nightly` 或浮动的 `stable` 作为不可复现的固定版本。
 3. 创建 `AGENTS.md`。
 4. 保留本文件 `docs/PROJECT_SPEC.md` 作为项目规格，不得改写其安全不变量。

@@ -155,7 +155,7 @@ fn is_final(status: EvolutionStatus) -> bool {
     )
 }
 
-/// Validated `[evolution.core]` policy of one pipeline.
+/// Validated `evolution.core` policy of one pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorePolicy {
     allowed_paths: Vec<String>,
@@ -1339,7 +1339,10 @@ where
             });
         }
         let now = self.now_millis();
-        let held = self.locks.held_keys(&binding.task_id, now).await?;
+        let held = self
+            .locks
+            .held_keys(&binding.task_id, &binding.attempt_id, now)
+            .await?;
         if let Some(key) = self.resource_keys.iter().find(|key| !held.contains(key)) {
             return Err(EvolutionCoreError::LockNotHeld { key: key.clone() });
         }
@@ -1463,7 +1466,7 @@ where
         // Locks may have expired while the Worktree was validated.
         let held = self
             .locks
-            .held_keys(&binding.task_id, self.now_millis())
+            .held_keys(&binding.task_id, &binding.attempt_id, self.now_millis())
             .await?;
         if let Some(key) = self.resource_keys.iter().find(|key| !held.contains(key)) {
             return Err(EvolutionCoreError::LockNotHeld { key: key.clone() });
@@ -1936,15 +1939,15 @@ where
         Ok(reason)
     }
 
-    /// Releases the Task's locks only while it still has one of `statuses`.
+    /// Releases the Task's Attempt locks only while it still has one of `statuses`.
     ///
-    /// The release is keyed by Task id alone, so the status fence and the delete share
+    /// The release is keyed by Task and Attempt, so the status fence and the delete share
     /// one storage transaction: a requeue that committed before it keeps its new leases,
     /// and one that commits after it acquires afresh. No Task read happens here.
     async fn release_if_still(&self, binding: &CoreApprovalBinding, statuses: &[TaskStatus]) {
         if let Err(error) = self
             .locks
-            .release_all_if_status(&binding.task_id, statuses)
+            .release_all_if_status(&binding.task_id, &binding.attempt_id, statuses)
             .await
         {
             tracing::error!(

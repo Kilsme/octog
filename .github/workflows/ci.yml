@@ -122,6 +122,11 @@ jobs:
         if: matrix.check == 'fmt'
         run: cargo fmt --all -- --check
 
+      # Both steps are mandatory in the clippy job. The host binary uses the workspace lockfile.
+      - name: Check the octog binary on the host target
+        if: matrix.check == 'clippy'
+        run: cargo check --locked -p octog --bin octog
+
       - name: Run clippy
         if: matrix.check == 'clippy'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

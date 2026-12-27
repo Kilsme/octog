@@ -203,9 +203,8 @@ async fn group_is_gone(group: u32, deadline: Instant) -> bool {
 }
 
 /// Signals the whole tree: `taskkill /T /F` on Windows (AGENTS.md invariant 8), the process group
-/// on Unix. `kill` itself runs with an empty environment plus `PATH`, and is bounded by
-/// `deadline`: a helper that cannot be started or that outlives the deadline is reported as
-/// `false`, i.e. the tree is *not* known to be terminated; the caller must then refuse a reset.
+/// on Unix. The helper receives only `PATH` and, on Windows, `SystemRoot`. If the helper
+/// cannot start or outlives the deadline, the caller must refuse a reset.
 #[allow(unused_variables)]
 async fn terminate_tree(target: u32, force: bool, deadline: Instant) -> bool {
     terminate_tree_with(kill_program(), target, force, deadline).await
@@ -227,7 +226,14 @@ async fn terminate_tree_with(
     }
     command.kill_on_drop(true);
     #[cfg(windows)]
-    command.args(["/T", "/F", "/PID", &target.to_string()]);
+    {
+        // An absolute path locates taskkill.exe, but it also needs SystemRoot
+        // to load system modules after env_clear(). Keep child_env separate.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        command.args(["/T", "/F", "/PID", &target.to_string()]);
+    }
     #[cfg(unix)]
     command.args([
         if force { "-KILL" } else { "-TERM" },

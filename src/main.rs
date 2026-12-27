@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn composition_errors_are_classified_by_type() {
         let rejected = anyhow::Error::from(StorageError::InvalidConfiguration {
-            reason: "[evolution] requires a Git source checkout".to_string(),
+            reason: "evolution requires a Git source checkout".to_string(),
         })
         .context("startup reconciliation failed");
         assert_eq!(composition_exit_code(&rejected), EXIT_CONFIG_ERROR);

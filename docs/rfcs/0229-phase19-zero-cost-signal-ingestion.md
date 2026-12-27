@@ -273,6 +273,10 @@ Phase 4 以来的做法一致。
 2. `rustix` 的 `fs`（仅 Unix）：目录 Adapter 需要 `openat` + `O_NOFOLLOW`，当前只启用了
    `process`。Windows 一侧使用标准库的 `FILE_FLAG_OPEN_REPARSE_POINT`，不需要新依赖。
 
+实现说明（octog/octog#48）。Unix 目录源还需要 `rustix/std` 提供目录迭代、标准库路径与
+I/O 错误转换。产品依赖与 `fs` 一同显式声明该特性，使二进制独立构建时无需测试依赖激活它。
+这一声明支持既有 Unix 实现，不增加 crate、平台或文件系统操作。
+
 实现 PR 仍须在规格 §15.2 的 Phase 19 行注明这两处 feature 变化。
 
 已对照本机 `reqwest 0.12.28` 源码核实：`redirect::Policy::none()`、

@@ -9,7 +9,7 @@
 //! fail-closed stop rule (§6): whenever safety cannot be proven, the only decision left is
 //! [`Decision::Stop`], and `Stop` is terminal.
 //!
-//! The `[supervisor]` configuration (§4b) is parsed from key/value pairs by
+//! The `supervisor` configuration (§4b) is parsed from dotted key/value pairs by
 //! [`SupervisorConfig::from_pairs`]; reading the file is P22-D's job. A `ConfigError` only ever
 //! carries key names and a static reason, never a configured value (§9). The values the Ports
 //! exchange (`HealthReport`, `StableAnchor`, `ConfigError`) are defined in [`crate::contracts`]
@@ -45,7 +45,7 @@ pub const API_KEY_ENV_KEYS: [&str; 2] = ["OCTOG_LLM_API_KEY_ENV", "OCTOG_LLM_TAS
 pub const SUPERVISOR_INTERNAL_PREFIX: &str = "OCTOG_SUPERVISOR_";
 /// Name of the variable through which the Supervisor passes the expected boot identity (§1).
 pub const BOOT_ID_ENV: &str = "OCTOG_BOOT_ID";
-/// Every key of the `[supervisor]` table (RFC 0269 §4b); anything else is a `ConfigError`.
+/// Every key of the `supervisor` configuration (RFC 0269 §4b); anything else is a `ConfigError`.
 pub const CONFIG_KEYS: [&str; 10] = [
     "managed_root",
     "checkout",
@@ -973,7 +973,7 @@ pub const DEFAULT_CHILD_ENV: &[&str] = if cfg!(windows) {
     DEFAULT_CHILD_ENV_UNIX
 };
 
-/// The strict `[supervisor]` table (RFC 0269 §4b).
+/// The strict `supervisor` configuration (RFC 0269 §4b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorConfig {
     /// Managed root; the checkout must lie under it.

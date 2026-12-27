@@ -122,8 +122,9 @@ impl ApprovalRepository for SqliteApprovalRepository {
                 .await
                 .map_err(busy_as_conflict)?;
         }
-        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ? AND owner_attempt_id = ?")
             .bind(task_id)
+            .bind(approval.attempt_id.as_str())
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;
@@ -316,6 +317,17 @@ impl ApprovalRepository for SqliteApprovalRepository {
             .bind(task_id.as_str())
             .bind(event_seq)
             .bind("approval_expired")
+            .bind(&payload)
+            .bind(now_millis as i64)
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+            // A failed enqueue must roll back the whole scan, including earlier expiries.
+            sqlx::query(
+                "INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(format!("approval-expired-{}", approval_id.as_str()))
+            .bind("task.approval")
             .bind(&payload)
             .bind(now_millis as i64)
             .execute(&mut *tx)

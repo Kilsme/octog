@@ -13,7 +13,7 @@ use octog::adapters::storage::sqlite::{
 };
 use octog::contracts::errors::LockError;
 use octog::contracts::errors::StorageError;
-use octog::contracts::models::{TaskId, TaskStatus};
+use octog::contracts::models::{AttemptId, TaskId, TaskStatus};
 use octog::contracts::monitoring::{
     ResourceLeaseStatus, RuntimeQueueSummary, RuntimeRecentError, RuntimeSnapshotError,
 };
@@ -41,24 +41,28 @@ impl ResourceLockRepository for MemoryLocks {
 
     async fn renew_all(
         &self,
-        _task_id: &TaskId,
-        _expires_at_millis: u64,
+        _request: ResourceLeaseRequest,
     ) -> Result<Vec<ResourceLease>, LockError> {
         Ok(Vec::new())
     }
 
-    async fn release_all(&self, _task_id: &TaskId) -> Result<usize, LockError> {
+    async fn release_all(
+        &self,
+        _task_id: &TaskId,
+        _attempt_id: &AttemptId,
+    ) -> Result<usize, LockError> {
         Ok(0)
     }
 
     async fn release_all_if_status(
         &self,
         task_id: &TaskId,
+        attempt_id: &AttemptId,
         _statuses: &[TaskStatus],
     ) -> Result<usize, LockError> {
         // This double keeps no Task state, so there is nothing to fence: the
         // unconditional release is the whole behaviour it models.
-        self.release_all(task_id).await
+        self.release_all(task_id, attempt_id).await
     }
     async fn active_leases(
         &self,
@@ -102,7 +106,12 @@ fn monitor(
     .with_injected_error(error)
 }
 
-async fn repository() -> (SqliteTaskLedger, SqliteResourceLockRepository, TempDir) {
+async fn repository() -> (
+    SqliteTaskLedger,
+    SqliteResourceLockRepository,
+    sqlx::SqlitePool,
+    TempDir,
+) {
     let temp = TempDir::new().expect("temporary directory");
     let pool = open(&temp.path().join("octog.db"))
         .await
@@ -112,9 +121,26 @@ async fn repository() -> (SqliteTaskLedger, SqliteResourceLockRepository, TempDi
         .expect("run migrations");
     (
         SqliteTaskLedger::new(pool.clone()),
-        SqliteResourceLockRepository::new(pool),
+        SqliteResourceLockRepository::new(pool.clone()),
+        pool,
         temp,
     )
+}
+
+async fn seed_attempt(pool: &sqlx::SqlitePool, task: &str, attempt: &str) {
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+        .execute(pool)
+        .await
+        .expect("seed session");
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES (?, ?, 'session', 'initial', 1)",
+    )
+    .bind(attempt)
+    .bind(task)
+    .execute(pool)
+    .await
+    .expect("seed attempt");
 }
 
 fn sensitive_error() -> RuntimeRecentError {
@@ -128,7 +154,7 @@ fn sensitive_error() -> RuntimeRecentError {
 
 #[tokio::test]
 async fn a01_normal_snapshot_is_stable_and_complete() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     let _task = tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("current"),
@@ -174,7 +200,7 @@ async fn a01_normal_snapshot_is_stable_and_complete() {
 
 #[tokio::test]
 async fn a02_error_snapshot_contains_sanitized_recent_error() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     let mut failed = tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("failed-task"),
@@ -217,7 +243,7 @@ async fn a02_error_snapshot_contains_sanitized_recent_error() {
 
 #[tokio::test]
 async fn a03_snapshot_excludes_sensitive_fields() {
-    let (tasks, locks, _temp) = repository().await;
+    let (tasks, locks, pool, _temp) = repository().await;
     tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("task-with-path"),
@@ -226,10 +252,13 @@ async fn a03_snapshot_excludes_sensitive_fields() {
         })
         .await
         .expect("create task");
+    seed_attempt(&pool, "task-with-path", "attempt").await;
     locks
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new("task-with-path"),
+            attempt_id: AttemptId::new("attempt"),
             keys: vec!["D:/private/worktree".to_string()],
+            now_millis: 0,
             expires_at_millis: 10,
         })
         .await
@@ -241,6 +270,7 @@ async fn a03_snapshot_excludes_sensitive_fields() {
             leases: vec![ResourceLeaseStatus {
                 key: "D:/private/worktree".to_string(),
                 owner_task_id: "task-with-path".to_string(),
+                owner_attempt_id: "attempt".to_string(),
                 expires_at_millis: 10,
             }],
         },
@@ -268,7 +298,7 @@ async fn a03_snapshot_excludes_sensitive_fields() {
 
 #[tokio::test]
 async fn a05_snapshot_excludes_expired_leases() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     tasks
         .create(CreateTaskRequest {
             task_id: TaskId::new("expired-task"),
@@ -285,11 +315,13 @@ async fn a05_snapshot_excludes_expired_leases() {
                 ResourceLeaseStatus {
                     key: "expired".to_string(),
                     owner_task_id: "expired-task".to_string(),
+                    owner_attempt_id: "attempt".to_string(),
                     expires_at_millis: 9,
                 },
                 ResourceLeaseStatus {
                     key: "active".to_string(),
                     owner_task_id: "expired-task".to_string(),
+                    owner_attempt_id: "attempt".to_string(),
                     expires_at_millis: 11,
                 },
             ],
@@ -312,7 +344,7 @@ async fn a05_snapshot_excludes_expired_leases() {
 
 #[tokio::test]
 async fn a06_snapshot_selects_only_running_task() {
-    let (tasks, _locks, _temp) = repository().await;
+    let (tasks, _locks, _pool, _temp) = repository().await;
     for (task_id, status) in [
         ("created", TaskStatus::Created),
         ("running", TaskStatus::Running),
@@ -354,7 +386,7 @@ fn a07_storage_corruption_is_not_unavailable() {
 
 #[tokio::test]
 async fn a04_empty_state_is_a_valid_snapshot() {
-    let (tasks, locks, _temp) = repository().await;
+    let (tasks, locks, _pool, _temp) = repository().await;
     let monitor = RuntimeStatusMonitor::new(
         tasks,
         locks,

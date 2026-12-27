@@ -19,6 +19,7 @@ docs/
 ├── DATA_LAYOUT.md   # Data directory, SQLite table groups and Supervisor anchor
 ├── DEPLOYMENT.md    # Deployment, verification and rollback
 ├── EVALUATION.md    # Dev-only evaluation harness and evidence reports
+├── RECOVERY_BOUNDARIES.md # Failure detection, recovery, supervision, and rescheduling boundaries
 ├── *.zh-CN.md       # Chinese copies of the operation guides above
 └── rfcs/            # Substantial design proposals (Request for Comments)
     ├── README.md        # RFC process and rules (Chinese)
@@ -51,10 +52,11 @@ index only links to it and explains responsibilities rather than duplicating its
 **Developer path**
 
 1. [Project specification](PROJECT_SPEC.md) — goals, architecture, state machine, locks, approvals, ledger, recovery semantics, and phase plan. **Read before changing code; it is also the single source of truth for requirements.**
-2. [Repository collaboration rules](../AGENTS.md) — dependency direction, phase gates, acceptance commands, submission and review requirements.
-3. [Current HTTP API](API.md) — wired contracts; every new entry point must synchronize source and documented boundaries.
-4. [RFC process](rfcs/README.en.md) — when an RFC is required, how to write one, and how it is reviewed.
-5. [Evaluation harness](EVALUATION.md) — how to add a regression case, how graders decide, and how to read a report.
+2. [Failure detection, recovery, supervision, and rescheduling](RECOVERY_BOUNDARIES.md) — how Watchdog, startup reconciliation, the Supervisor, and the Orchestrator divide failure handling.
+3. [Repository collaboration rules](../AGENTS.md) — dependency direction, phase gates, acceptance commands, submission and review requirements.
+4. [Current HTTP API](API.md) — wired contracts; every new entry point must synchronize source and documented boundaries.
+5. [RFC process](rfcs/README.en.md) — when an RFC is required, how to write one, and how it is reviewed.
+6. [Evaluation harness](EVALUATION.md) — how to add a regression case, how graders decide, and how to read a report.
 
 Acceptance evidence for each phase (exact SHA, PASS / FAIL / BLOCKED / NOT_RUN) is recorded in the
 closing comment of the corresponding GitHub Issue; this directory no longer keeps phase report

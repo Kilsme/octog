@@ -3,8 +3,8 @@
 
 //! Strongly typed Task API protocol contract.
 //!
-//! Every Task request and response body is defined here and reused by all routes. The schema is
-//! generated from these types so the machine-readable contract cannot drift from serialization.
+//! Every Task request and response body is defined here and reused by all routes. Keep the v1
+//! schema in sync with these DTOs and the task manager’s input validation.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,17 +13,19 @@ use serde_json::json;
 pub const API_VERSION: &str = "1";
 
 /// Machine-readable JSON Schema describing the Task API payload contract.
-pub const TASK_API_SCHEMA: &str = r#"{
+/// Both request definitions reference the root properties so their bounds stay in sync.
+/// Exclude whitespace explicitly because some validators match '$' before a final newline.
+pub const TASK_API_SCHEMA: &str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Octog Task API",
   "type": "object",
   "properties": {
     "api_version": {"const": "1"},
-    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$"},
-    "created_at_millis": {"type": "integer", "minimum": 1},
-    "cancelled_at_millis": {"type": "integer", "minimum": 1},
+    "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$", "not": {"pattern": "__|\\s"}},
+    "created_at_millis": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+    "cancelled_at_millis": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
     "status": {"enum": ["created", "queued", "running", "waiting_approval", "waiting_children", "needs_human_check", "completed", "failed", "cancelled"]},
-    "updated_at_millis": {"type": "integer", "minimum": 1},
+    "updated_at_millis": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
     "error": {"enum": ["invalid_json", "invalid_task_request", "task_not_found", "task_conflict", "task_service_unavailable", "invalid_inbox_request", "inbox_not_found", "inbox_conflict", "inbox_service_unavailable", "not_found"]},
     "intent_id": {"type": "string", "pattern": "^notice-intent-[0-9a-f]{64}$"},
     "topic_id": {"type": "string"},
@@ -33,14 +35,27 @@ pub const TASK_API_SCHEMA: &str = r#"{
     "state": {"enum": ["inbox", "closed"]}
   },
   "$defs": {
-    "create_request": {"required": ["task_id", "created_at_millis"]},
-    "cancel_request": {"required": ["cancelled_at_millis"]},
+    "create_request": {
+      "type": "object",
+      "required": ["task_id", "created_at_millis"],
+      "properties": {
+        "task_id": {"$ref": "#/properties/task_id"},
+        "created_at_millis": {"$ref": "#/properties/created_at_millis"}
+      }
+    },
+    "cancel_request": {
+      "type": "object",
+      "required": ["cancelled_at_millis"],
+      "properties": {
+        "cancelled_at_millis": {"$ref": "#/properties/cancelled_at_millis"}
+      }
+    },
     "task_response": {"required": ["task_id", "status", "created_at_millis", "updated_at_millis"]},
     "error_response": {"required": ["error"]},
     "inbox_entry": {"required": ["intent_id", "topic_id", "urgency", "headline", "reason", "state", "created_at_millis"]},
     "inbox_page": {"required": ["items", "next"]}
   }
-}"#;
+}"##;
 
 /// Request body for creating a Task.
 #[derive(Debug, Deserialize)]

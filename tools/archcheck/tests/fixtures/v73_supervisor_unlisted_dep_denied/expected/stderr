@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-supervisor/Cargo.toml: dependency `toml` violates R1 (RFC 0269 §11): outside the octog-supervisor dependency allow-list

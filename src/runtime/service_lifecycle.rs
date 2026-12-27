@@ -10,6 +10,7 @@
 //! blocks its runtime thread synchronously (`std::thread::sleep`, a blocking foreign call) cannot
 //! be preempted, so tasks must run such work on a dedicated thread or a blocking pool.
 
+use futures_util::future::BoxFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -293,7 +294,7 @@ impl ServiceLifecycle {
 
 /// Storage-backed readiness check.
 pub struct StorageReadiness {
-    task_manager: Arc<dyn TaskManagement>,
+    probe: Box<dyn Fn() -> BoxFuture<'static, Result<(), StorageError>> + Send + Sync>,
 }
 
 impl std::fmt::Debug for StorageReadiness {
@@ -305,23 +306,49 @@ impl std::fmt::Debug for StorageReadiness {
 }
 
 impl StorageReadiness {
-    /// Builds a readiness check over the task management boundary.
+    /// Compatibility fallback for callers with only a task manager.
+    ///
+    /// Each check loads the entire task history through [`TaskManagement::list_tasks`].
+    /// Its memory and latency grow with the number of tasks. Production services
+    /// must use [`Self::from_probe`] with a bounded storage query.
+    #[deprecated(
+        note = "loads every task on each check, use StorageReadiness::from_probe with a bounded query"
+    )]
     pub fn new(task_manager: Arc<dyn TaskManagement>) -> Self {
-        Self { task_manager }
+        Self::from_probe(move || {
+            let manager = task_manager.clone();
+            async move {
+                manager
+                    .list_tasks()
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| match error {
+                        crate::contracts::errors::TaskError::Storage(storage) => storage,
+                        other => StorageError::Unavailable {
+                            reason: other.to_string(),
+                        },
+                    })
+            }
+        })
+    }
+
+    /// Builds a readiness check that runs the supplied probe on each request.
+    /// The caller must bound the query independently of history size. The persistent
+    /// service checks the task columns and decodes at most one row per request.
+    pub fn from_probe<F, Fut>(probe: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), StorageError>> + Send + 'static,
+    {
+        Self {
+            probe: Box::new(move || Box::pin(probe())),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl ServiceHealth for StorageReadiness {
     async fn ready(&self) -> Result<(), StorageError> {
-        match self.task_manager.list_tasks().await {
-            Ok(_) => Ok(()),
-            Err(error) => Err(match error {
-                crate::contracts::errors::TaskError::Storage(storage) => storage,
-                other => StorageError::Unavailable {
-                    reason: other.to_string(),
-                },
-            }),
-        }
+        (self.probe)().await
     }
 }

@@ -11,9 +11,10 @@
 //! storage, engines, MCP nor model SDKs, and no product crate depends on it. `tools/archcheck`
 //! enforces this by crate name (RFC 0269 §11, rules R1–R4).
 //!
-//! Layout (RFC 0269 §11): [`contracts`] holds the Port traits and configuration parsing,
-//! [`domain`] the pure decision core, [`adapters`] the process, probe, Git, anchor and clock
-//! adapters, and [`bootstrap`] the executor (`run`) and the composition root.
+//! Layout (RFC 0269 §11): [`contracts`] holds the Port traits and the configuration error,
+//! [`domain`] the pure decision core and the configuration parser, [`adapters`] the process,
+//! probe, Git, anchor and clock adapters, and [`bootstrap`] the executor (`run`) and the
+//! composition root.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

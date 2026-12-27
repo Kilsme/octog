@@ -84,7 +84,7 @@ pub struct HarnessDescriptor {
 pub enum PluginEnablement {
     /// `--enable-workspace-plugin <path>`: a path named for this invocation only.
     CliArgument,
-    /// `[agent_defaults] workspace_plugin_paths` in the operator settings file.
+    /// `agent_defaults.workspace_plugin_paths` in the operator settings file.
     AllowlistKey,
     /// A plugin in the user-level directory, enabled by default.
     UserLevelDefault,
@@ -208,7 +208,7 @@ impl ReadinessStatus {
 /// One row of the readiness report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessReadiness {
-    /// One of the seven agreed harness keys (RFC 0006 §1.4).
+    /// One of the agreed worker harness keys (RFC 0006 §1.4).
     pub key: String,
     /// Status of that harness.
     pub status: ReadinessStatus,

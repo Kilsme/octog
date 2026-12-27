@@ -229,7 +229,7 @@ timeout_millis = 120000
 
 [evolution.core]
 stable_commit = "<40-hex>"      # format checked at startup; existence is bound by the request
-allowed_paths = ["crates/octog-core/src/runtime/"]
+allowed_paths = ["src/runtime/"]
 gate_timeout_millis = 1800000
 worktree_retention_millis = 604800000   # how long a final-state Worktree is kept (default 7 days)
 ```

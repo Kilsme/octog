@@ -65,7 +65,8 @@ octog/
   （发现规则是「根包 + `crates/` 直接子目录中含 `Cargo.toml` 的目录」，`tools/` 不在其中）。
 - 不重录与布局无关的历史语料：`tools/archcheck/tests/fixtures/v*` 里的合成树继续使用
   `crates/octog-core` 作为**合成**产品 crate 名，它们证明的是 `crates/*` 发现规则仍然成立。
-- 不改 RFC 0268 / 0269 等历史设计记录中的 `octog-core` 字样；它们记录的是当时的名字。
+- RFC 0268 / 0269 等历史设计记录原本保留 `octog-core` 字样；项目尚未发版、没有历史包袱，
+  后续由 #75 统一改为现行名称与路径。
 
 # Design
 

@@ -21,6 +21,7 @@ pub mod operation_review_host;
 pub mod orchestration;
 pub mod orchestrator;
 pub mod outbox_publisher;
+pub mod reconciliation;
 pub mod resource_lock;
 pub mod retention_execution_attempt;
 pub mod retention_orchestration_api;

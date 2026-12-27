@@ -31,13 +31,17 @@ use octog_supervisor::domain::decision::{
 use tokio_util::sync::CancellationToken;
 
 /// How a scripted child answers `kill_tree`.
+#[derive(Clone)]
 enum KillScript {
     /// The tree cannot be stopped: `Err(TimedOut)`, nothing is signalled.
     Fails,
-    /// Blocks until `cancelled` is cancelled, then really kills the tree.
-    WaitsFor(CancellationToken),
-    /// A rebuild that never ends: `wait` pends until the tree is killed.
-    Hangs(Arc<AtomicBool>),
+    /// Cancel during the real child's termination, before the reset.
+    CancelOnKill(CancellationToken),
+    /// Cancel when the supervisor starts waiting on the hanging rebuild.
+    CancelOnWait {
+        cancel: CancellationToken,
+        killed: Arc<AtomicBool>,
+    },
 }
 
 /// The real child with a scripted `kill_tree`.
@@ -54,7 +58,12 @@ impl Child for ScriptedChild {
     fn wait(&mut self) -> BoxFuture<'_, Result<u8, PortError>> {
         match self.inner.as_mut() {
             Some(inner) => inner.wait(),
-            None => Box::pin(std::future::pending()),
+            None => Box::pin(async {
+                if let KillScript::CancelOnWait { cancel, .. } = &self.script {
+                    cancel.cancel();
+                }
+                std::future::pending().await
+            }),
         }
     }
 
@@ -62,14 +71,14 @@ impl Child for ScriptedChild {
         Box::pin(async move {
             match &self.script {
                 KillScript::Fails => Err(PortError::TimedOut),
-                KillScript::WaitsFor(cancelled) => {
-                    cancelled.cancelled().await;
+                KillScript::CancelOnKill(cancel) => {
+                    cancel.cancel();
                     match self.inner.as_mut() {
                         Some(inner) => inner.kill_tree(bound).await,
                         None => Ok(()),
                     }
                 }
-                KillScript::Hangs(killed) => {
+                KillScript::CancelOnWait { killed, .. } => {
                     killed.store(true, Ordering::SeqCst);
                     Ok(())
                 }
@@ -101,7 +110,7 @@ impl ProcessRunner for ScriptedRunner {
             self.child.clone()
         };
         match (script, is_rebuild) {
-            (Some(script @ KillScript::Hangs(_)), true) => Ok(Box::new(ScriptedChild {
+            (Some(script @ KillScript::CancelOnWait { .. }), true) => Ok(Box::new(ScriptedChild {
                 inner: None,
                 script,
             })),
@@ -110,16 +119,6 @@ impl ProcessRunner for ScriptedRunner {
                 script,
             })),
             (None, _) => TokioProcessRunner.spawn(request),
-        }
-    }
-}
-
-impl Clone for KillScript {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Fails => Self::Fails,
-            Self::WaitsFor(token) => Self::WaitsFor(token.clone()),
-            Self::Hangs(flag) => Self::Hangs(flag.clone()),
         }
     }
 }
@@ -231,15 +230,10 @@ async fn d04e_a_cancellation_during_child_termination_refuses_the_reset() {
     let cancel = CancellationToken::new();
     let resets = Arc::new(AtomicUsize::new(0));
     let runner = ScriptedRunner {
-        child: Some(KillScript::WaitsFor(cancel.clone())),
+        child: Some(KillScript::CancelOnKill(cancel.clone())),
         rebuild: None,
         spawns: Arc::new(AtomicUsize::new(0)),
     };
-    let trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        trigger.cancel();
-    });
     let outcome = supervise_guarded(&config, &repo, &runner, &resets, &cancel).await;
     assert_eq!(outcome.state.stop_reason(), Some(&StopReason::Cancelled));
     assert_eq!(outcome.exit_code, run::EXIT_CANCELLED);
@@ -259,17 +253,15 @@ async fn d04f_a_cancellation_during_the_rebuild_kills_it_and_never_restarts() {
     let config = eligible(&repo, "");
     let resets = Arc::new(AtomicUsize::new(0));
     let spawns = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
     let runner = ScriptedRunner {
         child: None,
-        rebuild: Some(KillScript::Hangs(killed.clone())),
+        rebuild: Some(KillScript::CancelOnWait {
+            cancel: cancel.clone(),
+            killed: killed.clone(),
+        }),
         spawns: spawns.clone(),
     };
-    let cancel = CancellationToken::new();
-    let trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        trigger.cancel();
-    });
     let started = Instant::now();
     let outcome = supervise_guarded(&config, &repo, &runner, &resets, &cancel).await;
     assert_eq!(

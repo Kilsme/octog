@@ -93,15 +93,26 @@ async fn e01_real_checkout_end_to_end() {
     // The rebuild runs inside the managed checkout; `--target-dir` keeps the artifacts off the
     // checkout and on the host's target volume.
     let text = format!(
-        "[supervisor]\nmanaged_root = \"{}\"\ncheckout = \"{}\"\nchild_command = \"{}\"\nbind = \"{bind}\"\n\
-         child_env = \"{}\"\n\
-         rebuild_command = \"cargo build --locked --target-dir {} -p octog\"\n\
-         rebuild_timeout_millis = 1800000\n[supervisor.probe]\ndeadline_millis = 300000\ninterval_millis = 500\nrequest_timeout_millis = 2000\n",
-        path(&managed_root),
-        path(&checkout),
-        path(&binary),
-        child_env.join(" "),
-        path(&target),
+        concat!(
+            "supervisor:\n",
+            "  managed_root: '{managed_root}'\n",
+            "  checkout: '{checkout}'\n",
+            "  child_command: '{binary}'\n",
+            "  bind: '{bind}'\n",
+            "  child_env: '{child_env}'\n",
+            "  rebuild_command: 'cargo build --locked --target-dir {target} -p octog'\n",
+            "  rebuild_timeout_millis: 1800000\n",
+            "  probe:\n",
+            "    deadline_millis: 300000\n",
+            "    interval_millis: 500\n",
+            "    request_timeout_millis: 2000\n",
+        ),
+        managed_root = path(&managed_root),
+        checkout = path(&checkout),
+        binary = path(&binary),
+        bind = bind,
+        child_env = child_env.join(" "),
+        target = path(&target),
     );
     let config = parse(&text);
     let repo = Repo::new();

@@ -20,15 +20,17 @@ default data directory is `~/.octog/workspace` under the platform home.
 | `tools/registry.json` | Evolution Tool, configurable | Registry of digests of validated tool directories | Do not hand-edit digests or bypass validation results |
 | `worktrees/` | Evolution Core, configurable | Core Worktree root | Retention cleanup only handles safe terminal states; inspect manually suspended or abnormal content first |
 
-Relative paths such as `skills/` can be adjusted through `[evolution]` configuration but must remain
-inside `OCTOG_DATA_DIR`; this table uses the default conventional names. When `[evolution]` is not
+Relative paths such as `skills/` can be adjusted through `evolution` configuration but must remain
+inside `OCTOG_DATA_DIR`; this table uses the default conventional names. When `evolution` is not
 configured, these paths are not created.
 
 ## SQLite table groups
 
 The database is created incrementally by `migrations/0001_initial.sql` through
-`0014_domain_terminology.sql`; 0014 upgrades existing Signal, Notice, and Evolution rows while
-preserving the historical checksums of 0010–0013. Grouped by current responsibility:
+`0022_task_monitoring_indexes.sql`. Migration 0021 binds each resource lease to an Attempt
+and discards legacy leases whose Attempt ownership cannot be verified. Recovered execution must
+reacquire them. Migration 0022 adds two task indexes for monitoring and watchdog scans.
+See the [upgrade procedure](DEPLOYMENT.md#upgrading-a-large-task-database).
 
 | Table group | Tables | Purpose |
 | --- | --- | --- |

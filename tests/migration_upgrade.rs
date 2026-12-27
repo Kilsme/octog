@@ -89,7 +89,31 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect("migration history table");
-    for (version, description, source) in APPLIED_MIGRATIONS {
+    // Compare the released prefix only. Newer migrations must still run during upgrade.
+    let embedded = sqlx::migrate!("./migrations");
+    let released: Vec<_> = embedded
+        .iter()
+        .filter(|migration| migration.version <= 13)
+        .collect();
+    assert_eq!(released.len(), APPLIED_MIGRATIONS.len());
+    for ((version, description, source), migration) in APPLIED_MIGRATIONS.into_iter().zip(released)
+    {
+        let checksum = Sha384::digest(source.as_bytes()).to_vec();
+        assert_eq!(migration.version, version);
+        assert_eq!(
+            migration.description.as_ref(),
+            description,
+            "migration {version}"
+        );
+        assert_eq!(
+            migration.checksum.as_ref(),
+            checksum.as_slice(),
+            "migration {version}"
+        );
+        sqlx::raw_sql(source)
+            .execute(&pool)
+            .await
+            .expect("apply released schema");
         sqlx::query(
             "INSERT INTO _sqlx_migrations
                 (version, description, success, checksum, execution_time)
@@ -97,26 +121,17 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
         )
         .bind(version)
         .bind(description)
-        .bind(Sha384::digest(source.as_bytes()).to_vec())
+        .bind(checksum)
         .execute(&pool)
         .await
         .expect("released migration history");
     }
-    // The released v13 schema also contains the base tables that migration 15 alters.
-    for legacy_schema in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_ledger_bindings.sql"),
-        include_str!("../migrations/0003_attempt_ledger.sql"),
-        include_str!("../migrations/0006_operation_reviews.sql"),
-        include_str!("../migrations/0010_signal_ingestion.sql"),
-        include_str!("../migrations/0011_notice_ledger.sql"),
-        include_str!("../migrations/0013_evolution_ledger.sql"),
-    ] {
-        sqlx::raw_sql(legacy_schema)
-            .execute(&pool)
-            .await
-            .expect("legacy schema");
-    }
+    sqlx::query(
+        "INSERT INTO tasks(id, status, created_at, updated_at) VALUES ('legacy-task', 'running', 8, 12)",
+    )
+    .execute(&pool)
+    .await
+    .expect("legacy task");
     sqlx::query(
         "INSERT INTO external_signals
             (source_id, key, content_digest, headline, observed_at_millis, token_class)
@@ -152,6 +167,13 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect("legacy evolution rows");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at)
+         VALUES ('shared', 'legacy-a', 999999), ('shared', 'legacy-b', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("ambiguous legacy lock owners");
 
     assert_eq!(
         migration_delta_after_second_run(&pool)
@@ -160,6 +182,12 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
         0
     );
 
+    let task: (String, i64, i64) =
+        sqlx::query_as("SELECT status, created_at, updated_at FROM tasks WHERE id='legacy-task'")
+            .fetch_one(&pool)
+            .await
+            .expect("preserved task");
+    assert_eq!(task, ("running".to_string(), 8, 12));
     let signal: (String, String, i64) =
         sqlx::query_as("SELECT headline, cost_class, length(content_digest) FROM external_signals")
             .fetch_one(&pool)
@@ -197,6 +225,25 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
             .await
             .expect("preserved audit row");
     assert_eq!(audit, (41, "skill".to_string()));
+    let legacy_locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resource_locks")
+        .fetch_one(&pool)
+        .await
+        .expect("legacy locks are invalidated");
+    assert_eq!(legacy_locks, 0);
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
+         VALUES ('shared', 'task', 'attempt-a', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect("first Attempt owner");
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at)
+         VALUES ('shared', 'task', 'attempt-b', 999999)",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("one resource has only one owner row");
     let foreign_key_violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&pool)
         .await
@@ -237,4 +284,86 @@ async fn released_v13_database_upgrades_without_losing_rows_or_constraints() {
     .execute(&pool)
     .await
     .expect_err("legacy tier is rejected");
+}
+
+async fn database_at_version(dir: &std::path::Path, version: i64) -> sqlx::SqlitePool {
+    let old = tempfile::TempDir::new().unwrap();
+    let upper_bound = format!("{:04}", version + 1);
+    for entry in std::fs::read_dir("migrations").unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let filename = name.to_str().unwrap();
+        if filename.ends_with(".sql") && filename < upper_bound.as_str() {
+            std::fs::copy(entry.path(), old.path().join(&name)).unwrap();
+        }
+    }
+    let pool = open(&dir.join("octog.db")).await.unwrap();
+    sqlx::migrate::Migrator::new(old.path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        version
+    );
+    pool
+}
+
+#[tokio::test]
+async fn monitoring_indexes_preserve_attempt_ownership_on_a_v21_upgrade() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let pool = database_at_version(dir.path(), 21).await;
+    sqlx::query(
+        "INSERT INTO resource_locks (key,owner_task_id,owner_attempt_id,expires_at)
+         VALUES ('workspace','task','attempt',123456)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migration_delta_after_second_run(&pool).await.unwrap(), 0);
+    let lease: (String, String, i64) = sqlx::query_as(
+        "SELECT owner_task_id,owner_attempt_id,expires_at FROM resource_locks WHERE key='workspace'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lease, ("task".into(), "attempt".into(), 123456));
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='tasks'
+         AND name IN ('idx_tasks_status_time','idx_tasks_running_creation')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(indexes, 2);
+}
+
+// Model the persisted task shape written by the old orchestrator without
+// relying on the new runtime to remain able to write an oversized ID.
+#[tokio::test]
+async fn legacy_child_survives_upgrade_and_reopen() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("octog.db");
+    let pool = database_at_version(dir.path(), 20).await;
+    let child = format!("parent-{}", "x".repeat(249));
+    sqlx::query("INSERT INTO tasks(id,status,created_at,updated_at) VALUES ('parent','running',1,1),(?,'queued',1,1)").bind(&child).execute(&pool).await.unwrap();
+    pool.close().await;
+    let config = octog::bootstrap::Config::new(dir.path());
+    for _ in 0..2 {
+        octog::bootstrap::build_persistent(&config)
+            .await
+            .expect("legacy database reopens");
+        let pool = open(&db).await.unwrap();
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, ["parent", child.as_str()]);
+        pool.close().await;
+    }
 }

@@ -312,6 +312,12 @@ exception is amendment A3 at the end of this document, which wins on conflict):
    `process` is enabled today. The Windows side uses the standard library's
    `FILE_FLAG_OPEN_REPARSE_POINT` and needs no new dependency.
 
+Implementation clarification (octog/octog#48). The Unix directory source also needs
+`rustix/std` for directory iteration, standard library paths and I/O error conversions.
+The product declares it directly alongside `fs` so the standalone binary builds without
+feature activation from tests. This enables the existing Unix implementation and adds
+no crate, platform or filesystem operation.
+
 The implementation PR must still note both feature changes in the Phase 19 row of spec §15.2.
 
 Verified against the local `reqwest 0.12.28` sources: `redirect::Policy::none()`,

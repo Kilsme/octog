@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use super::*;
+use crate::contracts::signals::{ExternalSignal, SignalFileState};
 
 fn write(root: &Path, rel: &str, content: &[u8]) {
     let path = root.join(rel);
@@ -58,6 +59,7 @@ fn baseline_yields_one_signal_per_non_empty_regular_file() {
     assert_eq!(signals[0].key, "a.txt");
     assert_eq!(signals[1].key, "sub/b.txt");
     assert_eq!(signals[0].headline, "a.txt");
+    assert_eq!(signals[1].headline, "b.txt");
     assert_eq!(
         files.len(),
         3,
@@ -138,6 +140,33 @@ fn wide_tree_scan_does_not_lose_sibling_directories() {
     let source = source(&root);
     let (signals, _, _, _) = changed(source.scan(None).unwrap());
     assert_eq!(signals.len(), 128);
+}
+
+#[test]
+fn an_unreadable_directory_keeps_the_last_successful_counters_until_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "a", b"a");
+    let mut source = source(root);
+    source.scan(None).unwrap();
+    let prior = source.counters();
+    assert_eq!(prior.files_read, 1);
+
+    // A non-directory descriptor fails enumeration even when the test runs as root.
+    let file = fs::File::open(root.join("a")).unwrap();
+    let anchor = std::mem::replace(
+        &mut Arc::get_mut(&mut source.inner).unwrap().anchor,
+        file.into(),
+    );
+    assert!(matches!(
+        source.scan(None),
+        Err(SignalSourceError::Transport { .. })
+    ));
+    assert_eq!(source.counters(), prior);
+    Arc::get_mut(&mut source.inner).unwrap().anchor = anchor;
+    write(root, "b", b"b");
+    source.scan(None).unwrap();
+    assert_eq!(source.counters().files_read, 2);
 }
 
 #[test]

@@ -75,7 +75,7 @@ turn, wake on completion”; existing engines run one turn synchronously).
 - Web UI, Kanban, upstream `extensions`, cross-harness memory, cloud sandbox, native TUI takeover.
 - The upstream `function` tool type (`tools/python/` local code).
 - Hand-written adapter protocols for harnesses without an upstream ACP bridge.
-- Guaranteeing that all 7 harnesses are installed; P0 only requires two ready workers.
+- Guaranteeing installation of additional harnesses; only `claude_code` and `codex` are supported workers.
 - Merging: octog is the only release authority, but the orchestrator exposes no merge tool; a human merges.
 
 # 1. Decision
@@ -157,17 +157,17 @@ turns “trigger one brain turn” into “re-enqueue once per notification”.
 - `HarnessDescriptor`: stable harness id + aliases, transport (`acp-stdio` only), `command` / `args`, environment variable
   allowlist, capabilities (system prompt support and its mode, MCP injection), readiness probe.
 - Built-in harnesses: the ACP presets (`acp:claude-code`, `acp:codex`) and the LLM provider engine (`llm:*`).
-- Compatibility aliases (polly's 7 worker names must resolve): `claude-sdk`, `claude-native`, `codex-native`,
-  `opencode-native`, `cursor-native`, `hermes-native`, `antigravity-native`, `pi`.
-- First mapping: `claude-native` → `acp:claude-code`; `codex-native` → `acp:codex`; `claude-sdk` (the brain) →
-  `acp:claude-code` (verified in Gate 0); the remaining 5 are **conditional** — they are integrated through a harness
-  plugin only when an upstream ACP bridge exists, otherwise out of scope.
-- Readiness report: `sys_session_get_info.configured_harnesses` returns the 7 agreed keys
-  (`claude-native`, `codex-native`, `opencode-native`, `cursor-native`, `hermes-native`, `antigravity-native`, `pi`).
+- Compatibility aliases (polly's 2 worker names and the brain must resolve): `claude-sdk`, `claude-native`,
+  `codex-native`.
+- Mapping: `claude-native` → `acp:claude-code`; `codex-native` → `acp:codex`; `claude-sdk` (the brain) →
+  `acp:claude-code` (verified in Gate 0).
+- Readiness report: `sys_session_get_info.configured_harnesses` returns the 2 agreed worker keys
+  (`claude-native`, `codex-native`).
   The boolean is only the compatible surface; octog returns a structured status with a machine-readable reason, and
-  `false` must map to a concrete failure category (`"binary-missing"` / `"needs-auth"` / `"version-too-low"`). A failed
+  `false` must map to a concrete failure category (`"binary-missing"` / `"needs-auth"` / `"version-too-low"`, extended by
+  RFC 0057 with `"mode-unsupported"` / `"isolation-unsupported"` / `"attestation-failed"`). A failed
   readiness probe only makes that harness unselectable; it does not fail `AgentSpec` static validation. The brain's own
-  harness is not among the 7 keys; if the brain is not ready, `octog run` fails immediately.
+  harness is not among the 2 keys; if the brain is not ready, `octog run` fails immediately.
 - A single bad plugin is quarantined (load error recorded, skipped) and does not affect other harnesses.
 - Capabilities are declared per engine: `systemPrompt` `override` (claude) and `append` (codex) are declared separately;
   no common mode is assumed.
@@ -324,7 +324,9 @@ Gate 0's MCP stdio stub proves protocol reachability only; it does not prove a d
      `agent-full-access` are forbidden at start-up; the claude bridge is set explicitly with `set_mode(default)` and
      the codex bridge with `set_mode(read-only | workspace-write)`. Both bridges auto-approve in their default mode, so
      `set_mode` is mandatory; a bridge whose internal auto-approval cannot be disabled is barred from the unattended
-     auto-merge path and triggers a start-up warning. The brain additionally loses write tools and the bare shell.
+     auto-merge path and triggers a start-up warning. The brain additionally loses write tools and the bare shell: per
+     RFC 0057 this is enforced as denial at the octog Permission Enforcement Point for brain sessions, verified by a
+     real-bridge probe, because ACP has no tool-removal request.
    - **Configuration isolation**: `env_clear` does not cover user-level config files or hooks. The claude bridge must
      set `_meta.claudeCode.options.settingSources: []` and disable hooks; the codex bridge must use an isolated
      `CODEX_HOME` with a minimal config (the permission mode can only be set through ACP `set_mode`, not config). After
@@ -341,8 +343,10 @@ Gate 0's MCP stdio stub proves protocol reachability only; it does not prove a d
 
 ## 2.7 `examples/polly` acceptance diff whitelist
 
-Files: `examples/polly/config.yaml`, `agents/{agy,claude_code,codex,cursor,hermes,opencode,pi}/config.yaml`,
-`skills/{investigate,fanout,cross-review}/SKILL.md` are read as upstream except for the keys below.
+Files: `examples/polly/config.yaml`, `agents/{claude_code,codex}/config.yaml`,
+`skills/{investigate,fanout,cross-review}/SKILL.md`. This octog example supports only `claude_code` and `codex`:
+the other five upstream worker directories are removed, and the root prompt and skills are adjusted to the
+two-worker roster. The key changes below are also required.
 
 | Key (exact path) | octog handling |
 | --- | --- |
@@ -361,9 +365,13 @@ difference outside the whitelist fails T1.
 ## 2.8 Acceptance tests (T1–T8)
 
 - **T1 Acceptance diff whitelist**: `git diff --no-index <upstream>/examples/polly <octog>/examples/polly` touches only the keys in
-  §2.7; `octog agents validate examples/polly` passes (8 YAML files + 3 `SKILL.md`).
-- **T2 Start-up and readiness**: `sys_session_get_info.configured_harnesses` returns the 7 agreed keys; installed
-  claude-code/codex are `true`, the others report `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"`;
+  §2.7 and the documented two-worker roster adaptation; `octog agents validate examples/polly` passes (3 YAML files +
+  3 `SKILL.md`).
+- **T2 Start-up and readiness**: `sys_session_get_info.configured_harnesses` returns the 2 agreed worker keys
+  (`claude-native`, `codex-native`); installed
+  claude-code/codex are `true` only after `set_mode` and configuration isolation succeed (RFC 0057 D-T2a/b) and, for brain
+  use, the confinement probe passes (RFC 0057 D-T2c), otherwise they report `false` / `"binary-missing"` /
+  `"needs-auth"` / `"version-too-low"` / `"mode-unsupported"` / `"isolation-unsupported"` / `"attestation-failed"`;
   when the brain is not ready, `octog run` fails immediately.
 - **T3 Dispatch and inbox**: `sys_session_send` creates a child Task and an independent worktree; the parent turn may end
   once the handle is returned; on completion the parent receives the structured result via `sys_read_inbox`; the
@@ -517,9 +525,12 @@ The following are intentionally out of scope and need a separate RFC before impl
 # Future possibilities
 
 - Exposing the same Application/Orchestrator interface over HTTP as `octog run`.
-- Integrating `opencode` / `cursor` / `hermes` / `agy` / `pi` through harness plugins once an upstream ACP bridge exists.
+- Integrating additional harnesses through harness plugins when there is a concrete need and an upstream ACP bridge exists.
 - A mapping for `sys_terminal_launch` and the `terminals` declaration.
 
 # Amendments
 
-None.
+## 2026-12-25
+
+- Narrowed the built-in worker roster and the `examples/polly` fixture to `claude_code` and `codex`. The five
+  conditional aliases and worker directories were removed.

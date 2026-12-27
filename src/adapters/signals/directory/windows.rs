@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use cap_primitives::ambient_authority;
@@ -18,12 +18,12 @@ use cap_primitives::fs::{
 };
 use sha2::{Digest, Sha256};
 
+use super::scan::{ReadOutcome, scan_candidates, with_poll_counters};
 use super::{DirectoryLimits, ScanCounters};
 use crate::contracts::signals::{
-    BlockingSignalSourcePort, ExternalSignal, SignalFileState, SignalSourceCounters,
-    SignalSourceError, SignalSourceId, SignalSourcePort, SourceCursor, SourcePoll,
+    BlockingSignalSourcePort, SignalSourceCounters, SignalSourceError, SignalSourceId,
+    SignalSourcePort, SourceCursor, SourcePoll,
 };
-use crate::kernel::signal_headline::sanitise_headline;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
@@ -66,7 +66,7 @@ impl DirectorySource {
         &self.inner.limits
     }
 
-    /// Counters of the most recent scan.
+    /// Counters of the last successful poll, preserved across cancellation and errors.
     pub fn counters(&self) -> ScanCounters {
         *self.inner.counters.lock().unwrap()
     }
@@ -267,25 +267,20 @@ struct FileIdentity {
     file_index: u64,
 }
 
-/// Result of opening and hashing one candidate.
-enum ReadOutcome {
-    /// The file was hashed within both budgets.
-    Hashed {
-        digest: [u8; 32],
-        bytes: u64,
-        mtime_millis: i64,
-    },
-    /// The file was skipped and counted; any bytes already read are still charged.
-    Skipped { bytes: u64 },
-    /// The remaining per-poll byte budget cannot hold this file; stop the scan here so the
-    /// next poll resumes after the last processed file instead of reading a partial file.
-    Budget,
-    /// The candidate could not be observed reliably; committing would falsely report absence.
-    Failed,
+impl AsRef<str> for Candidate {
+    fn as_ref(&self) -> &str {
+        &self.rel_path
+    }
 }
 
 impl DirectorySource {
     /// Blocking scan entry point; the caller owns the blocking task (RFC 0229 §4).
+    ///
+    /// Both platforms use `scan_candidates` for continuation. `with_poll_counters`
+    /// publishes counters only after the entire poll succeeds.
+    ///
+    /// A skipped file advances the checkpoint without adding a manifest entry. A full
+    /// scan considers it again. Inspect skip counters for files that repeatedly fail.
     pub fn scan(&self, cursor: Option<&SourceCursor>) -> Result<SourcePoll, SignalSourceError> {
         self.scan_with_cancellation(cursor, &|| false)
     }
@@ -295,127 +290,28 @@ impl DirectorySource {
         cursor: Option<&SourceCursor>,
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<SourcePoll, SignalSourceError> {
-        let resume_after = cursor.and_then(|cursor| cursor.resume_after.clone());
-        let mut counters = ScanCounters::default();
-        let mut candidates = Vec::new();
-        let mut directories = HashMap::new();
-        self.enumerate_with_cancellation(
-            &mut candidates,
-            &mut directories,
-            &mut counters,
-            is_cancelled,
-        )?;
-        // Byte order of the relative path, without locale, case folding or normalisation (A2).
-        candidates.sort_unstable_by(|left, right| left.rel_path.cmp(&right.rel_path));
-
-        let mut signals = Vec::new();
-        let mut files = Vec::new();
-        let mut manifest = Sha256::new();
-        let mut total_bytes = 0u64;
-        let mut budget_exhausted = false;
-        let mut last_processed: Option<String> = None;
-        let mut parents = ParentCache::default();
-
-        for candidate in &candidates {
-            if is_cancelled() {
-                return Err(SignalSourceError::Cancelled);
-            }
-            if resume_after
-                .as_deref()
-                .is_some_and(|point| candidate.rel_path.as_str() <= point)
-            {
-                continue;
-            }
-            if counters.files_read >= self.inner.limits.max_files_per_poll
-                || total_bytes >= self.inner.limits.max_total_bytes
-            {
-                budget_exhausted = true;
-                break;
-            }
-            let remaining = self.inner.limits.max_total_bytes - total_bytes;
-            let allowance = self.file_cap().min(remaining);
-            match self.read_candidate(
-                candidate,
-                &directories,
-                &mut parents,
-                &mut counters,
-                allowance,
-            ) {
-                ReadOutcome::Hashed {
-                    digest,
-                    bytes,
-                    mtime_millis,
-                } => {
-                    total_bytes += bytes;
-                    counters.files_read += 1;
-                    manifest.update((candidate.rel_path.len() as u64).to_be_bytes());
-                    manifest.update(candidate.rel_path.as_bytes());
-                    files.push(SignalFileState {
-                        rel_path: candidate.rel_path.clone(),
-                        mtime_millis,
-                        len: bytes as i64,
-                        digest,
-                    });
-                    if bytes > 0 {
-                        signals.push(ExternalSignal {
-                            source_id: self.inner.source_id.clone(),
-                            key: candidate.rel_path.clone(),
-                            content_digest: digest,
-                            headline: sanitise_headline(
-                                candidate.name.to_str().unwrap_or_default(),
-                            ),
-                            observed_at_millis: epoch_millis(),
-                        });
-                    }
-                    last_processed = Some(candidate.rel_path.clone());
-                }
-                ReadOutcome::Skipped { bytes } => {
-                    total_bytes += bytes;
-                    last_processed = Some(candidate.rel_path.clone());
-                }
-                ReadOutcome::Budget => {
-                    budget_exhausted = true;
-                    break;
-                }
-                ReadOutcome::Failed => {
-                    return Err(SignalSourceError::Transport {
-                        reason: "a directory entry could not be read reliably".to_string(),
-                    });
-                }
-            }
-        }
-        *self.inner.counters.lock().unwrap() = counters;
-
-        let manifest_digest = manifest.finalize();
-        let cursor = SourceCursor {
-            value: manifest_digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-            resume_after: if budget_exhausted {
-                last_processed
-            } else {
-                None
-            },
-            ..Default::default()
-        };
-        if signals.is_empty() && !budget_exhausted {
-            return Ok(SourcePoll::Unchanged { cursor, files });
-        }
-        Ok(SourcePoll::Changed {
-            cursor,
-            entries: signals,
-            budget_exhausted,
-            files,
+        with_poll_counters(&self.inner.counters, |counters| {
+            let mut candidates = Vec::new();
+            let mut directories = HashMap::new();
+            self.enumerate_with_cancellation(
+                &mut candidates,
+                &mut directories,
+                counters,
+                is_cancelled,
+            )?;
+            let mut parents = ParentCache::default();
+            scan_candidates(
+                &self.inner.source_id,
+                &self.inner.limits,
+                cursor,
+                counters,
+                &mut candidates,
+                is_cancelled,
+                |candidate, counters, allowance| {
+                    self.read_candidate(candidate, &directories, &mut parents, counters, allowance)
+                },
+            )
         })
-    }
-
-    /// Largest file that can ever be hashed in one poll.
-    fn file_cap(&self) -> u64 {
-        self.inner
-            .limits
-            .max_file_bytes
-            .min(self.inner.limits.max_total_bytes)
     }
 
     /// Walks the whole tree from the anchor with handle-relative, no-follow opens.
@@ -583,7 +479,7 @@ impl DirectorySource {
         counters: &mut ScanCounters,
         allowance: u64,
     ) -> ReadOutcome {
-        let file_cap = self.file_cap();
+        let file_cap = self.inner.limits.file_cap();
         if candidate.len > file_cap {
             counters.skipped_too_large += 1;
             return ReadOutcome::Skipped { bytes: 0 };
@@ -810,13 +706,6 @@ fn metadata_millis(metadata: &Metadata) -> i64 {
         Ok(elapsed) => elapsed.as_millis() as i64,
         Err(error) => -(error.duration().as_millis() as i64),
     }
-}
-
-fn epoch_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

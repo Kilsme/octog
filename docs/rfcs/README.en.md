@@ -98,14 +98,17 @@ the merged current baseline and notes "introduced by RFC NNNN" in the relevant s
 - [0000_example.en.md](0000_example.en.md): RFC template.
 - [0012-dual-engine.en.md](0012-dual-engine.en.md): Dual-engine adapters.
 - [0093-operation-review.en.md](0093-operation-review.en.md): Operations Ledger human review and fail-closed closure.
+- [0095-operation-review-and-reconciliation.en.md](0095-operation-review-and-reconciliation.en.md): Authenticated human review and read-only reconciliation of uncertain operations.
 - [0229-phase19-zero-cost-signal-ingestion.en.md](0229-phase19-zero-cost-signal-ingestion.en.md): Phase 19 zero-cost directory and feed signal-ingestion contract.
 - [246-phase20-notice-delivery-policy.en.md](246-phase20-notice-delivery-policy.en.md): Phase 20 quiet-by-default priority_score gating and crash-safe notice delivery contract.
 - [0268-phase21-controlled-evolution.en.md](0268-phase21-controlled-evolution.en.md): Phase 21 controlled Skill/Tool/Core capability evolution contract.
 - [0269-phase22-immutable-process-supervisor.en.md](0269-phase22-immutable-process-supervisor.en.md): Phase 22 immutable process supervisor and single bounded rollback contract.
 - [0291-root-package-layout.en.md](0291-root-package-layout.en.md): Repository layout — the product package at the root; `crates/` only holds product crates that need isolation.
 - [0293-product-rename-octog.en.md](0293-product-rename-octog.en.md): Product rename — one name, octog, for crates, binaries, environment variables, tokens and metrics; no alias for the old name.
+- [0057-acp-session-confinement-and-readiness.en.md](0057-acp-session-confinement-and-readiness.en.md): ACP session confinement — mandatory `set_mode` and configuration isolation gate readiness, three new readiness failure categories, brain confinement as octog Permission Enforcement Point denial verified by a real-bridge probe (amends RFC 0006 §1.4 / §2.6 / §2.8).
 - [0006-phase23-declarative-agent-orchestration.en.md](0006-phase23-declarative-agent-orchestration.en.md): Phase 23 proposal — agents declared by directory-level YAML, sub-agents as persisted child Tasks dispatched through the octog governance chain, accepted against `examples/polly` changed only on whitelisted keys.
 - [0015-phase24-evaluation-harness.en.md](0015-phase24-evaluation-harness.en.md): Phase 24 proposal — a dev-only evaluation harness with regression datasets, deterministic L0/L1 graders, immutable provenance-bound evidence reports, and fail-closed outcome semantics.
+- [0071-attempt-scoped-resource-locks.en.md](0071-attempt-scoped-resource-locks.en.md): Attempt-scoped resource-lock ownership, renewal, release, monitoring and migration contract.
 
 Phase 9–17 phase boundaries no longer keep standalone RFCs: those boundaries are fully
 captured by the Phase deliverables in spec §16 and by the source code, so the thin boundary

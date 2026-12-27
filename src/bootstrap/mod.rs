@@ -27,7 +27,7 @@ pub use config::{
     ENV_LLM_TASK_MODEL, ENV_LLM_TASK_PROVIDER, ENV_SERVICE_BIND, ENV_SERVICE_SHUTDOWN_TIMEOUT_MS,
     ENV_SIGNAL_SOURCES_FILE, EvolutionCoreSettings, EvolutionSettings, EvolutionToolSettings,
     LlmSettings, ServiceConfig, SignalSourceSettings, default_data_dir, default_data_dir_from,
-    engine_config_from_values, evolution_from_toml, llm_engine_from_values,
-    service_config_from_values, signal_sources_from_toml,
+    engine_config_from_values, evolution_from_yaml, llm_engine_from_values,
+    service_config_from_values, signal_sources_from_yaml,
 };
 pub use data_dir_lease::{DataDirLease, LEASE_FILE_NAME, LeaseError};

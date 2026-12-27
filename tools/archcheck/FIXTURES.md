@@ -19,6 +19,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Phase 21 scope cases `v55`–`v56` recorded on | 2026-12-19 (Controlled Evolution phase, RFC 0268, spec §15.2/§16) |
 | Phase 22 scope cases `v57`–`v60` recorded on | 2026-12-20 (Immutable Process Supervisor, RFC 0269 §11; output of the real `octog-archcheck` binary) |
 | Phase 23 scope cases `v70`–`v71` recorded on | 2026-12-23 (Declarative Agents, RFC 0006 §1.3 / spec §15.2: `yaml_serde =0.10.7` is the only Phase 23 dependency; output of the real `octog-archcheck` binary) |
+| Supervisor R1 cases `v72`–`v73` recorded on | 2026-12-24 (RFC 0269 §4b YAML amendment: `yaml_serde` joins the Supervisor's R1 allow-list; output of the real `octog-archcheck` binary) |
 | `v30_phase_undefined` re-recorded on | 2026-12-23 (the allowed-phase list in its message now ends with `23`; same rule, same exit code; previously re-recorded 2026-12-20 for `22`) |
 | Root-package cases `v58`, `v61`–`v62` recorded on | 2026-12-20 (the product package moved to the repository root, RFC 0291; output of the real `octog-archcheck` binary) |
 | Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
@@ -133,6 +134,8 @@ tests/fixtures/<case>/
 | `v69_adapter_scope_stops_at_mod_rs` | spec | An actual `src/adapters/tests/` directory after the `mod.rs` entry fails when absent from spec §3.1 |
 | `v70_phase23_allowlist` | spec | Root manifest declares `phase = 23` and `octog-core` depends on `yaml_serde = "=0.10.7"` on top of the Phase 19–22 cumulative set: passes, and the summary names Phase 23 |
 | `v71_phase23_yaml_serde_before_phase23_denied` | spec | Root manifest declares `phase = 22` and `octog-core` depends on `yaml_serde`: rejected as outside the Phase 22 allowlist, which pins that the dependency is authorised only from Phase 23 (RFC 0006 §3.2: `phase`, `PHASE_SCOPES` and fixtures land in the same PR) |
+| `v72_supervisor_yaml_serde_allowed` | spec | `phase = 23` with `crates/octog-supervisor` declaring the full R1 set plus `yaml_serde = "=0.10.7"`, the unified configuration parser: passes, which pins that the R1 allow-list gained exactly this crate (RFC 0269 §4b YAML amendment) |
+| `v73_supervisor_unlisted_dep_denied` | spec | The same Supervisor manifest additionally declares `toml = "0.8"`: denied under rule R1 (RFC 0269 §11), which pins that the allow-list stayed closed around the added parser |
 
 ## Deltas from the oracle
 
@@ -283,6 +286,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Drop the Phase 22 row, so `phase = 22` becomes an undefined phase | `v57_phase22_allowlist` (exit 0 → 1) and `v30_phase_undefined` (the allowed-phase list loses `22`) |
 | Drop the Phase 23 row, or add `yaml_serde` to the Phase 22 row instead | `v70_phase23_allowlist` (exit 0 → 1) and `v30_phase_undefined` (the allowed-phase list loses `23`); in the second case `v71_phase23_yaml_serde_before_phase23_denied` drops its `yaml_serde` finding (exit stays 1 on `tracing-subscriber`, stderr differs) |
 | Let the Supervisor declare a crate outside the R1 allow-list, or judge its manifest by the phase row instead | `v57_phase22_allowlist` stays green while `v58`–`v60` double their findings (stderr differs); the R1 unit test `supervisor_dependency_outside_r1_is_denied` fails |
+| Drop `yaml_serde` from the R1 allow-list | `v72_supervisor_yaml_serde_allowed` (exit 0 → 1, one R1 finding) |
+| Widen the R1 allow-list beyond `yaml_serde` | `v73_supervisor_unlisted_dep_denied` (exit 1 → 0) |
 | Remove `octog-core` from the R2 list (or stop resolving `package =` renames) | `v58_supervisor_depends_on_core_denied` (exit 1 → 0, or the finding changes to the R1 wording) |
 | Stop reporting the reverse edge from another product crate | `v59_core_depends_on_supervisor_denied` (exit 1 → 0) |
 | Remove `sqlx`, `rmcp` or `axum` from the R4 list | `v60_supervisor_storage_dep_denied` (one finding becomes R1 wording, or the count drops) |

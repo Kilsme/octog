@@ -44,6 +44,7 @@ fn snapshot() -> RuntimeSnapshot {
         resources: vec![ResourceLeaseStatus {
             key: "resource:path".to_string(),
             owner_task_id: "task".to_string(),
+            owner_attempt_id: "attempt".to_string(),
             expires_at_millis: 10,
         }],
         recent_error: Some(RuntimeRecentError {

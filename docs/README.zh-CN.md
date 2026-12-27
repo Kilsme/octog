@@ -18,6 +18,7 @@ docs/
 ├── DATA_LAYOUT.md   # 数据目录、SQLite 表组与 Supervisor 锚点（英文版）
 ├── DEPLOYMENT.md    # 部署、验证与回滚（英文版）
 ├── EVALUATION.md    # dev-only 评估 harness 与证据报告（英文版）
+├── RECOVERY_BOUNDARIES.md # 故障检测、恢复、进程监督与重新调度边界（英文版）
 ├── *.zh-CN.md       # 上述运维文档的中文版
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
@@ -49,10 +50,11 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/octog/oc
 **Developer path**
 
 1. [项目规格](PROJECT_SPEC.md) —— 目标、架构、状态机、锁、审批、账本、恢复语义、阶段计划。**改代码前必读，也是唯一需求事实源。**
-2. [仓库协作规则](../AGENTS.md) —— 依赖方向、阶段门禁、验收命令、提交与评审要求。
-3. [当前 HTTP API](API.zh-CN.md) —— 已装配契约；新增入口必须同步源码与文档边界。
-4. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
-5. [评估 harness](EVALUATION.zh-CN.md) —— 如何新增回归 case、grader 如何判定、如何读报告。
+2. [故障检测、恢复、进程监督与重新调度](RECOVERY_BOUNDARIES.zh-CN.md) —— Watchdog、启动对账、Supervisor 与 Orchestrator 如何划分失败处理职责。
+3. [仓库协作规则](../AGENTS.md) —— 依赖方向、阶段门禁、验收命令、提交与评审要求。
+4. [当前 HTTP API](API.zh-CN.md) —— 已装配契约；新增入口必须同步源码与文档边界。
+5. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+6. [评估 harness](EVALUATION.zh-CN.md) —— 如何新增回归 case、grader 如何判定、如何读报告。
 
 各阶段的验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中，
 本目录不再保留阶段报告文件。

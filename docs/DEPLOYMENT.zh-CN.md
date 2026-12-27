@@ -57,17 +57,24 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 | Prometheus 指标 | `GET /metrics`（与 `/api/status` 同一快照；无 authenticator） | 是（Phase 7 库级导出） | 是 | 是 | 本地进程 `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | Phase 20 Inbox | `GET /api/inbox`、`POST /api/inbox/{intent_id}/close`、`POST /api/inbox/{intent_id}/ignore` | 是 | 是 | 是 | 本地进程 / 真实通知通道 `NOT_RUN` |
+| 操作核验 | `POST /api/operations/{operation_id}/review` | 是 | 是 | 是（默认 401） | 外部认证 `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
 | trusted-host 审计 | `GET /api/trusted-host/retention-orchestration/audit` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
 | trusted-host Schema | `GET /api/schema/trusted-host/retention-orchestration` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | 真实认证 / 授权提供方 | — | 否 | 否 | 否 | `NOT_RUN` |
 | TLS 终止、反向代理、公网暴露 | — | 否 | 否 | 否 | `NOT_RUN` |
-| Docker Sandbox | — | 是（RFC 0268） | 是 | 否（仅装配：`[evolution]` 已配置时 Composition 为 `ToolValidator` 装配，经 `Composition::evolution_tool()` 访问；无 HTTP 入口、无调用方） | 真实 Docker 集成 `NOT_RUN` |
-| 受控能力进化 Skill / Core | — | 是（RFC 0268） | 是 | 否（仅装配：`[evolution]` 已配置时 Composition 为 `SkillPipeline` 与 `CorePipeline` 装配，经 `Composition::evolution_skill()` / `evolution_core()` 访问，计数器经 `Composition::evolution_metrics()`；无 HTTP 入口、无调用方。Core 的源码检出取自编译本二进制的 workspace：启用 `[evolution]` 时，运行环境必须能访问构建时 workspace 上存在 `.git` 目录、且 Git 自身识别为仓库根（`git rev-parse` 的 toplevel 与 `.git` 一致）的主检出；链接工作树与空 `.git` 目录被拒绝，仅移动二进制不会导致启动失败；预检不通过时返回不含绝对路径的配置错误；该预检在打开账本与启动对账之前执行，配置错误不会清理任何审批；可配置的源码检出键需要修订 RFC 0268。Core 的 cargo 门禁以服务账号自身的权限运行，不是受限身份；[evolution.core] allowed_paths 只约束提交内容；Windows 上门禁正常退出后残留的孙进程无法检测（RFC 0268 未决问题）。以 `NeedsHumanCheck` 结束的请求以及含 `target/` 之外被忽略文件的 Worktree 永不由保留期清理，须由运维检查后手动 `git worktree remove`） | 真实 cargo 门禁 `NOT_RUN`（测试使用假 `GateRunner`；`core_real_cargo_gates_pass_on_the_repository` 默认 `#[ignore]`）；真实 Docker 同上 `NOT_RUN` |
+| Docker Sandbox | — | 是（RFC 0268） | 是 | 否（仅装配：`evolution` 已配置时 Composition 为 `ToolValidator` 装配，经 `Composition::evolution_tool()` 访问；无 HTTP 入口、无调用方） | 真实 Docker 集成 `NOT_RUN` |
+| 受控能力进化 Skill / Core | — | 是（RFC 0268） | 是 | 否（仅装配：`evolution` 已配置时 Composition 为 `SkillPipeline` 与 `CorePipeline` 装配，经 `Composition::evolution_skill()` / `evolution_core()` 访问，计数器经 `Composition::evolution_metrics()`；无 HTTP 入口、无调用方。Core 的源码检出取自编译本二进制的 workspace：启用 `evolution` 时，运行环境必须能访问构建时 workspace 上存在 `.git` 目录、且 Git 自身识别为仓库根（`git rev-parse` 的 toplevel 与 `.git` 一致）的主检出；链接工作树与空 `.git` 目录被拒绝，仅移动二进制不会导致启动失败；预检不通过时返回不含绝对路径的配置错误；该预检在打开账本与启动对账之前执行，配置错误不会清理任何审批；可配置的源码检出键需要修订 RFC 0268。Core 的 cargo 门禁以服务账号自身的权限运行，不是受限身份；`evolution.core` allowed_paths 只约束提交内容；Windows 上门禁正常退出后残留的孙进程无法检测（RFC 0268 未决问题）。以 `NeedsHumanCheck` 结束的请求以及含 `target/` 之外被忽略文件的 Worktree 永不由保留期清理，须由运维检查后手动 `git worktree remove`） | 真实 cargo 门禁 `NOT_RUN`（测试使用假 `GateRunner`；`core_real_cargo_gates_pass_on_the_repository` 默认 `#[ignore]`）；真实 Docker 同上 `NOT_RUN` |
 
 需要如实说明的边界：
 
-- **trusted-host 路由 fail-closed**：主服务没有认证器，装配时授权状态固定为 `Unauthorized`。
+- **操作核验**要求通过 `build_persistent_with_review_host` 注入可信宿主策略。上线前验证默认拒绝。
+  独立二进制不提供登录、会话或 CSRF 保护。回退时撤销策略即可停止新的 HTTP 核验，保留已提交的审计记录。
+- **自动核验**默认停用。可信宿主须通过 `ToolGovernance::with_verifier` 注册只读核验器，并通过
+  `with_verifier_binding` 绑定精确工具名。仅有本地幂等键不允许外查。运行 `ServiceLifecycle::serve`
+  启动这一轮核验。每轮最多 32 笔、最多 4 个并发，每笔限时 2 秒，整轮限时 10 秒。移除绑定即可阻止
+  后续启动时外查，单独撤销 HTTP 授权不会移除绑定。当前只验证了脚本核验器。
+- **保留编排路由默认拒绝**，主服务没有认证器，装配时授权状态固定为 `Unauthorized`。
   这些路由可达（不是 404），但每个受保护请求都返回统一的 `401 {"error":"unauthorized"}`，并且在
   解析请求体、查询参数或访问仓库之前拒绝。要让宿主真正使用这些路由，必须先交付一个把认证结果映射为
   `TrustedHostAuthorizationExtractor::Authorized` 的装配，那是后续任务，不是现状。
@@ -98,7 +105,7 @@ Invoke-RestMethod http://127.0.0.1:8080/readyz
 不再是纯文本 `ok`——只按文本 `ok` 判断的旧探针需要迁移。`commit` 来自编译期 `OCTOG_COMMIT`，
 未提供或不是 40 位小写十六进制时为 `unknown`；`boot_id` 每次启动随机生成（Supervisor 通过
 `OCTOG_BOOT_ID` 指定时采用该值），用于区分「本次启动的进程」与「同端口上的旧进程」。
-`/readyz` 不变，额外验证存储可用。返回 503 时不要转发流量。
+`/readyz` 通过最多读取一条任务来检查存储可用性。返回 503 时不要转发流量。
 
 启动失败时的退出码是 Supervisor 的契约（RFC 0269 §4a），脚本应按退出码而不是 stderr 判断：
 
@@ -146,36 +153,41 @@ $env:OCTOG_SERVICE_BIND = "127.0.0.1:8080"           # 必须等于 supervisor.c
 .\target\release\octog-supervisor.exe run --config .\supervisor.conf
 ```
 
-`supervisor.conf` 是严格的 `key = value` 表（RFC 0269 §4b），未知键、缺失必填键、类型不符都在
-spawn 之前以退出码 2 结束，诊断只含键名。注释只能是**整行** `#` / `;`：行内注释会成为值的一部分。
+`supervisor.conf` 是一份严格 YAML 文档（RFC 0269 §4b），未知键、缺失必填键、重复键、类型不符都在
+spawn 之前以退出码 2 结束，诊断只含键名或段落名。支持 YAML `#` 注释，不提供 TOML 兼容层。
+Windows 路径与命令行请用单引号：双引号 YAML 字符串会解释反斜杠转义。
 
-```ini
-[supervisor]
-# 受管根；不得是文件系统根或 home 目录
-managed_root = "D:\octog"
-# 受管 Git 检出，必须正好是仓库根
-checkout = "D:\octog\src"
-# 程序 + 参数，按空白切分（路径不得含空格）；指向带 OCTOG_COMMIT 构建的二进制
-child_command = "D:\octog\target-<C 前 12 位>\release\octog.exe"
-# 必须等于转发给子进程的 OCTOG_SERVICE_BIND（若转发）；不等则退出码 2
-bind = "127.0.0.1:8080"
-# 默认值；在受管检出内以 OCTOG_COMMIT=<anchor.commit> 运行一次
-rebuild_command = "cargo build --locked --release --target-dir D:\octog\target-<C 前 12 位> -p octog"
-rebuild_timeout_millis = 1800000
-# 默认 = RFC §4b 全表（含 OCTOG_DATA_DIR、OCTOG_SERVICE_BIND、OCTOG_BOOT_ID、PATH 等）。
-# 只有在 Supervisor 环境里设置了这些变量时才列出它们：选择器与它命名的 key 变量必须成对转发，
-# 模型提供方设置（OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL）同样只有列出来才会到达子进程——
-# 漏掉它们子进程不会注册任何模型引擎。
-child_env = "OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL"
-[supervisor.probe]
-deadline_millis = 60000
-interval_millis = 500
-request_timeout_millis = 2000
+```yaml
+supervisor:
+  # 受管根；不得是文件系统根或 home 目录
+  managed_root: 'D:\octog'
+  # 受管 Git 检出，必须正好是仓库根
+  checkout: 'D:\octog\src'
+  # 程序 + 参数，按空白切分（路径不得含空格）；指向带 OCTOG_COMMIT 构建的二进制
+  child_command: 'D:\octog\target-<C 前 12 位>\release\octog.exe'
+  # 必须等于转发给子进程的 OCTOG_SERVICE_BIND（若转发）；不等则退出码 2
+  bind: '127.0.0.1:8080'
+  # 默认值；在受管检出内以 OCTOG_COMMIT=<anchor.commit> 运行一次
+  rebuild_command: 'cargo build --locked --release --target-dir D:\octog\target-<C 前 12 位> -p octog'
+  rebuild_timeout_millis: 1800000
+  # 默认 = RFC §4b 全表（含 OCTOG_DATA_DIR、OCTOG_SERVICE_BIND、OCTOG_BOOT_ID、PATH 等）。
+  # 只有在 Supervisor 环境里设置了这些变量时才列出它们：选择器与它命名的 key 变量必须成对转发，
+  # 模型提供方设置（OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL）同样只有列出来才会到达子进程——
+  # 漏掉它们子进程不会注册任何模型引擎。
+  child_env: 'OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL'
+  probe:
+    deadline_millis: 60000
+    interval_millis: 500
+    request_timeout_millis: 2000
 ```
 
 - 子进程以 `env_clear()` 启动，只收到 `child_env` 列出的变量（值取自 Supervisor 自己的环境）与
   `OCTOG_BOOT_ID`；被 `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` 命名的变量必须显式列入
   `child_env`。`OCTOG_SUPERVISOR_*` 永不转发。Windows 默认表额外含 `SystemRoot`（Winsock 需要，见 RFC 修订）。
+- 在 Windows 上，请为 Supervisor 保留 `SystemRoot`。它启动的 `taskkill /T /F` 只从 Supervisor
+  继承 `PATH` 和 `SystemRoot`，与 `child_env` 的配置无关。缺少 `SystemRoot` 时，辅助进程可能无法
+  加载系统模块，导致子进程继续运行。若无法确认进程已终止，回退会在 reset 之前停止，
+  原因为 `ChildNotStopped`（退出码 21）。
 - 启动预检：检出必须位于受管根之下且 `git rev-parse --show-toplevel` 等于检出，否则退出码 2；
   `bind` 不等于转发给子进程的 `OCTOG_SERVICE_BIND` 时同样退出码 2（RFC 0269 §4b）。
   `run` 进行中**不支持并发编辑受管检出**。
@@ -283,6 +295,21 @@ D-01…D-11 用脚本化的假子进程与临时 Git 仓库覆盖（`cargo test 
    cargo test --locked --workspace
    cargo run --locked --quiet -p octog-archcheck
    ```
+
+## 大型任务数据库升级
+
+首次启动并应用迁移 `0022` 时，SQLite 在 `tasks` 上建立两个由迁移管理的索引
+`idx_tasks_status_time` 和 `idx_tasks_running_creation`。手动建立的同名索引会导致升级失败，
+升级前请在数据库副本上检查是否重名。第一个索引优先按更新时间排序，因此还需要第二个索引
+按创建时间查找运行中的任务。
+
+迁移 `0021` 用于资源锁归属。[octog/octog#55](https://github.com/octog/octog/pull/55) 的早期
+测试版本曾用该编号建立监控索引。这些版本创建的数据库会因迁移校验和不一致而无法启动。
+临时测试可使用新的数据目录。如需保留原有数据，请恢复测试升级前的备份。保留迁移历史和校验机制。
+
+建索引期间迁移持有写事务，其他写入可能等待或收到 `SQLITE_BUSY`，服务就绪也可能变慢。
+升级前备份数据目录，为索引和临时文件留出空间，并用规模相近的副本测量升级耗时。
+升级期间暂停其他写入，把测得的时间计入启动探测预算。等 `/readyz` 成功后再恢复流量。
 
 ## 回滚
 

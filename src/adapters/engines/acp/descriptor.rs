@@ -15,11 +15,9 @@ use crate::contracts::harness::{
 use super::config::resolve_executable;
 use super::preset::{AcpPreset, CLAUDE_CODE, CODEX};
 
-/// Why an alias did not resolve (RFC 0006 §1.4: the five conditional harnesses).
+/// Why a harness name did not resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnresolvedReason {
-    /// The alias is on the RFC list but has no upstream ACP bridge yet; a plugin may supply it.
-    NoUpstreamBridge,
     /// The name is not one of the compatibility aliases nor a known descriptor id.
     UnknownName,
 }
@@ -28,7 +26,6 @@ impl UnresolvedReason {
     /// Stable, path-free reason text.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::NoUpstreamBridge => "no upstream ACP bridge; a harness plugin may supply it",
             Self::UnknownName => "not a known harness id or alias",
         }
     }
@@ -43,30 +40,10 @@ pub enum Resolution {
     Unresolved(UnresolvedReason),
 }
 
-/// The eight compatibility aliases of RFC 0006 §1.4.
-pub const ALIASES: &[&str] = &[
-    "claude-native",
-    "codex-native",
-    "claude-sdk",
-    "opencode-native",
-    "cursor-native",
-    "hermes-native",
-    "antigravity-native",
-    "pi",
-];
+/// The readiness keys of RFC 0006 §1.4 (the brain's `claude-sdk` is not among them).
+pub const READINESS_KEYS: &[&str] = &["claude-native", "codex-native"];
 
-/// The seven readiness keys of RFC 0006 §1.4 (the brain's `claude-sdk` is not among them).
-pub const READINESS_KEYS: &[&str] = &[
-    "claude-native",
-    "codex-native",
-    "opencode-native",
-    "cursor-native",
-    "hermes-native",
-    "antigravity-native",
-    "pi",
-];
-
-/// Aliases that map to a built-in harness; the remaining ones are conditional.
+/// Aliases that map to a built-in harness.
 const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("claude-native", "acp:claude-code"),
     ("claude-sdk", "acp:claude-code"),
@@ -106,9 +83,6 @@ pub fn resolve(name: &str, plugins: &[HarnessDescriptor]) -> Resolution {
     }
     if let Some(found) = all().find(|descriptor| names_of(descriptor).contains(&name)) {
         return Resolution::Resolved(found.clone());
-    }
-    if ALIASES.contains(&name) {
-        return Resolution::Unresolved(UnresolvedReason::NoUpstreamBridge);
     }
     Resolution::Unresolved(UnresolvedReason::UnknownName)
 }
@@ -185,9 +159,9 @@ mod tests {
         }
     }
 
-    /// B-05: the five conditional names are recognised but unresolved without a plugin.
+    /// The five removed workers are not built-in compatibility aliases.
     #[test]
-    fn conditional_aliases_are_unresolved_with_a_reason() {
+    fn removed_workers_are_unknown_builtin_aliases() {
         for alias in [
             "opencode-native",
             "cursor-native",
@@ -197,13 +171,13 @@ mod tests {
         ] {
             assert_eq!(
                 resolve(alias, &[]),
-                Resolution::Unresolved(UnresolvedReason::NoUpstreamBridge),
+                Resolution::Unresolved(UnresolvedReason::UnknownName),
                 "{alias}"
             );
         }
     }
 
-    /// An unknown name is a different failure from a known-but-conditional one.
+    /// A name outside the two-worker roster is unknown.
     #[test]
     fn unknown_names_are_unresolved_as_unknown() {
         assert_eq!(
@@ -239,12 +213,11 @@ mod tests {
         }
     }
 
-    /// RFC 0006 §1.4: the seven readiness keys exclude the brain's `claude-sdk`.
+    /// RFC 0006 §1.4: readiness covers the two worker harnesses and excludes `claude-sdk`.
     #[test]
-    fn readiness_keys_are_the_seven_worker_names() {
-        assert_eq!(READINESS_KEYS.len(), 7);
+    fn readiness_keys_are_the_two_worker_names() {
+        assert_eq!(READINESS_KEYS, ["claude-native", "codex-native"]);
         assert!(!READINESS_KEYS.contains(&"claude-sdk"));
-        assert_eq!(ALIASES.len(), 8);
     }
 
     /// Capabilities are declared per engine, not assumed common (RFC 0006 §1.4).
@@ -264,11 +237,11 @@ mod tests {
         assert!(claude.capabilities.mcp_injection && codex.capabilities.mcp_injection);
     }
 
-    /// B-07: seven keys, none installed -> every row `binary-missing` with a reason name.
+    /// B-07: two keys, none installed -> every row `binary-missing` with a reason name.
     #[test]
-    fn readiness_with_nothing_installed_reports_seven_binary_missing_rows() {
+    fn readiness_with_nothing_installed_reports_two_binary_missing_rows() {
         let rows = readiness_with(&[], |_| false);
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 2);
         for row in &rows {
             assert!(READINESS_KEYS.contains(&row.key.as_str()));
             match row.status {
@@ -277,8 +250,6 @@ mod tests {
             }
             assert_eq!(row.status.as_str(), "binary-missing");
         }
-        // claude-native / codex-native resolve to a descriptor even when the binary is absent;
-        // the five conditional keys have no descriptor without a plugin.
         assert_eq!(
             rows.iter()
                 .find(|r| r.key == "claude-native")
@@ -287,8 +258,11 @@ mod tests {
             Some("acp:claude-code".to_string())
         );
         assert_eq!(
-            rows.iter().find(|r| r.key == "pi").unwrap().harness_id,
-            None
+            rows.iter()
+                .find(|r| r.key == "codex-native")
+                .unwrap()
+                .harness_id,
+            Some("acp:codex".to_string())
         );
     }
 
@@ -305,66 +279,14 @@ mod tests {
         );
     }
 
-    /// Review P2 (round 3): readiness uses the real resolver, so a plugin whose launcher is an
-    /// explicit path that does not exist is `binary-missing`, and one that exists is `ready`.
+    /// A plugin alias outside the two-worker roster does not add a readiness row.
     #[test]
-    fn readiness_does_not_trust_an_explicit_launcher_path() {
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let present = dir.path().join("present-agent");
-        std::fs::write(&present, b"#!/bin/sh\nexit 0\n").expect("write launcher");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod 755");
-        }
-        let missing = dir.path().join("missing-agent");
-        let descriptor = |command: String| HarnessDescriptor {
-            id: "acp:pi".to_string(),
-            aliases: vec!["pi".to_string()],
-            transport: HarnessTransport::AcpStdio,
-            command,
-            args: Vec::new(),
-            env_allowlist: Vec::new(),
-            capabilities: HarnessCapabilities {
-                system_prompt: None,
-                mcp_injection: false,
-            },
-            vendor: None,
-        };
-        let status = |plugins: &[HarnessDescriptor]| {
-            readiness(plugins)
-                .into_iter()
-                .find(|row| row.key == "pi")
-                .expect("pi row")
-                .status
-        };
-        assert_eq!(
-            status(&[descriptor(missing.display().to_string())]),
-            ReadinessStatus::NotReady(ReadinessReason::BinaryMissing)
-        );
-        assert_eq!(
-            status(&[descriptor(present.display().to_string())]),
-            ReadinessStatus::Ready
-        );
-    }
-
-    /// Review P2 (round 4): readiness follows the resolver, so a launcher that exists but has no
-    /// execute bit is `binary-missing`, and becomes `ready` once the bit is set.
-    #[cfg(unix)]
-    #[test]
-    fn readiness_rejects_a_launcher_without_execute_permission() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::TempDir::new().expect("tempdir");
-        let launcher = dir.path().join("agent");
-        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write launcher");
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o644))
-            .expect("chmod 644");
+    fn readiness_ignores_plugins_outside_the_worker_roster() {
         let plugin = HarnessDescriptor {
             id: "acp:pi".to_string(),
             aliases: vec!["pi".to_string()],
             transport: HarnessTransport::AcpStdio,
-            command: launcher.display().to_string(),
+            command: "present-agent".to_string(),
             args: Vec::new(),
             env_allowlist: Vec::new(),
             capabilities: HarnessCapabilities {
@@ -373,19 +295,10 @@ mod tests {
             },
             vendor: None,
         };
-        let status = |plugins: &[HarnessDescriptor]| {
-            readiness(plugins)
-                .into_iter()
-                .find(|row| row.key == "pi")
-                .expect("pi row")
-                .status
-        };
+        let rows = readiness_with(&[plugin], |_| true);
         assert_eq!(
-            status(std::slice::from_ref(&plugin)),
-            ReadinessStatus::NotReady(ReadinessReason::BinaryMissing)
+            rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+            ["claude-native", "codex-native"]
         );
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod 755");
-        assert_eq!(status(&[plugin]), ReadinessStatus::Ready);
     }
 }

@@ -203,7 +203,7 @@ timeout_millis = 120000
 
 [evolution.core]
 stable_commit = "<40-hex>"      # 启动时校验格式；不校验存在性（由请求绑定）
-allowed_paths = ["crates/octog-core/src/runtime/"]
+allowed_paths = ["src/runtime/"]
 gate_timeout_millis = 1800000
 worktree_retention_millis = 604800000   # 终态后 Worktree 的保留时长（默认 7 天）
 ```

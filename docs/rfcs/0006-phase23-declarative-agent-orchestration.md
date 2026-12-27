@@ -67,7 +67,7 @@ polly 把「编排」写在 prompt 与 skills 里：跨厂商复核、永不 mer
 - Web UI、Kanban、上游 `extensions`、跨 harness memory、云端 sandbox、原生 TUI 接管。
 - 上游 `tools` 的 `function` 类型（`tools/python/` 本地代码）。
 - 为没有上游 ACP bridge 的 harness 手写适配协议。
-- 7 个 harness 的全量安装担保；P0 只要求两个 worker 就绪。
+- 额外 harness 的安装担保；只支持 `claude_code` 与 `codex` 两个 worker。
 - 合并（merge）：octog 是唯一放行权威，但 orchestrator 不暴露 merge 工具，人负责 merge。
 
 # 1. Decision
@@ -143,15 +143,15 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 - `HarnessDescriptor`：稳定 harness id + 别名、传输（仅 `acp-stdio`）、`command` / `args`、环境变量白名单、
   能力（是否支持 system prompt 及其模式、MCP 注入）、就绪探测。
 - 内置 harness：ACP preset（`acp:claude-code`、`acp:codex`）与 LLM provider engine（`llm:*`）。
-- 兼容别名（polly 的 7 个 worker 名必须可解析）：`claude-sdk`、`claude-native`、`codex-native`、`opencode-native`、
-  `cursor-native`、`hermes-native`、`antigravity-native`、`pi`。
-- 首版映射：`claude-native` → `acp:claude-code`；`codex-native` → `acp:codex`；`claude-sdk`（brain）→ `acp:claude-code`
-  （Gate 0 已验证）；其余 5 个为**条件项**，只有上游存在可用 ACP bridge 时才经 harness plugin 接入，否则 out of scope。
-- 就绪报告：`sys_session_get_info.configured_harnesses` 返回 7 个约定键
-  （`claude-native`、`codex-native`、`opencode-native`、`cursor-native`、`hermes-native`、`antigravity-native`、`pi`）。
+- 兼容别名（polly 的 2 个 worker 名和 brain 必须可解析）：`claude-sdk`、`claude-native`、`codex-native`。
+- 映射：`claude-native` → `acp:claude-code`；`codex-native` → `acp:codex`；`claude-sdk`（brain）→ `acp:claude-code`
+  （Gate 0 已验证）。
+- 就绪报告：`sys_session_get_info.configured_harnesses` 返回 2 个约定 worker 键
+  （`claude-native`、`codex-native`）。
   布尔值只是兼容表层；octog 侧返回结构化状态与机器可读原因，`false` 必须能映射到具体失败类别
-  （`"binary-missing"` / `"needs-auth"` / `"version-too-low"`）。就绪探测失败只使对应 harness 不可选，
-  不使 `AgentSpec` 静态校验失败。brain 自身的 harness 不在这 7 个键里；brain 不就绪时 `octog run` 直接失败。
+  （`"binary-missing"` / `"needs-auth"` / `"version-too-low"`，RFC 0057 扩展 `"mode-unsupported"` /
+  `"isolation-unsupported"` / `"attestation-failed"`）。就绪探测失败只使对应 harness 不可选，
+  不使 `AgentSpec` 静态校验失败。brain 自身的 harness 不在这 2 个键里；brain 不就绪时 `octog run` 直接失败。
 - 单个坏 plugin 被隔离拒绝（记录 load error、跳过），不影响其他 harness。
 - 引擎能力按引擎声明：`systemPrompt` 的 `override`（claude）与 `append`（codex）分别进能力声明，不假定公共模式。
 
@@ -271,7 +271,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
    - **octog 是唯一放行/合入权威**：桥内 `auto` 模式不会转发 `session/request_permission`，不产生有效票据。
      启动时禁止 `auto` / `yolo` / `bypassPermissions` / `agent` / `agent-full-access`；claude 桥显式 `set_mode(default)`，
      codex 桥显式 `set_mode(read-only | workspace-write)`。两桥默认模式均自动放行，必须显式 `set_mode`；
-     若某桥无法关闭内部自动审批，禁止该桥进入无人值守自动合入路径并在启动期告警。brain 额外禁用写类工具与裸 shell。
+     若某桥无法关闭内部自动审批，禁止该桥进入无人值守自动合入路径并在启动期告警。brain 额外禁用写类工具与裸 shell：
+     按 RFC 0057，这实现为 octog 权限执行点对 brain 会话的拒绝，并以真实桥探针验证，因为 ACP 没有移除工具的请求。
    - **配置隔离**：`env_clear` 不覆盖用户级配置文件与 hooks。claude 桥必须设置
      `_meta.claudeCode.options.settingSources: []` 并禁用 hooks；codex 桥必须使用独立 `CODEX_HOME` 与最小 config
      （权限模式只能经 ACP `set_mode` 设置，不能靠 config）。隔离后 `base_url` 与凭据均须由 octog 显式白名单注入。
@@ -285,8 +286,9 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 ## 2.7 `examples/polly` 验收 diff 白名单
 
-文件级：`examples/polly/config.yaml`、`agents/{agy,claude_code,codex,cursor,hermes,opencode,pi}/config.yaml`、
-`skills/{investigate,fanout,cross-review}/SKILL.md` 除下列键外按上游原样读取。
+文件级：`examples/polly/config.yaml`、`agents/{claude_code,codex}/config.yaml`、
+`skills/{investigate,fanout,cross-review}/SKILL.md`。本 octog 示例只支持 `claude_code` 与 `codex`：
+移除上游其余五个 worker 目录，并把根 prompt 与 skills 调整为双 worker 名册；下列键的改动同样必须保留。
 
 | 键（精确路径） | octog 处理 |
 | --- | --- |
@@ -303,10 +305,13 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 ## 2.8 验收测试（T1–T8）
 
-- **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7 的键内；
-  `octog agents validate examples/polly` 通过（8 个 YAML + 3 个 `SKILL.md`）。
-- **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 7 个约定键，已装 claude-code/codex 为 `true`，
-  其余报 `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"`；brain 不就绪时 `octog run` 直接失败。
+- **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7 的键与
+  已记录的双 worker 名册调整内；`octog agents validate examples/polly` 通过（3 个 YAML + 3 个 `SKILL.md`）。
+- **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 2 个约定 worker 键
+  （`claude-native`、`codex-native`），已装 claude-code/codex 只有在
+  `set_mode` 与配置隔离成功（RFC 0057 D-T2a/b）后、且作为 brain 使用时约束探针通过（RFC 0057 D-T2c）后为 `true`；
+  否则报 `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"` / `"mode-unsupported"` /
+  `"isolation-unsupported"` / `"attestation-failed"`；brain 不就绪时 `octog run` 直接失败。
 - **T3 派发与收件箱**：`sys_session_send` 创建子 Task 与独立 worktree；返回句柄后父 turn 可结束；完成后父经
   `sys_read_inbox` 收到结构化结果；`review` / `explore` 只读约束生效。
 - **T4 并发治理与配额**：同一父 Task 下两个子 Task，一个进 ASK 不冻结兄弟、不吊销兄弟 token；`spawn_bounds`
@@ -431,9 +436,11 @@ Gate 0 在仓库外以真实两桥执行（`claude-agent-acp@0.117.1`、`codex-a
 # Future possibilities
 
 - 经 HTTP 暴露与 `octog run` 相同的 Application/Orchestrator 接口。
-- 在上游存在可用 ACP bridge 时，把 `opencode` / `cursor` / `hermes` / `agy` / `pi` 经 harness plugin 接入。
+- 在确有需要且有可用上游 ACP bridge 时，经 harness plugin 接入额外 harness。
 - `sys_terminal_launch` 与 `terminals` 声明的映射。
 
 # Amendments
 
-暂无。
+## 2026-12-25
+
+- 将内置 worker 名册与 `examples/polly` 样例收窄为 `claude_code` 与 `codex`，移除五个条件别名及对应 worker 目录。

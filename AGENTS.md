@@ -73,13 +73,16 @@ Phase goals and deliverables follow spec §16, and the dependency allowlist is d
   Implementation-time amendments to RFC 0269: on Windows, default `child_env` includes `SystemRoot` (needed for Winsock initialization); §7 step 1 —
   if the child process tree is not confirmed terminated (`ChildNotStopped`, exit code 21), reset must not execute. Acceptance is based on the #222 closing comment;
   `web-ai-review`, E-01 real end-to-end, and Windows real process-tree termination are NOT_RUN — see that comment for details.
+  The 2026-12-24 YAML amendment also makes Supervisor `--config` strict YAML, adds `yaml_serde` to R1,
+  and records `v72_supervisor_yaml_serde_allowed` / `v73_supervisor_unlisted_dep_denied`; no TOML compatibility layer exists.
 - The current dependency gate scope is Phase 23: root `Cargo.toml` `phase = 23`, the Phase 23 row of `PHASE_SCOPES`
   (Phase 22 cumulative set plus the only Phase 23 dependency, `yaml_serde =0.10.7`, RFC 0006 §1.3 / spec §15.2; fixtures `v70_phase23_allowlist` / `v71_phase23_yaml_serde_before_phase23_denied`), the Windows-only constraints in `PHASE_TARGET_SCOPES`,
   Supervisor isolation rules (RFC 0269 §11 R1–R4, matched by crate name: `crates/octog-supervisor` may depend only on
-  tokio / tokio-util / serde / serde_json / thiserror / anyhow / tracing / reqwest / getrandom (plus tempfile for dev), and must not depend on octog / sqlx / rmcp / agent-client-protocol / axum; no other product crate may
+  tokio / tokio-util / serde / serde_json / yaml_serde / thiserror / anyhow / tracing / reqwest / getrandom (plus tempfile for dev), and must not depend on octog / sqlx / rmcp / agent-client-protocol / axum; no other product crate may
   depend on `octog-supervisor`; `package =` renames are judged by the real package name), and fixtures `v57_phase22_allowlist` /
   `v58_supervisor_depends_on_core_denied` / `v59_core_depends_on_supervisor_denied` /
-  `v60_supervisor_storage_dep_denied` are delivered with P22-B (#278). Earlier Phase 21 scope: root `Cargo.toml` `phase = 21`, known boundary
+  `v60_supervisor_storage_dep_denied` are delivered with P22-B (#278); the YAML amendment adds
+  `v72_supervisor_yaml_serde_allowed` / `v73_supervisor_unlisted_dep_denied`. Earlier Phase 21 scope: root `Cargo.toml` `phase = 21`, known boundary
   of the Phase 21 row in `PHASE_SCOPES`: rules match `package.name` and dependency keys and do not resolve `[workspace.dependencies]` aliases or `path` crates;
   renaming the Supervisor crate itself is outside coverage (RFC 0269 §11).
   (Cumulative list identical to Phase 19 — Phase 21 adds no dependencies; the Phase 19 row adds, on top of Phase 18, the only Windows-only allowed dependency per RFC 0229 A3, `cap-primitives`),
@@ -146,6 +149,17 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo run --locked --quiet -p octog-archcheck
+```
+
+The standalone binary check below and all-target Clippy are both required. Run both from the
+workspace root with the pinned Rust toolchain, the committed lockfile and no extra feature flags.
+CI runs this check first in the `clippy` matrix job and a failure fails that job. It type-checks
+the selected binary with workspace resolution on the runner's host target. This catches missing
+production features masked by dev-dependencies. It does not link the binary, isolate features
+from the workspace or cover other targets. Branch protection is configured separately on GitHub.
+
+```
+cargo check --locked -p octog --bin octog
 ```
 
 Test-isolation check (spec §3.3 TI-1 / TI-2 rules, run by the CI `test-isolation` job):

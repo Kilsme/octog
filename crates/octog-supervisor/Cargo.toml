@@ -13,12 +13,15 @@ autotests = false
 
 # RFC 0269 §11 R1: the Supervisor's dependencies are exactly this allowlist. It must never depend
 # on octog, sqlx, rmcp, agent-client-protocol or axum; `tools/archcheck` enforces both
-# directions (R2–R4) by crate name.
+# directions (R2–R4) by crate name. `yaml_serde` is the unified configuration parser (the same
+# exact pin the root package uses), added by the RFC 0269 §4b YAML amendment.
 [dependencies]
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The unified configuration parser, at the same exact pin as the root package (spec §15.2).
+yaml_serde = "=0.10.7"
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

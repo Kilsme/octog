@@ -114,7 +114,8 @@ yaml_serde = "=0.10.7"
 
 [target.'cfg(unix)'.dependencies]
 # `fs` (RFC 0229 §6, Unix only): handle-relative `openat` + `O_NOFOLLOW` for directory sources.
-rustix = { workspace = true, features = ["fs"] }
+# Directory iteration, std paths and I/O errors require std even without test dependencies.
+rustix = { workspace = true, features = ["fs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 # RFC 0229 A3: safe handle-relative opens, reparse-point rejection and file identity.

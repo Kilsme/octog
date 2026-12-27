@@ -20,11 +20,11 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
 
 三个固定边界：
 
-- **身份事实**由 octog-core 提供：每次进程启动生成 128 位随机 boot identity，`/healthz`
+- **身份事实**由 octog 提供：每次进程启动生成 128 位随机 boot identity，`/healthz`
   返回 `{status, version, commit, boot_id}`，`commit` 来自构建期环境变量 `OCTOG_COMMIT`。
 - **决策**是纯函数：探活预算、退出分类、回退资格、单次计数与诊断脱敏都在 `decision.rs`
   里可表驱动测试；进程、Git 与 HTTP 留在 Adapter。
-- **隔离**由 archcheck 强制：Supervisor 不依赖 octog-core、storage、引擎、MCP 或模型 SDK，
+- **隔离**由 archcheck 强制：Supervisor 不依赖 octog、storage、引擎、MCP 或模型 SDK，
   没有任何产品 crate 依赖 Supervisor，Core 永远不能修改 Supervisor 路径。
 
 本 RFC 不引入新依赖，不改根 `Cargo.toml` 的依赖集合。实现拆为 P22-B（crate 骨架、隔离
@@ -36,18 +36,21 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
 的策略、稳定锚点或回退记录；§16 Phase 22 与 §17.22 固定了交付物与最低测试矩阵。本文把这些
 条目固定为可实现、可测试的契约。
 
-当前代码事实（`main@2b4be09`）：
+本 RFC 撰写时的代码事实（`main@2b4be09`，Phase 21 已验收）。其中被 P22-B 改变的条目已标注；
+它们保留下来的目的是作为下文三个风险的“改动前”状态。
 
-- `crates/octog-core/src/adapters/http/health_api.rs`：`/healthz` 返回纯文本 `ok`，
+- `src/adapters/http/health_api.rs`：`/healthz` 返回纯文本 `ok`，
   `/readyz` 返回 `{ready: true|false}`。两者都不能证明端口后面是哪一个进程、哪一个提交。
-- `crates/octog-core/src/main.rs`：启动时写一行 `octog starting (Phase 7 service lifecycle)`
+- `src/main.rs`：启动时写一行 `octog starting (Phase 7 service lifecycle)`
   日志，携带 `version` 与 `bind`，没有进程身份。
-- `crates/octog-core/src/contracts/evolution_core.rs`：`FORBIDDEN_CORE_PATHS` 已把
+- `src/contracts/evolution_core.rs`：`FORBIDDEN_CORE_PATHS` 已把
   `crates/octog-supervisor` 与 archcheck 语料 `v57_` / `v58_` / `v59_` / `v6` 保留为
   永久禁止修改的路径。
-- `crates/octog-core/src/runtime/watchdog.rs`：`TaskWatchdog` 只按超时把 Task 迁到 `Failed`。
-- octog-core 没有专用的数据目录租约退出码，也没有 `build.rs`；任何启动错误都以退出码 1 结束。
+- `src/runtime/watchdog.rs`：`TaskWatchdog` 只按超时把 Task 迁到 `Failed`。
+- octog 没有专用的数据目录租约退出码，也没有 `build.rs`；任何启动错误都以退出码 1 结束。
+  （P22-B 已改变：退出码 2/3/4 见 §4a；`build.rs` 声明 `cargo:rerun-if-env-changed=OCTOG_COMMIT` 见 §1。）
 - 根 `Cargo.toml` 的 `phase = 21`；`tools/archcheck` 的 `PHASE_SCOPES` 实现到 Phase 21。
+  （此后已上调，以根 `Cargo.toml` 的 `phase` 为准。）
 
 没有这份契约时的三个开放风险：
 
@@ -87,13 +90,13 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
 
 ## 1. Boot identity 与健康响应
 
-- **Boot identity**：octog-core 每次进程启动用 `getrandom` 生成 128 位随机数，以 32 个小写
+- **Boot identity**：octog 每次进程启动用 `getrandom` 生成 128 位随机数，以 32 个小写
   十六进制字符表示，进程生命周期内不变，称为 `BOOT_ID`。它不持久化、不写日志以外的任何存储。
 - **构建提交**：`commit` 来自编译期环境变量 `OCTOG_COMMIT`（`option_env!`），缺失时为
   字面量 `unknown`；值存在但不是 40 位小写十六进制（短 SHA、带后缀的 `git describe`
   输出、带空白）同样视为 `unknown`（P22-B 实现校验）。Supervisor 把 `unknown` 视为
   **不可证明**：不写锚点、不判健康、不回退（见 §6 的 E0）。
-  - 实现约束（P22-B）：`option_env!` 不会因环境变量变化触发重编译，octog-core 必须增加
+  - 实现约束（P22-B）：`option_env!` 不会因环境变量变化触发重编译，octog 必须增加
     `build.rs` 并声明 `cargo:rerun-if-env-changed=OCTOG_COMMIT`，否则回退后重建的二进制
     可能仍嵌入旧提交。
 - **`/healthz`**：`200` + JSON `{"status":"ok","version":"<VERSION>","commit":"<40-hex|unknown>","boot_id":"<32-hex>"}`。
@@ -103,7 +106,7 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
 - **启动日志**：`main.rs` 现有的 `octog starting` 行新增 `boot_id` 字段；日志里仍不含凭据或
   Prompt。
 - **传给子进程**：Supervisor 通过**唯一一个**白名单环境变量 `OCTOG_BOOT_ID` 把它期望的
-  boot identity 传给子进程。octog-core 的规则：若启动时 `OCTOG_BOOT_ID` 存在且是 32 位
+  boot identity 传给子进程。octog 的规则：若启动时 `OCTOG_BOOT_ID` 存在且是 32 位
   十六进制，则以它为 `BOOT_ID`（不再生成）；否则生成。这样 Supervisor 知道"本次启动应该
   报告哪个 id"，而旧进程报告的是它自己的 id。
   - 子进程环境仍然 `env_clear()` + 显式白名单（AGENTS.md 不变量 8）；Supervisor 只额外放行
@@ -113,9 +116,9 @@ Phase 22 新增独立产品 crate `crates/octog-supervisor`（库 + 二进制 `o
 
 | 参数 | 键 | 默认 | 含义 |
 |---|---|---|---|
-| 截止时间 | `[supervisor.probe] deadline_millis` | 60000 | 从 spawn 起到放弃的总预算 |
-| 间隔 | `[supervisor.probe] interval_millis` | 500 | 两次探活之间的等待 |
-| 单请求超时 | `[supervisor.probe] request_timeout_millis` | 2000 | 每次 HTTP 请求的上限 |
+| 截止时间 | `probe.deadline_millis` | 60000 | 从 spawn 起到放弃的总预算 |
+| 间隔 | `probe.interval_millis` | 500 | 两次探活之间的等待 |
+| 单请求超时 | `probe.request_timeout_millis` | 2000 | 每次 HTTP 请求的上限 |
 
 探活地址是 `http://<bind host:port>/healthz`，`bind` 来自 Supervisor 自己的配置，必须与
 子进程配置的 `service.bind` 一致（Supervisor 校验两者相等，不等 → `ConfigError`）。
@@ -172,9 +175,9 @@ Supervisor 的身份校验变成对任意地址的请求。
 这与 §16 "无法证明安全时停止"一致，是对 #222 v2 的**收紧**而非偏离（#222 v2 未把超时列入
 可回退分类）。
 
-### 4a. 子进程退出码契约（P22-B 在 octog-core 实现）
+### 4a. 子进程退出码契约（P22-B 在 octog 实现）
 
-当前 octog-core 对所有启动错误返回 1，Supervisor 无法区分租约冲突与其他失败。本 RFC 固定：
+当前 octog 对所有启动错误返回 1，Supervisor 无法区分租约冲突与其他失败。本 RFC 固定：
 
 | 退出码 | 含义 |
 |---|---|
@@ -186,26 +189,48 @@ Supervisor 的身份校验变成对任意地址的请求。
 
 Supervisor 以退出码为唯一依据分类子进程的退出，不解析 stderr（spawn 前的端口预检是
 `PortOccupied` 的第二个、与退出码无关的触发源）。租约的**获取机制**不在本 RFC 范围内；
-它由 P22-B 与 octog-core 的启动预检一起交付。
+它由 P22-B 与 octog 的启动预检一起交付。
 
-### 4b. `[supervisor]` 配置
+### 4b. `supervisor` 配置
 
-配置是严格表（与 `[[evolution]]` 同一策略）：未知键、缺失必填键或类型不符 → Supervisor
-启动即 `ConfigError`，不 spawn 子进程。
+配置是一份严格 YAML 文档（与操作者配置文件同一格式、同一策略）：未知键、缺失必填键或类型
+不符 → Supervisor 启动即 `ConfigError`，不 spawn 子进程。
+
+> **实施期修订（2026-12-24，YAML 统一）**：本节原为手写的 `key = value` 文本解析器。octog 的
+> 配置文件统一为 YAML 后，Supervisor 的 `--config` 也改为严格 YAML：`supervisor:` 映射下的
+> 键是标量，`probe:` 子映射的键读作 `probe.<key>`。§11 R1 白名单相应增加 `yaml_serde`
+> （与根包同一精确版本 `=0.10.7`），语料 `v72_supervisor_yaml_serde_allowed` /
+> `v73_supervisor_unlisted_dep_denied` 钉住白名单只增加了这一个 crate。解析器是纯文本工作，
+> 位于 `src/domain/config.rs`（`contracts/` 不引用外部 crate）。诊断语义不变：只出现键名或
+> 段落名，永不出现配置值；YAML 解析器自身的消息不外露（它可能回显文档内容）。Non-goals 的
+> “不引入新依赖”由此修订为“不引入除 `yaml_serde` 之外的新依赖”。不提供 TOML 兼容层。
 
 | 键 | 必填 | 默认 | 含义 |
 |---|---|---|---|
 | `managed_root` | 是 | — | 受管根目录；E5 要求检出位于其下。不得是文件系统根目录或当前用户的 home 目录，且必须包含 `checkout`，否则 `ConfigError` |
 | `checkout` | 是 | — | 受管检出路径（octog 的 Git 工作区），reset 与重建只在这里执行 |
 | `child_command` | 是 | — | 启动 octog 服务的命令行（程序 + 参数） |
-| `child_env` | 否 | 见下 | 传给子进程的环境变量名**白名单**（只有名字，没有值）；默认值就是 octog-core 实际读取的变量集合，子进程经 `env_clear()` 后靠它完成配置 |
+| `child_env` | 否 | 见下 | 传给子进程的环境变量名**白名单**（只有名字，没有值）；默认值就是 octog 实际读取的变量集合，子进程经 `env_clear()` 后靠它完成配置 |
 | `bind` | 是 | — | 健康探活地址的基址，如 `127.0.0.1:8080`；必须等于子进程配置的 `service.bind` |
-| `rebuild_command` | 否 | `cargo build --locked --release -p octog-core` | 回退后在受管检出内执行的重建命令 |
+| `rebuild_command` | 否 | `cargo build --locked --release -p octog` | 回退后在受管检出内执行的重建命令 |
 | `rebuild_timeout_millis` | 否 | `1800000` | 重建超时 |
-| `[supervisor.probe] deadline_millis` / `interval_millis` / `request_timeout_millis` | 否 | `60000` / `500` / `2000` | §2 的探活预算 |
+| `probe.deadline_millis` / `interval_millis` / `request_timeout_millis` | 否 | `60000` / `500` / `2000` | §2 的探活预算 |
 
-`child_env` 的默认白名单就是 octog-core `Config::from_env()`
-（`crates/octog-core/src/bootstrap/config.rs`）实际读取的变量集合，逐一列出：
+```yaml
+supervisor:
+  managed_root: 'D:\octog'
+  checkout: 'D:\octog\src'
+  child_command: 'D:\octog\target\release\octog.exe'
+  bind: '127.0.0.1:8080'
+  rebuild_timeout_millis: 1800000
+  probe:
+    deadline_millis: 60000
+```
+
+Windows 路径请用单引号：双引号字符串会解释反斜杠转义。
+
+`child_env` 的默认白名单就是 octog `Config::from_env()`
+（`src/bootstrap/config.rs`）实际读取的变量集合，逐一列出：
 
 | 来源 | 变量名 |
 ---|---|
@@ -215,9 +240,9 @@ Supervisor 以退出码为唯一依据分类子进程的退出，不解析 stder
 | `ENV_LLM_TASK_*` | `OCTOG_LLM_TASK_BASE_URL`、`OCTOG_LLM_TASK_MODEL`、`OCTOG_LLM_TASK_API_KEY_ENV`、`OCTOG_LLM_TASK_PROVIDER` |
 | `ENV_SERVICE_*` | `OCTOG_SERVICE_BIND`、`OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS` |
 | `ENV_SIGNAL_SOURCES_FILE` | `OCTOG_SIGNAL_SOURCES_FILE` |
-| Supervisor | `OCTOG_BOOT_ID`、`PATH`；Unix 另加 `HOME`（octog-core 的 `default_data_dir` 在 `OCTOG_DATA_DIR` 未设置时回退到 `HOME`）；Windows 另加 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`TMP`（AGENTS.md 不变量 8）与 `SystemRoot`（Winsock 初始化需要，缺少时子进程无法绑定监听地址） |
+| Supervisor | `OCTOG_BOOT_ID`、`PATH`；Unix 另加 `HOME`（octog 的 `default_data_dir` 在 `OCTOG_DATA_DIR` 未设置时回退到 `HOME`）；Windows 另加 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`TMP`（AGENTS.md 不变量 8）与 `SystemRoot`（Winsock 初始化需要，缺少时子进程无法绑定监听地址） |
 
-- **API key 变量**：octog-core 不直接读固定的 key 变量，而是读 `OCTOG_LLM_API_KEY_ENV` /
+- **API key 变量**：octog 不直接读固定的 key 变量，而是读 `OCTOG_LLM_API_KEY_ENV` /
   `OCTOG_LLM_TASK_API_KEY_ENV` 的值（一个变量**名**，如 `OPENAI_API_KEY`）再去读那个变量。
   Supervisor 在启动子进程前解析这两个名字，把被命名的变量**按名字**加入转发集合；被命名
   的变量名与其值都不进入诊断与日志（§9）。被命名的变量不在显式列表中时，`ConfigError`。
@@ -225,8 +250,8 @@ Supervisor 以退出码为唯一依据分类子进程的退出，不解析 stder
   转发，配置文件里**不写值**）；相对默认集合只能**删减**或追加被 `OCTOG_LLM_*API_KEY_ENV`
   命名的变量；以 `OCTOG_SUPERVISOR_` 开头的名字是 Supervisor 内部名字，**拒绝列表**，
   出现即 `ConfigError`。没有"`OCTOG_*` 前缀即可放行"的规则。
-- **列表与源码同步**：Supervisor 不能依赖 octog-core，所以这份列表在 Supervisor 里是一份
-  副本。P22-B 在 octog-core 增加一个测试：枚举 `bootstrap/config.rs` 的全部 `ENV_*` 常量
+- **列表与源码同步**：Supervisor 不能依赖 octog，所以这份列表在 Supervisor 里是一份
+  副本。P22-B 在 octog 增加一个测试：枚举 `bootstrap/config.rs` 的全部 `ENV_*` 常量
   与本表的变量名集合比较，新增常量而未更新 RFC 列表时失败；P22-C 在 Supervisor 侧用同一
   集合断言默认 `child_env` 等于它（测试 id `C-14 default_child_env_equals_config_env_constants`）。
   两份测试钉住同一个字面列表，任何一侧变化都会被另一侧的评审看到。
@@ -289,7 +314,7 @@ E2 与 E3 共同保证回退只跨一个提交：当前运行的是稳定提交�
    受管检出**，运维不得在 `run` 进行中修改它。**绝不**执行 `git clean`，**绝不**对受管
    检出以外的任何仓库执行 Git 写操作。
 3. 恰好一次重建：在受管检出内以环境 `OCTOG_COMMIT=<anchor.commit>` 运行构建命令
-   （`[supervisor] rebuild_command`，默认 `cargo build --locked --release -p octog-core`），
+   （`supervisor.rebuild_command`，默认 `cargo build --locked --release -p octog`），
    有超时（`rebuild_timeout_millis`，默认 1800000）。失败 → `Stop`。重建进程同样
    `env_clear()`，只放行与子进程相同的平台白名单（Windows `USERPROFILE` / `APPDATA` /
    `LOCALAPPDATA` / `TEMP` / `TMP`、`SystemRoot`；Unix `HOME`）加 `PATH`、`CARGO_HOME`、
@@ -345,15 +370,15 @@ E4 已保证工作区洁净（含未跟踪文件为空），因此正常情况�
 | 进程管理 | 启动/终止一个子进程树 | 无 |
 | 替代部署平台 | **否** | 否 |
 
-Supervisor 不依赖 octog-core，因此它在类型层面就无法接触 Task/Operation 事实。TaskWatchdog
+Supervisor 不依赖 octog，因此它在类型层面就无法接触 Task/Operation 事实。TaskWatchdog
 继续只处理 Task 超时迁移；两者没有共享状态。
 
 ## 11. archcheck 隔离规则（P22-B 实现）
 
 | 规则 | 检查内容 | 语料（放行 / 拒绝） |
 |---|---|---|
-| R1 依赖白名单 | `crates/octog-supervisor` 的 `[dependencies]` 只能是：`tokio`、`tokio-util`、`serde`、`serde_json`、`thiserror`、`anyhow`、`tracing`、`reqwest`、`getrandom`（`std` 不计） | `v57_phase22_allowlist`（exit 0） |
-| R2 禁止业务依赖 | `crates/octog-supervisor` 不得依赖 `octog-core`、`sqlx`、`rmcp`、`agent-client-protocol`、`axum`、任何引擎/模型 SDK | `v58_supervisor_depends_on_core_denied`（exit 1） |
+| R1 依赖白名单 | `crates/octog-supervisor` 的 `[dependencies]` 只能是：`tokio`、`tokio-util`、`serde`、`serde_json`、`yaml_serde`、`thiserror`、`anyhow`、`tracing`、`reqwest`、`getrandom`（`std` 不计） | `v57_phase22_allowlist`（exit 0）、`v72_supervisor_yaml_serde_allowed`（exit 0） |
+| R2 禁止业务依赖 | `crates/octog-supervisor` 不得依赖 `octog`、`sqlx`、`rmcp`、`agent-client-protocol`、`axum`、任何引擎/模型 SDK | `v58_supervisor_depends_on_core_denied`（exit 1） |
 | R3 禁止反向依赖 | 除 `crates/octog-supervisor` 自身外，任何 `crates/` 产品 crate 不得依赖 `octog-supervisor` | `v59_core_depends_on_supervisor_denied`（exit 1） |
 | R4 存储与 SDK | `crates/octog-supervisor` 不得依赖存储驱动或协议 SDK（与 R2 的 storage/SDK 子集对应） | `v60_supervisor_storage_dep_denied`（exit 1） |
 | R5 相位 | 根 `Cargo.toml` 的 `phase = 22`；`PHASE_SCOPES` 新增 Phase 22 行，**累计清单与 Phase 21 完全相同** | `v55_phase21_allowlist` 继续钉住 Phase 21 行不被删除 |
@@ -376,6 +401,7 @@ crates/octog-supervisor/
   src/main.rs              # 二进制 octog-supervisor：参数解析、装配、退出码
   src/lib.rs               # pub mod contracts; pub mod domain; pub mod adapters;
   src/domain/decision.rs   # 纯决策核心：探活预算、分类、资格 E0–E6、计数、脱敏
+  src/domain/config.rs     # 配置文档解析（严格 YAML，§4b 实施期修订）
   src/adapters/process.rs  # spawn / env_clear / 进程树回收
   src/adapters/probe.rs    # reqwest 客户端，redirect::Policy::none()
   src/adapters/git.rs      # rev-parse / status / reset --hard，只以受管检出为工作目录
@@ -392,7 +418,7 @@ crates/octog-supervisor/
 | §17.22 条目 | RFC 章节 | 测试 id | 负控语料 |
 |---|---|---|---|
 | 旧进程返回 200 但 boot identity 不匹配时不得判健康 | §1、§2、§4、§6 | `C-01 classify_rejects_200_with_foreign_boot_id`、`C-02 classify_rejects_200_with_commit_mismatch`（三例：期望提交为 `unknown`、观测提交为 `unknown`、短 SHA → `unknown`；并断言 E0 `CommitUnknown` 不回退）、`D-01 old_process_answering_after_spawn_is_boot_mismatch_not_healthy` | — |
-| 端口占用、租约冲突与配置错误不得触发回退 | §4、§4a、§4b、§8 | `C-03 port_occupied_lease_conflict_config_error_never_rollback`（含退出码 4；同时断言 `SpawnFailure`、`Exited(_)`、`RedirectRejected`、`UnhealthyTimeout`、`Cancelled`）、`C-13 config_rejects_unknown_key_and_unsafe_managed_root`（含 `OCTOG_SUPERVISOR_*` 拒绝列表与被命名 key 变量不在列表）、`C-14 default_child_env_equals_config_env_constants`（octog-core 侧的对应测试由 P22-B 添加）、`D-02 occupied_port_stops_without_reset`（spawn 前预检发现外来 `boot_id`）、`D-03 child_exit_code_4_is_port_occupied_without_reset`、`D-09 rebuild_env_forwards_toolchain_but_never_llm_keys` | — |
+| 端口占用、租约冲突与配置错误不得触发回退 | §4、§4a、§4b、§8 | `C-03 port_occupied_lease_conflict_config_error_never_rollback`（含退出码 4；同时断言 `SpawnFailure`、`Exited(_)`、`RedirectRejected`、`UnhealthyTimeout`、`Cancelled`）、`C-13 config_rejects_unknown_key_and_unsafe_managed_root`（含 `OCTOG_SUPERVISOR_*` 拒绝列表与被命名 key 变量不在列表）、`C-14 default_child_env_equals_config_env_constants`（octog 侧的对应测试由 P22-B 添加）、`D-02 occupied_port_stops_without_reset`（spawn 前预检发现外来 `boot_id`）、`D-03 child_exit_code_4_is_port_occupied_without_reset`、`D-09 rebuild_env_forwards_toolchain_but_never_llm_keys` | — |
 | stable marker 缺失/非法、工作区非洁净、当前提交已等于 stable、第一父提交不匹配时拒绝回退 | §5、§6 | `C-04 rollback_refused_on_missing_or_malformed_anchor`、`C-05 rollback_refused_on_dirty_worktree`、`C-15 rollback_refused_on_ignored_files_other_than_target`、`C-06 rollback_refused_when_head_equals_stable`、`C-07 rollback_refused_on_first_parent_mismatch`、`C-08 rollback_refused_outside_managed_root`、`C-16 rollback_refused_when_repository_root_is_not_the_checkout`（每条同时断言：无 reset 调用、计数为 0）、`D-10 ignored_files_other_than_target_stop_without_reset`、`D-11 repository_root_outside_managed_root_is_refused_without_reset` | — |
 | 满足全部条件时最多回退一次；回退后仍不健康必须停止，不能形成循环 | §7、§8 | `C-09 second_rollback_is_never_decided`、`C-10 second_rebuild_or_restart_is_never_decided`、`D-04 eligible_run_resets_rebuilds_restarts_once_then_stops`（含 reset 前的洁净度复核）、`D-05 healthy_after_rollback_exits_zero`、`D-07 anchor_requires_valid_identity_but_no_expected_boot_id`、`E-01 real_checkout_end_to_end` | — |
 | Supervisor 取消、子进程退出、超时与诊断输出有界且不泄露敏感环境 | §2、§8、§9 | `C-11 diagnostics_carry_no_env_values_tokens_or_absolute_paths`（含 `ConfigError` 只有键名）、`C-12 probe_request_budget_is_bounded`、`D-06 cancel_kills_child_tree_within_bound`、`D-08 child_exit_before_deadline_is_classified_within_bound` | — |
@@ -402,8 +428,8 @@ crates/octog-supervisor/
 
 | 规则 | 放行语料 | 拒绝语料 |
 |---|---|---|
-| R1 依赖白名单 | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied`（白名单外的 `sqlx`） |
-| R2 禁止 `octog-core` | `v57_phase22_allowlist` | `v58_supervisor_depends_on_core_denied` |
+| R1 依赖白名单 | `v57_phase22_allowlist`、`v72_supervisor_yaml_serde_allowed` | `v60_supervisor_storage_dep_denied`（白名单外的 `sqlx`）、`v73_supervisor_unlisted_dep_denied`（白名单外的 `toml`） |
+| R2 禁止依赖业务包 `octog` | `v57_phase22_allowlist` | `v58_supervisor_depends_on_core_denied` |
 | R3 禁止反向依赖 | `v57_phase22_allowlist` | `v59_core_depends_on_supervisor_denied` |
 | R4 禁止存储/SDK | `v57_phase22_allowlist` | `v60_supervisor_storage_dep_denied` |
 | R5 Phase 22 行 = Phase 21 累计清单 | `v57_phase22_allowlist` | `v55_phase21_allowlist` / `v56_phase21_denied` 不变 |
@@ -418,7 +444,7 @@ crates/octog-supervisor/
 - 锚点必须由人显式写入；忘记写锚点的部署不会自动回退，只会在 `AnchorMissing` 处停止。
 - `run` 假定被 spawn 的二进制来自受管检出的 `HEAD`；检出前进而没有重建会落成一次回退，
   这是保守的预期结果（§2）。
-- 退出码 2/3/4 是 octog-core 新的对外契约，调用方若依赖"非 0 即失败"不受影响，但若有人把
+- 退出码 2/3/4 是 octog 新的对外契约，调用方若依赖"非 0 即失败"不受影响，但若有人把
   退出码 2/3/4 当作其他含义，需要迁移。
 
 # Rationale and alternatives
@@ -443,14 +469,14 @@ crates/octog-supervisor/
 
 # Security considerations
 
-- **环境隔离**：子进程 `env_clear()`，只转发 §4b 的默认 `child_env` 名单（octog-core 实际读取的
+- **环境隔离**：子进程 `env_clear()`，只转发 §4b 的默认 `child_env` 名单（octog 实际读取的
   变量、平台必需变量、`OCTOG_BOOT_ID`）；重建进程只加工具链变量与 `OCTOG_COMMIT`（§7）。
   Supervisor 自己的配置（含受管根、数据目录）不传给子进程，`OCTOG_SUPERVISOR_*` 永不转发。
 - **重定向**：`redirect::Policy::none()`；3xx 即拒绝，防止探活被引向任意地址。
 - **路径边界**：E5 对受管根与检出都做 `canonicalize` 后逐段比较；符号链接指向受管根之外 →
   `OutsideManagedRoot`。Git 写操作只以受管检出为工作目录。
 - **不可变监督**：Core 不能修改 `crates/octog-supervisor` 或 `v57_`～`v60` 语料；Supervisor 不依赖
-  octog-core，因此 Runtime 配置无法改写它的策略。
+  octog，因此 Runtime 配置无法改写它的策略。
 - **日志与诊断**：§9 的禁止列表；Git stderr、HTTP 响应体、环境变量值不进入诊断。
 - **锚点写入**：只在服务被证明健康后、由运维显式执行；写入用临时文件 + 原子 rename。
 
@@ -491,7 +517,7 @@ crates/octog-supervisor/
 - 2026-12-20：评审修订（PR #281）：退出码 4、`BootMismatch` 限定为 spawn 之后、`[supervisor]`
   配置表、`unknown` 提交的 E0、`anchor` 健康定义、`src/domain` / `src/adapters` 布局、reset 前
   洁净度复核、`ConfigError` 诊断与若干说明。
-- 2026-12-20：评审修订二（PR #281）：默认 `child_env` 改为 octog-core `ENV_*` 常量的精确
+- 2026-12-20：评审修订二（PR #281）：默认 `child_env` 改为 octog `ENV_*` 常量的精确
   集合、按名字转发被 `OCTOG_LLM_*API_KEY_ENV` 命名的 key 变量、`OCTOG_SUPERVISOR_*` 拒绝
   列表、列表与源码同步的两个测试；`anchor` 步骤 1 改用弱健康定义；重建进程环境；E0 只针对
   观测提交。
@@ -505,3 +531,5 @@ crates/octog-supervisor/
 - 2026-12-20：P22-D 评审修订（#284）：§7 第 1 步补原因码 `ChildNotStopped`：子进程树在有界时间内
   无法终止时 `Stop`（退出码 21），不得继续 reset。实现时同时修正：取消（Ctrl-C）在终止子进程之后、
   reset 之前再次检查，重建等待可取消并终止构建进程树，`UnhealthyAfterRollback` 一律退出码 23。
+- 2026-12-26（#75）：crate 与路径名统一为根包 `octog`（RFC 0291）；Motivation 中的“代码事实”列表
+  改为标注 `main@2b4be09` 当时的状态，并对 P22-B 已取代的两条就地标注。

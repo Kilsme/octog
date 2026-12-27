@@ -64,17 +64,27 @@ verified against real external systems.
 | Prometheus metrics | `GET /metrics` (same snapshot as `/api/status`; no authenticator) | Yes (Phase 7 library export) | Yes | Yes | Local process `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | Yes | Yes | Yes | Local process `NOT_RUN` |
 | Phase 20 Inbox | `GET /api/inbox`, `POST /api/inbox/{intent_id}/close`, `POST /api/inbox/{intent_id}/ignore` | Yes | Yes | Yes | Local process / real notification channel `NOT_RUN` |
+| Operation review | `POST /api/operations/{operation_id}/review` | Yes | Yes | Yes (default 401) | External authentication `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | Yes | Yes | Yes (fail-closed) | `NOT_RUN` |
 | trusted-host audit | `GET /api/trusted-host/retention-orchestration/audit` | Yes | Yes | Yes (fail-closed) | `NOT_RUN` |
 | trusted-host Schema | `GET /api/schema/trusted-host/retention-orchestration` | Yes | Yes | Yes | Local process `NOT_RUN` |
 | Real authentication / authorization provider | — | No | No | No | `NOT_RUN` |
 | TLS termination, reverse proxy, public exposure | — | No | No | No | `NOT_RUN` |
-| Docker Sandbox | — | Yes (RFC 0268) | Yes | No (wired only: when `[evolution]` is configured, the Composition assembles `ToolValidator`, accessed via `Composition::evolution_tool()`; no HTTP entry point, no caller) | Real Docker integration `NOT_RUN` |
-| Controlled evolution Skill / Core | — | Yes (RFC 0268) | Yes | No (wired only: when `[evolution]` is configured, the Composition assembles `SkillPipeline` and `CorePipeline`, accessed via `Composition::evolution_skill()` / `evolution_core()`, counters via `Composition::evolution_metrics()`; no HTTP entry point, no caller. Core's source checkout comes from the workspace that built this binary: when `[evolution]` is enabled, the runtime environment must be able to access a main checkout where the build-time workspace has a `.git` directory and Git itself recognizes it as the repository root (`git rev-parse` toplevel matches `.git`); linked worktrees and empty `.git` directories are rejected, and merely moving the binary does not cause startup failure; failed preflight returns a configuration error containing no absolute paths; preflight runs before opening the ledger and startup reconciliation, so configuration errors do not clean up any approvals; configurable source-checkout keys require an RFC 0268 revision. Core's cargo gate runs with the service account's own permissions, not a restricted identity; `[evolution.core] allowed_paths` constrains only committed content; on Windows, grandchild processes left behind after the gate exits normally cannot be detected (open question in RFC 0268). Requests ending in `NeedsHumanCheck` and Worktrees with ignored files outside `target/` are never removed by retention cleanup and must be inspected by operations and removed manually with `git worktree remove`) | Real cargo gate `NOT_RUN` (tests use a fake `GateRunner`; `core_real_cargo_gates_pass_on_the_repository` is `#[ignore]` by default); real Docker likewise `NOT_RUN` |
+| Docker Sandbox | — | Yes (RFC 0268) | Yes | No (wired only: when `evolution` is configured, the Composition assembles `ToolValidator`, accessed via `Composition::evolution_tool()`; no HTTP entry point, no caller) | Real Docker integration `NOT_RUN` |
+| Controlled evolution Skill / Core | — | Yes (RFC 0268) | Yes | No (wired only: when `evolution` is configured, the Composition assembles `SkillPipeline` and `CorePipeline`, accessed via `Composition::evolution_skill()` / `evolution_core()`, counters via `Composition::evolution_metrics()`; no HTTP entry point, no caller. Core's source checkout comes from the workspace that built this binary: when `evolution` is enabled, the runtime environment must be able to access a main checkout where the build-time workspace has a `.git` directory and Git itself recognizes it as the repository root (`git rev-parse` toplevel matches `.git`); linked worktrees and empty `.git` directories are rejected, and merely moving the binary does not cause startup failure; failed preflight returns a configuration error containing no absolute paths; preflight runs before opening the ledger and startup reconciliation, so configuration errors do not clean up any approvals; configurable source-checkout keys require an RFC 0268 revision. Core's cargo gate runs with the service account's own permissions, not a restricted identity; ``evolution.core` allowed_paths` constrains only committed content; on Windows, grandchild processes left behind after the gate exits normally cannot be detected (open question in RFC 0268). Requests ending in `NeedsHumanCheck` and Worktrees with ignored files outside `target/` are never removed by retention cleanup and must be inspected by operations and removed manually with `git worktree remove`) | Real cargo gate `NOT_RUN` (tests use a fake `GateRunner`; `core_real_cargo_gates_pass_on_the_repository` is `#[ignore]` by default); real Docker likewise `NOT_RUN` |
 
 Boundaries that must be stated accurately:
 
-- **trusted-host routes fail closed**: the main service has no authenticator, and authorization is
+- **Operation review** requires a trusted host policy injected through `build_persistent_with_review_host`.
+  Verify default denial before rollout. The binary provides no login, session or CSRF protection.
+  Withdraw the policy to stop new HTTP reviews. Preserve committed audit records.
+- **Automatic review** is disabled by default. A trusted host must register a read-only reader
+  with `ToolGovernance::with_verifier` and bind an exact tool name using `with_verifier_binding`.
+  A local idempotency key alone never permits a lookup. Use `ServiceLifecycle::serve` to run
+  the startup pass. It checks at most 32 operations with up to 4 concurrent lookups, 2 seconds
+  per lookup and 10 seconds total. Remove bindings to disable future passes. Removing the HTTP
+  policy alone has no effect on these bindings. Only scripted readers have been tested.
+- **Retention routes fail closed**: the main service has no authenticator, and authorization is
   fixed at `Unauthorized` when wired. These routes are reachable (not 404), but every protected
   request returns a uniform `401 {"error":"unauthorized"}` and is rejected before parsing bodies,
   query parameters, or accessing repositories. Before hosts can actually use these routes, an
@@ -117,7 +127,7 @@ plain-text `ok` — old probes that only check for literal `ok` must migrate. `c
 compile-time `OCTOG_COMMIT` and is `unknown` when absent or not 40 lowercase hexadecimal characters;
 `boot_id` is randomly generated on each startup (or uses the value when the Supervisor specifies
 `OCTOG_BOOT_ID`) to distinguish "the process from this boot" from "an old process on the same
-port". `/readyz` is unchanged and additionally verifies storage availability. Do not forward
+port". `/readyz` checks storage availability with a bounded task query. Do not forward
 traffic when it returns 503.
 
 Startup failure exit codes are part of the Supervisor contract (RFC 0269 §4a); scripts should decide
@@ -176,32 +186,34 @@ $env:OCTOG_SERVICE_BIND = "127.0.0.1:8080"           # must equal bind in superv
 .\target\release\octog-supervisor.exe run --config .\supervisor.conf
 ```
 
-`supervisor.conf` is a strict `key = value` table (RFC 0269 §4b); unknown keys, missing required
-keys, and type mismatches all end with exit code 2 before spawning, and diagnostics contain only key
-names. Comments can only be **whole-line** `#` / `;`: inline comments become part of the value.
+`supervisor.conf` is one strict YAML document (RFC 0269 §4b); unknown keys, missing required keys,
+duplicate keys, and type mismatches all end with exit code 2 before spawning, and diagnostics contain
+only key or section names. YAML `#` comments are supported. No TOML compatibility layer exists.
+Use single quotes for Windows paths and command lines: double-quoted YAML strings interpret
+backslash escapes.
 
-```ini
-[supervisor]
-# Managed root; must not be a filesystem root or the home directory
-managed_root = "D:\octog"
-# Managed Git checkout; must be exactly the repository root
-checkout = "D:\octog\src"
-# Program + arguments, split on whitespace (paths must not contain spaces); points to a binary built with OCTOG_COMMIT
-child_command = "D:\octog\target-<first 12 chars of C>\release\octog.exe"
-# Must equal the OCTOG_SERVICE_BIND forwarded to the child (if forwarded); mismatch exits 2
-bind = "127.0.0.1:8080"
-# Default; runs once inside the managed checkout with OCTOG_COMMIT=<anchor.commit>
-rebuild_command = "cargo build --locked --release --target-dir D:\octog\target-<first 12 chars of C> -p octog"
-rebuild_timeout_millis = 1800000
-# Default = RFC §4b full table (including OCTOG_DATA_DIR, OCTOG_SERVICE_BIND, OCTOG_BOOT_ID, PATH, etc.).
-# List these only when they are set in the Supervisor environment: selectors and the key variables
-# they name must be forwarded together; model provider settings (OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL)
-# likewise reach the child only when listed — omit them and the child registers no model engine.
-child_env = "OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL"
-[supervisor.probe]
-deadline_millis = 60000
-interval_millis = 500
-request_timeout_millis = 2000
+```yaml
+supervisor:
+  # Managed root; must not be a filesystem root or the home directory
+  managed_root: 'D:\octog'
+  # Managed Git checkout; must be exactly the repository root
+  checkout: 'D:\octog\src'
+  # Program + arguments, split on whitespace (paths must not contain spaces); points to a binary built with OCTOG_COMMIT
+  child_command: 'D:\octog\target-<first 12 chars of C>\release\octog.exe'
+  # Must equal the OCTOG_SERVICE_BIND forwarded to the child (if forwarded); mismatch exits 2
+  bind: '127.0.0.1:8080'
+  # Default; runs once inside the managed checkout with OCTOG_COMMIT=<anchor.commit>
+  rebuild_command: 'cargo build --locked --release --target-dir D:\octog\target-<first 12 chars of C> -p octog'
+  rebuild_timeout_millis: 1800000
+  # Default = RFC §4b full table (including OCTOG_DATA_DIR, OCTOG_SERVICE_BIND, OCTOG_BOOT_ID, PATH, etc.).
+  # List these only when they are set in the Supervisor environment: selectors and the key variables
+  # they name must be forwarded together; model provider settings (OCTOG_LLM_BASE_URL / OCTOG_LLM_MODEL)
+  # likewise reach the child only when listed — omit them and the child registers no model engine.
+  child_env: 'OCTOG_DATA_DIR OCTOG_SERVICE_BIND OCTOG_BOOT_ID PATH OCTOG_LLM_API_KEY_ENV OPENAI_API_KEY OCTOG_LLM_BASE_URL OCTOG_LLM_MODEL'
+  probe:
+    deadline_millis: 60000
+    interval_millis: 500
+    request_timeout_millis: 2000
 ```
 
 - The child starts with `env_clear()` and receives only the variables listed in `child_env` (values
@@ -209,6 +221,10 @@ request_timeout_millis = 2000
   `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` must be explicitly listed in `child_env`.
   `OCTOG_SUPERVISOR_*` is never forwarded. The Windows default table additionally contains
   `SystemRoot` (required by Winsock; see the RFC revision).
+- Keep `SystemRoot` available to the Supervisor on Windows. Its `taskkill /T /F` helper
+  receives only `PATH` and `SystemRoot` from the Supervisor, independently of `child_env`.
+  Without `SystemRoot`, the helper can fail to load a system module and leave the child running.
+  If termination cannot be confirmed, rollback stops before reset with `ChildNotStopped` (exit 21).
 - Startup preflight: the checkout must be under the managed root and
   `git rev-parse --show-toplevel` must equal the checkout; otherwise exit code 2. When `bind` does
   not equal the `OCTOG_SERVICE_BIND` forwarded to the child, the exit code is also 2 (RFC 0269 §4b).
@@ -340,6 +356,26 @@ D-01…D-11 are covered by scripted fake child processes and temporary Git repos
    cargo test --locked --workspace
    cargo run --locked --quiet -p octog-archcheck
    ```
+
+## Upgrading a large task database
+
+On the first startup that applies migration `0022`, SQLite builds two indexes on `tasks`.
+The migration owns `idx_tasks_status_time` and `idx_tasks_running_creation`. A manually
+created index with either name blocks the upgrade. Check for name conflicts on a copy
+before upgrading. The first index orders tasks within each status by update time.
+The second orders running tasks by creation time.
+
+Migration `0021` belongs to resource lock ownership. Earlier test builds of
+[octog/octog#55](https://github.com/octog/octog/pull/55) used that number for monitoring
+indexes. A database created by those builds fails the migration checksum check. For a
+disposable test, use a fresh data directory. To retain existing data, restore a backup
+from before the test upgrade. Keep the migration history and checksum checks intact.
+
+The migration holds a write transaction while building the indexes. Other writers may wait
+or receive `SQLITE_BUSY`, and the service can take longer to become ready. Before upgrading,
+back up the data directory, allow space for the indexes and temporary files, and measure the
+upgrade on a representative copy. Stop other writers during the upgrade and account for
+that duration in the startup probe budget. Wait for `/readyz` before resuming traffic.
 
 ## Rollback
 

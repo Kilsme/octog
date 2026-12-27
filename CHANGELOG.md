@@ -6,6 +6,12 @@
 
 ### Changed
 
+- **配置文件统一为严格 YAML**（RFC 0269 §4b 实施期修订）。破坏性变更：操作者设置文件与
+  `octog-supervisor run | anchor --config <file>` 都只接受 YAML；设置解析入口由 `*_from_toml`
+  改为 `*_from_yaml`，Supervisor 配置改为 `supervisor:` 映射与可选 `probe:` 子映射。不提供 TOML
+  兼容层；已有部署必须迁移文件内容。Supervisor 的 R1 依赖白名单仅增加与根包同一精确版本的
+  `yaml_serde =0.10.7`，并由 `v72_supervisor_yaml_serde_allowed` /
+  `v73_supervisor_unlisted_dep_denied` 固定边界。
 - 仓库与产品统一更名为 **octog**（RFC 0293）。破坏性变更：根包 / 库 / 二进制 `nature` → `octog`，crate 与二进制
   `nature-supervisor` → `octog-supervisor`，门禁二进制 `nature-archcheck` → `octog-archcheck`，环境变量前缀
   `NATURE_` → `OCTOG_`，默认数据目录 `~/.nature/workspace` → `~/.octog/workspace`，
@@ -131,9 +137,10 @@
   - `preset`：`acp:claude-code`（`@agentclientprotocol/claude-agent-acp@0.117.1`）与
     `acp:codex`（`@agentclientprotocol/codex-acp@2.14.1`），经 `npx -y` 启动并钉到确切版本。
     旧名 `@zed-industries/claude-code-acp` 已弃用，不再使用。
-  - 失败可诊断：子进程秒退时错误里带 stderr（上限 8 KiB，超限标注）与退出状态；握手/`session/new`
-    超时报 `AgentError::Timeout` 而不是挂起；SDK 在连接闭包执行前就失败时，由驱动任务补齐同样的
-    stderr + 退出状态，不退回通用的「连接已关闭」。
+  - 失败可诊断：子进程秒退时错误里带退出状态与 stderr 字节数（`[withheld: N bytes]`），不含 stderr
+    文本——stderr 来自不可信进程，只统计字节数、不保留文本，因此没有文本上限与截断标记；握手/`session/new`
+    超时报 `AgentError::Timeout` 而不是挂起，超时前若 agent 写过 stderr，日志同样只记录字节数；SDK 在
+    连接闭包执行前就失败时，由驱动任务补齐同样的退出状态 + 字节数，不退回通用的「连接已关闭」。
   - 回收：stdin EOF → `SIGTERM` → `SIGKILL`，每级有时限，且针对整个进程组（`rustix`，避免 `unsafe`），
     `close()` 后不留孙进程。
   - 工具名先归一化再判权限（`mcp__server__tool` 展开、段内 `__` 拒绝），无法归一化的名字直接

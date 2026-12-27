@@ -11,8 +11,12 @@
 use sqlx::SqlitePool;
 
 use crate::contracts::errors::StorageError;
-use crate::contracts::models::{OperationReviewOutcome, OperationReviewStatus, TaskId, TaskStatus};
+use crate::contracts::models::{
+    AttemptId, OperationId, OperationReviewOutcome, OperationReviewStatus, TaskId, TaskStatus,
+};
+use crate::contracts::operation_review::{ReviewTarget, ReviewTargetLookup};
 use crate::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
+use crate::contracts::reconciliation::Candidate;
 use crate::domain::task_fsm::is_allowed;
 
 use super::{begin_immediate, busy_as_conflict};
@@ -34,16 +38,79 @@ async fn next_event_seq(
     .map_err(busy_as_conflict)
 }
 
-/// SQLite Operation review repository: one atomic human-review closure transaction.
-#[derive(Debug, Clone)]
+/// SQLite Operation review repository: one atomic review and closure transaction.
+#[derive(Clone)]
 pub struct SqliteOperationReviewRepository {
     pool: SqlitePool,
+    guard: ReviewGuard,
+}
+
+#[derive(Clone)]
+enum ReviewGuard {
+    TrustedCaller,
+    Human(ReviewTarget),
+    Automatic(Candidate, std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
+}
+
+impl std::fmt::Debug for SqliteOperationReviewRepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteOperationReviewRepository")
+            .finish_non_exhaustive()
+    }
 }
 
 impl SqliteOperationReviewRepository {
     /// Builds the adapter over an already-migrated pool.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            guard: ReviewGuard::TrustedCaller,
+        }
+    }
+
+    /// Pin this submission to the operation whose evidence the host checked.
+    pub(crate) fn for_target(&self, target: ReviewTarget) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            guard: ReviewGuard::Human(target),
+        }
+    }
+
+    /// Bind a system review to the startup snapshot. This cannot be selected by HTTP input.
+    pub(crate) fn for_candidate(
+        &self,
+        candidate: Candidate,
+        binding_is_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            guard: ReviewGuard::Automatic(candidate, std::sync::Arc::new(binding_is_current)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ReviewTargetLookup for SqliteOperationReviewRepository {
+    async fn lookup(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<ReviewTarget>, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT task_id, attempt_id, tool_name, args_hash FROM operations WHERE id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(busy_as_conflict)?;
+        Ok(
+            row.map(|(task, attempt, tool_name, args_hash)| ReviewTarget {
+                operation_id: operation_id.clone(),
+                task_id: TaskId::new(task),
+                attempt_id: AttemptId::new(attempt),
+                tool_name,
+                args_hash,
+            }),
+        )
     }
 }
 
@@ -61,8 +128,8 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         };
 
         let mut tx = begin_immediate(&self.pool).await?;
-        let operation = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT task_id, status, review_status
+        let operation = sqlx::query_as::<_, (String, String, String, String, String, String)>(
+            "SELECT task_id, attempt_id, status, review_status, tool_name, args_hash
              FROM operations
              WHERE id = ? AND task_id = ?",
         )
@@ -72,13 +139,41 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
         .await
         .map_err(busy_as_conflict)?;
 
-        let Some((stored_task_id, operation_status, review_status)) = operation else {
+        let Some((stored_task_id, attempt_id, operation_status, review_status, tool, args_hash)) =
+            operation
+        else {
             tx.rollback().await.map_err(busy_as_conflict)?;
             return Err(rejected(format!(
                 "operation {} is not owned by task {}",
                 review.operation_id, review.task_id
             )));
         };
+
+        // Evidence validation may have awaited the host. Recheck the exact binding
+        // under the write lock so a stale voucher cannot settle a different call.
+        let bound = match &self.guard {
+            ReviewGuard::TrustedCaller => true,
+            ReviewGuard::Human(target) => {
+                target.operation_id == review.operation_id
+                    && target.task_id == review.task_id
+                    && target.attempt_id.as_str() == attempt_id
+                    && target.tool_name == tool
+                    && target.args_hash == args_hash
+            }
+            ReviewGuard::Automatic(candidate, binding_is_current) => candidate.operation_id
+                == review.operation_id
+                && candidate.task_id == review.task_id
+                && review.outcome != OperationReviewOutcome::ManuallyClosed
+                && review.evidence_type
+                    == crate::contracts::models::OperationReviewEvidenceType::ReadOnlyExternalQuery
+                && review.reviewer.starts_with("system:")
+                && super::reconciliation::still_eligible(&mut tx, candidate).await?
+                && binding_is_current(),
+        };
+        if !bound {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected("review target changed".into()));
+        }
 
         if operation_status != "Unknown"
             || review_status != OperationReviewStatus::Unreviewed.as_str()
@@ -120,6 +215,33 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
                 actual_task_status.as_str(),
                 task_status.as_str()
             )));
+        }
+
+        // This transaction moves the Task without going through commit_transition.
+        // The review resolves only its target. Check all other attempts under the
+        // same write lock before recording a decision or releasing any resources.
+        let blocked = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1 FROM operations
+                WHERE task_id = ? AND id <> ?
+                  AND (status = 'Executing'
+                       OR (status = 'Unknown' AND (
+                           review_status = 'Unreviewed'
+                           OR (? AND review_status <> 'ConfirmedSuccess')
+                       )))
+             )",
+        )
+        .bind(task_id.as_str())
+        .bind(review.operation_id.as_str())
+        .bind(task_status == TaskStatus::Queued)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+        if blocked {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(
+                "another operation prevents the requested task transition".to_string(),
+            ));
         }
 
         let reviewed = sqlx::query(
@@ -228,8 +350,9 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;
-        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ? AND owner_attempt_id = ?")
             .bind(task_id.as_str())
+            .bind(attempt_id)
             .execute(&mut *tx)
             .await
             .map_err(busy_as_conflict)?;

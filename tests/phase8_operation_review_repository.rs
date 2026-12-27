@@ -5,19 +5,22 @@
 
 use sqlx::sqlite::SqlitePool;
 
-use octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
+use octog::adapters::storage::sqlite::ledger::{SqliteOperationLedger, SqliteTaskLedger};
 use octog::adapters::storage::sqlite::open;
 use octog::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use octog::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
+use octog::bootstrap::{Config, build_persistent};
 use octog::contracts::errors::{OperationReviewError, StorageError};
 use octog::contracts::models::{
-    OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
+    AttemptId, OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
     OperationReviewStatus, TaskId, TaskStatus,
 };
 use octog::contracts::ports::{
     OperationReviewRepository, OperationReviewRequest, ResourceLeaseRequest,
-    ResourceLockRepository, TaskRepository, TaskTransition,
+    ResourceLockRepository, TaskRepository, TaskTransition, ToolOperationLedger,
+    ToolOperationStart,
 };
+use octog::runtime::operation_review_host::OperationReviewHostError;
 use tempfile::TempDir;
 
 const OPERATION_ID: &str = "operation";
@@ -36,28 +39,34 @@ async fn pool() -> (SqlitePool, TempDir) {
     (pool, temp)
 }
 
-async fn seed() -> (SqlitePool, SqliteOperationReviewRepository, TempDir) {
-    let (pool, temp) = pool().await;
-    sqlx::query("INSERT INTO sessions (id, created_at) VALUES ('session', 1)")
-        .execute(&pool)
+async fn seed_task(pool: &SqlitePool, task: &str, status: &str, attempt: &str) {
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+        .execute(pool)
         .await
         .expect("seed session");
     sqlx::query(
         "INSERT INTO tasks (id, status, updated_at, created_at) \
-         VALUES (?, 'needs_human_check', 1, 1)",
+         VALUES (?, ?, 1, 1)",
     )
-    .bind(TASK_ID)
-    .execute(&pool)
+    .bind(task)
+    .bind(status)
+    .execute(pool)
     .await
     .expect("seed task");
     sqlx::query(
         "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
-         VALUES ('attempt', ?, 'session', 'initial', 1)",
+         VALUES (?, ?, 'session', 'initial', 1)",
     )
-    .bind(TASK_ID)
-    .execute(&pool)
+    .bind(attempt)
+    .bind(task)
+    .execute(pool)
     .await
     .expect("seed attempt");
+}
+
+async fn seed() -> (SqlitePool, SqliteOperationReviewRepository, TempDir) {
+    let (pool, temp) = pool().await;
+    seed_task(&pool, TASK_ID, "needs_human_check", "attempt").await;
     sqlx::query(
         "INSERT INTO operations \
          (id, task_id, attempt_id, status, review_status, args_hash, tool_name, result, created_at) \
@@ -235,8 +244,8 @@ async fn seed_resources(pool: &SqlitePool) {
     .await
     .expect("seed sandbox ticket");
     sqlx::query(
-        "INSERT INTO resource_locks (key, owner_task_id, expires_at) \
-                 VALUES ('resource', ?, 40_000)",
+        "INSERT INTO resource_locks (key, owner_task_id, owner_attempt_id, expires_at) \
+                 VALUES ('resource', ?, 'attempt', 40_000)",
     )
     .bind(TASK_ID)
     .execute(pool)
@@ -419,7 +428,9 @@ async fn c02_confirmed_success_allows_scheduler_resource_reacquisition() {
     let lease = SqliteResourceLockRepository::new(pool.clone())
         .acquire_all(ResourceLeaseRequest {
             task_id: TaskId::new(TASK_ID),
+            attempt_id: AttemptId::new("attempt"),
             keys: vec!["resource".to_string()],
+            now_millis: 0,
             expires_at_millis: 50_000,
         })
         .await
@@ -652,6 +663,149 @@ async fn b05_executing_operation_blocks_terminal_review() {
         )
     );
     assert_eq!(counts(&pool).await, (0, 0));
+}
+
+#[tokio::test]
+async fn review_guard_blocks_other_unresolved_attempts_without_mutations() {
+    for status in ["Executing", "Unknown"] {
+        let (pool, repository, _temp) = seed().await;
+        seed_resources(&pool).await;
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+             VALUES ('previous', ?, 'session', 'initial', 0)",
+        )
+        .bind(TASK_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO operations (id, task_id, attempt_id, status, args_hash, tool_name, created_at)
+             VALUES ('other', ?, 'previous', ?, 'hash', 'tool', 1)",
+        )
+        .bind(TASK_ID)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let before = state(&pool).await;
+        assert_eq!(resource_counts(&pool).await, (1, 1, 1));
+        for outcome in OperationReviewOutcome::ALL {
+            let result = repository.submit(request(outcome)).await;
+            assert!(
+                matches!(result, Err(StorageError::OperationReviewRejected { .. })),
+                "{status} must block {outcome:?}, got {result:?}"
+            );
+            assert_eq!(state(&pool).await, before);
+            assert_eq!(counts(&pool).await, (0, 0));
+            assert_eq!(outbox_count(&pool).await, 0);
+            assert_eq!(resource_counts(&pool).await, (1, 1, 1));
+            let other = sqlx::query_as::<_, (String, String)>(
+                "SELECT status, review_status FROM operations WHERE id = 'other'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(other, (status.to_string(), "Unreviewed".to_string()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_guard_respects_task_scope_and_prior_reviews() {
+    for prior in ["ConfirmedSuccess", "ConfirmedFailure", "ManuallyClosed"] {
+        let (pool, repository, _temp) = seed().await;
+        seed_task(&pool, "unrelated", "running", "elsewhere").await;
+        sqlx::query(
+            "INSERT INTO operations
+             (id, task_id, attempt_id, status, review_status, args_hash, tool_name, created_at)
+             VALUES ('live', 'unrelated', 'elsewhere', 'Executing', 'Unreviewed', 'a', 'tool', 1),
+                    ('old', ?, 'attempt', 'Unknown', ?, 'b', 'tool', 1)",
+        )
+        .bind(TASK_ID)
+        .bind(prior)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let result = repository
+            .submit(request(OperationReviewOutcome::ConfirmedSuccess))
+            .await;
+        if prior == "ConfirmedSuccess" {
+            result.expect("an unrelated operation must not block requeue");
+            assert_eq!(state(&pool).await.0, "queued");
+        } else {
+            assert!(matches!(
+                result,
+                Err(StorageError::OperationReviewRejected { .. })
+            ));
+            assert_eq!(state(&pool).await.0, "needs_human_check");
+            repository
+                .submit(request(OperationReviewOutcome::ManuallyClosed))
+                .await
+                .expect("a resolved sibling permits cancellation");
+            assert_eq!(state(&pool).await.0, "cancelled");
+        }
+        assert_eq!(counts(&pool).await, (1, 1));
+        assert_eq!(outbox_count(&pool).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn review_guard_survives_restart_with_two_interrupted_calls() {
+    let (db, dir) = pool().await;
+    seed_task(&db, TASK_ID, "running", "attempt").await;
+    let ledger = SqliteOperationLedger::new(db.clone());
+    for id in [OPERATION_ID, "other"] {
+        ledger
+            .begin_tool_operation(ToolOperationStart {
+                operation_id: OperationId::new(id),
+                task_id: TaskId::new(TASK_ID),
+                attempt_id: AttemptId::new("attempt"),
+                session_id: "session".into(),
+                tool_name: "tool".into(),
+                args_hash: "hash".into(),
+                idempotency_key: None,
+                timestamp_millis: 1,
+            })
+            .await
+            .expect("record an interrupted tool call");
+    }
+    drop(ledger);
+    db.close().await;
+    drop(db);
+
+    let config = Config::new(dir.path());
+    let (composition, _publisher) = build_persistent(&config).await.expect("restart");
+    let db = open(&config.database_path())
+        .await
+        .expect("observe committed rows");
+    let before = counts(&db).await;
+    let outbox = outbox_count(&db).await;
+    assert_eq!(before.0, 0);
+    assert_eq!(state(&db).await.0, "needs_human_check");
+    let host = composition.operation_review_host().expect("review service");
+    for id in [OPERATION_ID, "other"] {
+        let mut review = request(OperationReviewOutcome::ConfirmedSuccess);
+        review.operation_id = OperationId::new(id);
+        assert!(matches!(
+            host.submit(review).await,
+            Err(OperationReviewHostError::Repository(
+                StorageError::OperationReviewRejected { .. }
+            ))
+        ));
+    }
+    assert_eq!(state(&db).await.0, "needs_human_check");
+    assert_eq!(counts(&db).await, before);
+    assert_eq!(outbox_count(&db).await, outbox);
+    let unresolved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE task_id = ?
+         AND status = 'Unknown' AND review_status = 'Unreviewed'",
+    )
+    .bind(TASK_ID)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(unresolved, 2);
 }
 
 #[tokio::test]

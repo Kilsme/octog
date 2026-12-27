@@ -73,7 +73,7 @@ const NAME_CACHE_LIMIT: usize = 256;
 ///
 /// Shared rather than moved into the connection closure on purpose: when an agent dies during the
 /// handshake the SDK can fail **before** running that closure, and the caller would then get a
-/// generic "connection ended" instead of the agent's own stderr and exit status. Both parties take
+/// generic "connection ended" instead of the agent's own exit status and stderr size. Both parties take
 /// the sender, and the first one to take it is the one that reports the outcome.
 type HandshakeSlot = Arc<Mutex<Option<oneshot::Sender<Result<String, AgentError>>>>>;
 
@@ -511,8 +511,9 @@ async fn run_driver(
 
     let mut agent = agent.lock().await;
     if let Err(error) = &result {
-        debug!(engine = engine_id, "acp connection ended");
-        // Never attach transport details or child stderr to isolated session errors.
+        debug!(engine = engine_id, error = %error, "acp connection ended");
+        // The Session never became usable and nobody has told the caller why. The agent's exit
+        // status and stderr size are the only useful part of this failure, so attach them.
         let pending = ready.lock().map(|slot| slot.is_some()).unwrap_or_default();
         if pending && state.config.is_isolated() {
             report_handshake(
@@ -616,7 +617,16 @@ async fn run_session(
     .await;
     match initialized {
         Err(_) => {
-            // Bridge stderr may contain credentials.
+            // A timeout says nothing about *why* the agent stayed silent; whether the agent wrote
+            // to stderr narrows it down. The text itself is never logged (untrusted output can
+            // carry credentials), so the field holds its size only.
+            if let Some(stderr) = agent.lock().await.stderr_notice() {
+                warn!(
+                    engine = engine_id,
+                    stderr = %stderr,
+                    "agent wrote to stderr before the handshake timed out; the text is withheld"
+                );
+            }
             report_handshake(
                 ready,
                 Err(AgentError::Timeout {
@@ -637,7 +647,7 @@ async fn run_session(
         }
         Ok(Err(error)) => {
             // A child that died during the handshake closes stdout; the SDK reports that as a
-            // transport error, and the captured stderr plus exit status explain why (spec §5
+            // transport error, and the stderr size plus exit status explain why (spec §5
             // items 6 and 7).
             let early = agent.lock().await.early_exit_error(engine_id).await;
             report_handshake(

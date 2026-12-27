@@ -134,7 +134,7 @@ async fn task_guard_wait(
 ///
 /// Calls are serialized per Task process-wide (see [`RESUME_GUARDS`]), across every
 /// `ApprovalResume` instance over the same ledger: concurrent resumes of one Task cannot both
-/// pass the pre-checks and then have the loser release the winner's Task-owned locks. This
+/// pass the pre-checks and then have the loser release the winner's Attempt-owned locks. This
 /// guard is in-process only; the durable guards remain the Operation conditional update inside
 /// `begin_execution`, the `consumed` approval and the Task being `Running`.
 #[derive(Debug)]
@@ -268,6 +268,19 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
     /// or non-Running Task is reported as the storage conflict or not-found it is, never as a
     /// missing approval. In-process tokens are revoked only after the durable commit succeeds.
     pub async fn request(&self, request: ApprovalRequest) -> Result<(), ApprovalError> {
+        // A signed epoch-millisecond deadline must never wrap to a time in the past.
+        let deadline_at_millis = self
+            .ask_timeout_millis
+            .map(|timeout| {
+                request
+                    .now_millis
+                    .checked_add(timeout)
+                    .filter(|deadline| i64::try_from(*deadline).is_ok())
+                    .ok_or_else(|| StorageError::PreconditionFailed {
+                        reason: "approval deadline exceeds the supported timestamp range".into(),
+                    })
+            })
+            .transpose()?;
         let approval = ApprovalRecord {
             approval_id: request.approval_id.clone(),
             task_id: request.task_id.clone(),
@@ -276,10 +289,7 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             worktree_head: request.worktree_head,
             snapshot_hash: request.snapshot_hash,
             created_at_millis: request.now_millis,
-            // The deadline is persisted with the approval so it keeps counting across restarts.
-            deadline_at_millis: self
-                .ask_timeout_millis
-                .map(|timeout| request.now_millis.saturating_add(timeout)),
+            deadline_at_millis,
         };
         self.approvals
             .enter_waiting(approval, request.revoked_tokens, request.now_millis)
@@ -327,6 +337,21 @@ impl<A: ApprovalRepository + Send + Sync, T: TaskRepository + Send + Sync> Appro
             return Err(ApprovalError::Lock(LockError::Cancelled {
                 task_id: approval.task_id.to_string(),
             }));
+        }
+        // A late decision cannot beat the next watchdog scan. Recheck under the task
+        // guard so a concurrent retry of an already recorded decision stays idempotent.
+        if approval
+            .deadline_at_millis
+            .is_some_and(|at| now_millis >= at)
+            && matches!(approval.status.as_str(), "requested" | "expired")
+        {
+            self.expire_overdue(now_millis).await?;
+            let current = self.approvals.get(approval_id).await?;
+            if matches!(current.status.as_str(), "requested" | "expired") {
+                return Err(ApprovalError::Expired {
+                    approval_id: approval_id.to_string(),
+                });
+            }
         }
         let decision = self
             .approvals
@@ -460,13 +485,13 @@ where
     /// external tool; the caller may only do so after [`ResumeOutcome::Executing`].
     ///
     /// Lock ownership (spec §10.3 steps 7-8, 12): a spec-conformant Scheduler re-acquires the
-    /// Task's locks before the Task becomes `Running`. When the Task already holds exactly
+    /// Task's Attempt locks before the Task becomes `Running`. When the Attempt already holds exactly
     /// the requested keys, that is confirmed ownership and the idempotent same-owner
     /// acquisition only refreshes the TTL; acquisition inside this method is the Scheduler's
     /// step 7/8 entry point when it has not acquired them yet. Leases outside the requested
     /// set, or none requested but some held, are refused without touching anything.
     ///
-    /// Lease lifecycle: after ownership confirmation this method owns the Task's leases for
+    /// Lease lifecycle: after ownership confirmation this method owns the Attempt's leases for
     /// the rest of the call (including leases the Scheduler acquired in step 7) and releases
     /// them on every non-`Executing` outcome, because the Task will not execute; when
     /// `begin_execution` fails the Task stays `Running` without leases and the Watchdog
@@ -476,6 +501,7 @@ where
             return Ok(ResumeOutcome::Cancelled);
         }
         let task_id = request.execution.operation.task_id.clone();
+        let attempt_id = request.execution.operation.attempt_id.clone();
         let Some(_serialized) = task_guard_wait(&task_id, &request.cancellation).await else {
             return Ok(ResumeOutcome::Cancelled);
         };
@@ -511,7 +537,7 @@ where
         // Confirm ownership: every unexpired lease the Task holds must be part of this request.
         let held = self
             .locks
-            .held_keys(&task_id, request.execution.timestamp_millis)
+            .held_keys(&task_id, &attempt_id, request.execution.timestamp_millis)
             .await?;
         let mut requested = request.resource_keys.clone();
         requested.sort();
@@ -526,6 +552,7 @@ where
             .locks
             .acquire_with_wait(
                 task_id.clone(),
+                attempt_id.clone(),
                 request.resource_keys,
                 request.execution.timestamp_millis,
                 request.lock_wait_timeout_millis,
@@ -544,7 +571,7 @@ where
             Err(other) => return Err(ApprovalError::Lock(other)),
         }
         if request.cancellation.is_cancelled() {
-            self.release_quietly(&task_id).await;
+            self.release_quietly(&task_id, &attempt_id).await;
             return Ok(ResumeOutcome::Cancelled);
         }
         let validation = self
@@ -578,7 +605,7 @@ where
                 .await;
             if let Err(storage_error) = committed {
                 // Never leak the locks until their TTL when the transition could not commit.
-                self.release_quietly(&task_id).await;
+                self.release_quietly(&task_id, &attempt_id).await;
                 return Err(ApprovalError::Storage(storage_error));
             }
             self.tokens
@@ -587,11 +614,11 @@ where
                 .apply_task_status(&task_id, TaskStatus::NeedsHumanCheck);
             // The transition is already committed; a release failure is logged, never used to
             // hide the recorded outcome.
-            self.release_quietly(&task_id).await;
+            self.release_quietly(&task_id, &attempt_id).await;
             return Ok(ResumeOutcome::NeedsHumanCheck { reason });
         }
         if request.cancellation.is_cancelled() {
-            self.release_quietly(&task_id).await;
+            self.release_quietly(&task_id, &attempt_id).await;
             return Ok(ResumeOutcome::Cancelled);
         }
         match self.operations.begin_execution(request.execution).await {
@@ -599,18 +626,18 @@ where
             Err(error) => {
                 // The original refusal is the security-relevant result; a release failure is
                 // logged, never used to mask it.
-                self.release_quietly(&task_id).await;
+                self.release_quietly(&task_id, &attempt_id).await;
                 Err(ApprovalError::Storage(error))
             }
         }
     }
 
-    /// Releases every lock owned by the Task, logging (not propagating) a failure.
+    /// Releases every lock owned by the Task's Attempt, logging (not propagating) a failure.
     ///
     /// Used on failure paths where another error already carries the outcome; the lease TTL is
     /// the backstop if the release itself could not be persisted.
-    async fn release_quietly(&self, task_id: &TaskId) {
-        if let Err(release_error) = self.locks.release_all(task_id).await {
+    async fn release_quietly(&self, task_id: &TaskId, attempt_id: &AttemptId) {
+        if let Err(release_error) = self.locks.release_all(task_id, attempt_id).await {
             error!(
                 task_id = %task_id,
                 error = %release_error,

@@ -197,3 +197,41 @@ fn a06_regression_types_are_public() {
     assert_eq!(event.task_id(), "task");
     assert_eq!(event.event_type(), "task_timeout");
 }
+
+#[tokio::test]
+async fn shutdown_after_a_timeout_stops_before_the_next_transition() {
+    struct CancelAfterCommit {
+        repository: MemoryTasks,
+        shutdown: CancellationToken,
+    }
+    impl octog::runtime::watchdog::TaskTimeoutSink for CancelAfterCommit {
+        fn timed_out(&self, task_id: &str) {
+            let commits = self.repository.transitions.lock().unwrap();
+            assert_eq!(commits.len(), 1);
+            assert_eq!(commits[0].task_id.as_str(), task_id);
+            self.shutdown.cancel();
+        }
+    }
+
+    let repository = MemoryTasks::new();
+    repository.record("first", TaskStatus::Running, 0);
+    repository.record("second", TaskStatus::Running, 0);
+    let shutdown = CancellationToken::new();
+    let watchdog = TaskWatchdog::new(
+        Arc::new(repository.clone()),
+        Duration::from_millis(1),
+        Duration::from_secs(1),
+    )
+    .with_timeout_sink(Arc::new(CancelAfterCommit {
+        repository: repository.clone(),
+        shutdown: shutdown.clone(),
+    }));
+    tokio::time::timeout(Duration::from_secs(3), watchdog.run(shutdown))
+        .await
+        .expect("watchdog should observe shutdown between commits");
+    assert_eq!(repository.transitions.lock().unwrap().len(), 1);
+    assert_eq!(
+        repository.get(&TaskId::new("second")).await.unwrap().status,
+        TaskStatus::Running
+    );
+}

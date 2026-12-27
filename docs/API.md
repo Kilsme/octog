@@ -31,6 +31,12 @@ is generated on every boot; the Supervisor may inject it via `OCTOG_BOOT_ID`. Ol
 keep checking for plain-text `ok`. Startup exit codes and the data directory lease are documented in
 the deployment guide.
 
+At startup the service checks the shape of all stored task rows in groups and parses each
+status. A failed check prevents startup. After startup, `/readyz` checks the expected columns
+and reads at most one task, the first in primary key order. An empty table is ready.
+The probe does not check the remaining history, other tables or indexes. Stored timestamps
+may be zero for legacy or internal records.
+
 ## Task API
 
 The Task API is a persistent lifecycle management API, not a model chat API. Creating a Task writes
@@ -41,14 +47,23 @@ call.
 | --- | --- | --- | --- | --- | --- |
 | `POST` | `/api/tasks` | Create a Task record | `{"task_id": "...", "created_at_millis": 1766000000000}` | `201` + Task response | `422/409/503`; error body `{"error": "..."}` |
 | `GET` | `/api/tasks` | List Task records | — | `200` + array | `503` |
-| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `404`, `503` |
+| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `422/404/503` |
 | `POST` | `/api/tasks/{task_id}/cancel` | Cancel through the Task FSM | `{"cancelled_at_millis": 1766000000000}` | `200` + Task response | `422/404/409/503` |
 | `GET` | `/api/schema/tasks` | Versioned JSON Schema | — | `200` + `{"api_version":"1","schema":...}` | — |
 
-`task_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`; timestamps are caller-provided epoch
-milliseconds. The state set is `created`, `queued`, `running`, `waiting_approval`,
-`needs_human_check`, `completed`, `failed`, `cancelled`. Full fields and error enums are published
-by `/api/schema/tasks`; protocol types are centralized in `src/adapters/http/protocol.rs`.
+For creation, lookup and cancellation, `task_id` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`.
+It cannot contain `__` or whitespace, including a trailing newline.
+Supply integer epoch milliseconds from `1` through `9223372036854775807` inclusive.
+The states are `created`, `queued`, `running`, `waiting_approval`, `waiting_children`,
+`needs_human_check`, `completed`, `failed` and `cancelled`. Resolve `#/$defs/create_request`
+or `#/$defs/cancel_request` against the `schema` object returned by `/api/schema/tasks`.
+Protocol types and error codes are defined in `src/adapters/http/protocol.rs`.
+
+**API v1 schema compatibility.** The published JSON Schema now rejects IDs containing
+`__` and timestamps above `9223372036854775807`. The create and cancel definitions previously
+listed only required fields. Both definitions reference the same root properties so their
+constraints stay in sync. Clients that refresh cached schemas or regenerate validators may
+reject these inputs locally. The HTTP validation rules, response codes and API version are unchanged.
 
 ## Runtime status
 
@@ -56,6 +71,15 @@ by `/api/schema/tasks`; protocol types are centralized in `src/adapters/http/pro
 identifiers, and recent error classes. It contains no prompts, model output, credentials, or full
 paths. A failed snapshot returns a `503` without a reason. The Background Track queue block is
 currently a placeholder: its capacity is a configuration constant and its counts are always `0`.
+
+In ascending `(created_at, id)` order, `current_task_id` is the last running task.
+Among failed tasks with the greatest `updated_at`, `recent_failed_task_id` is the first
+in that same order. An ID is `null` when no task matches or the selected legacy ID
+exceeds 255 bytes. Counts and the most recent failure time still include these tasks.
+Stored IDs must be nonempty printable ASCII. Legacy IDs such as `legacy__child`
+can appear in lists and monitoring even though new requests reject them. Upgrades
+preserve those IDs and their references. If storage is unavailable or any group fails
+validation, both `/api/status` and `/metrics` return `503` without exposing the row or storage error.
 
 ## Metrics
 
@@ -73,6 +97,11 @@ only the Task id. Each subscriber has a bounded buffer; slow consumers skip miss
 events are neither reordered nor replayed. Clients that need exact state must call the Task API to
 resynchronize. Graceful shutdown actively ends all streams.
 
+The watchdog publishes only committed timeouts. If a task has changed or disappeared since
+the scan, the watchdog skips it silently. An operation still executing or an unknown outcome
+awaiting review also prevents a timeout. The watchdog continues through later tasks and emits
+one tracing warning per affected sweep with separate counts for the two operation guards.
+
 ## Inbox
 
 | Method | Path | Purpose | Success | Errors |
@@ -85,6 +114,31 @@ The `limit` query parameter caps page size; `before_created_at_millis` and `befo
 the cursor. Entries are ordered newest first, then by `intent_id` descending. No external
 notification channel is configured by default; the local Inbox is the currently available
 user-visible surface.
+
+## Operation review
+
+`POST /api/operations/{operation_id}/review` requires a per-request grant from a trusted host.
+The standalone binary returns `401` before reading the body or accessing storage. A host built
+with `build_persistent_with_review_host` must authenticate the operator, authorize the exact
+operation, generate the review ID and timestamp, and verify the evidence against the original
+Task, Attempt, tool and argument digest. The host owns any browser session and CSRF protection.
+
+Send an `application/json` object (up to 8192 bytes) with exactly these fields and no query.
+
+```json
+{"outcome":"ConfirmedSuccess","evidence_type":"ReadOnlyExternalQuery","evidence_ref":"ev-93f61c78d4814896b7e6702a92a2bce1"}
+```
+
+Evidence types are `ReadOnlyExternalQuery`, `IdempotentResultQuery` and `HumanVoucher`.
+Supply a registered reference or digest only. References, host reviewer IDs and review IDs
+use 1–512 ASCII letters, digits or `-_.:@` characters. The `system:` identity prefix is reserved.
+`ConfirmedSuccess` queues the Task for normal checks. `ConfirmedFailure` and `ManuallyClosed`
+cancel it. A review preserves `Unknown` and updates `review_status` without replaying the call.
+
+A committed review returns `204` with no body. Errors return a single `error` field with
+`unauthorized` (401), `not_found` (404), `review_conflict` (409), `invalid_request` (422)
+or `service_unavailable` (503). A concurrent review can win only once. Another executing
+or unreviewed unknown operation on the same Task blocks all three outcomes.
 
 ## Trusted-host retention orchestration
 
@@ -108,7 +162,7 @@ can use these routes.
 The following capabilities can be assembled into the Composition through configuration, but have
 no production HTTP entry point and no HTTP caller:
 
-- SignalMonitor and `[[signal_sources]]`: read Feed or directory signals into Notification Policy
+- SignalMonitor and `signal_sources`: read Feed or directory signals into Notification Policy
   and the Notice ledger.
 - Evolution Skill (Skill writes), Tool (Docker tool validation), and Core (core-change Worktree +
   cargo gates).

@@ -43,7 +43,7 @@ pub struct PluginDiscovery {
     pub user_level_dir: Option<PathBuf>,
     /// Paths enabled by `--enable-workspace-plugin <path>` for this invocation.
     pub cli_enabled: Vec<PathBuf>,
-    /// Paths enabled by `[agent_defaults] workspace_plugin_paths`.
+    /// Paths enabled by `agent_defaults.workspace_plugin_paths`.
     pub allowlisted: Vec<PathBuf>,
 }
 
