@@ -16,7 +16,7 @@ use crate::contracts::ports::{
     TaskRepository, TaskTransition, TaskTransitionOutcome, ToolOperationFinish,
     ToolOperationLedger, ToolOperationStart,
 };
-use crate::domain::task_fsm::is_allowed;
+use crate::domain::task_fsm::{allows_cancel_suspension, is_allowed};
 
 use super::{begin_immediate, busy_as_conflict};
 
@@ -129,6 +129,12 @@ pub struct SqliteTaskLedger {
     pool: SqlitePool,
 }
 
+enum TransitionContext {
+    Ordinary,
+    Timeout(u64),
+    Cancellation,
+}
+
 impl SqliteTaskLedger {
     /// Builds the adapter over an already-migrated pool.
     pub fn new(pool: SqlitePool) -> Self {
@@ -139,9 +145,13 @@ impl SqliteTaskLedger {
     // observation before reporting either operation guard for the current row.
     async fn transition(
         &self,
-        transition: TaskTransition,
-        timeout_observation: Option<u64>,
+        mut transition: TaskTransition,
+        context: TransitionContext,
     ) -> Result<TaskTransitionOutcome, StorageError> {
+        let timeout_observation = match context {
+            TransitionContext::Timeout(observed) => Some(observed),
+            _ => None,
+        };
         let mut tx = begin_immediate(&self.pool).await?;
         let timestamp_millis = i64::try_from(transition.timestamp_millis).map_err(|_| {
             StorageError::PreconditionFailed {
@@ -169,13 +179,15 @@ impl SqliteTaskLedger {
             };
             status
         } else {
-            insert_task_if_missing(
-                &mut tx,
-                &transition.task_id,
-                transition.from.as_str(),
-                timestamp_millis,
-            )
-            .await?;
+            if matches!(context, TransitionContext::Ordinary) {
+                insert_task_if_missing(
+                    &mut tx,
+                    &transition.task_id,
+                    transition.from.as_str(),
+                    timestamp_millis,
+                )
+                .await?;
+            }
             sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
                 .bind(transition.task_id.as_str())
                 .fetch_one(&mut *tx)
@@ -193,7 +205,30 @@ impl SqliteTaskLedger {
             tx.rollback().await.map_err(unavailable)?;
             return Ok(TaskTransitionOutcome::Stale);
         }
-        if !is_allowed(stored_status, transition.to) {
+        let cancelling = matches!(context, TransitionContext::Cancellation);
+        // A wake can commit even after the orchestrator's final read. It ends the wait
+        // without starting a new attempt. Reconcile only that race under the write lock.
+        if cancelling
+            && transition.from == TaskStatus::WaitingChildren
+            && stored_status == TaskStatus::Queued
+        {
+            transition.from = stored_status;
+        }
+        let allowed = if cancelling && transition.to == TaskStatus::NeedsHumanCheck {
+            let suspended_child = stored_status == TaskStatus::Queued
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM subtasks s JOIN tasks t ON t.id = s.task_id
+                     WHERE s.parent_task_id = ? AND t.status = 'needs_human_check')",
+                )
+                .bind(transition.task_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_row)?;
+            allows_cancel_suspension(stored_status, suspended_child)
+        } else {
+            is_allowed(stored_status, transition.to)
+        };
+        if !allowed {
             tx.rollback().await.map_err(unavailable)?;
             return Err(StorageError::PreconditionFailed {
                 reason: format!(
@@ -322,6 +357,19 @@ impl SqliteTaskLedger {
             event_seq: event_seq as u64,
         }))
     }
+
+    async fn commit(
+        &self,
+        transition: TaskTransition,
+        context: TransitionContext,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        match self.transition(transition, context).await? {
+            TaskTransitionOutcome::Committed(committed) => Ok(committed),
+            _ => Err(StorageError::Corrupt {
+                reason: "unconditional task transition produced no result".into(),
+            }),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -330,12 +378,23 @@ impl TaskRepository for SqliteTaskLedger {
         &self,
         transition: TaskTransition,
     ) -> Result<CommittedTaskTransition, StorageError> {
-        match self.transition(transition, None).await? {
-            TaskTransitionOutcome::Committed(committed) => Ok(committed),
-            _ => Err(StorageError::Corrupt {
-                reason: "unconditional task transition produced no result".into(),
-            }),
+        self.commit(transition, TransitionContext::Ordinary).await
+    }
+
+    async fn commit_cancellation(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        if !matches!(
+            transition.to,
+            TaskStatus::Cancelled | TaskStatus::NeedsHumanCheck
+        ) {
+            return Err(StorageError::PreconditionFailed {
+                reason: "invalid cancellation outcome".into(),
+            });
         }
+        self.commit(transition, TransitionContext::Cancellation)
+            .await
     }
 
     async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {

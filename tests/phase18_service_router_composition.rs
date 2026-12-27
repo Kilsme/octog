@@ -939,22 +939,18 @@ async fn regression_http_parent_cancel_cascades_without_waking_the_parent() {
     assert_eq!(events, 1);
 }
 
-#[tokio::test]
-async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
-    let (dir, mut service) = composition().await;
-    let pool = open(&dir.path().join("octog.db")).await.unwrap();
-    seed_cancel_tree(&pool).await;
+async fn reserve_child_a(pool: &sqlx::SqlitePool) {
     // The worker was reserved, but its process identity has not been recorded.
     sqlx::query("UPDATE tasks SET status='running' WHERE id='a'")
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
-    seed_attempt(&pool, "a", "attempt-op").await;
+    seed_attempt(pool, "a", "attempt-op").await;
     sqlx::query(
         "INSERT INTO operations (id,task_id,attempt_id,status,args_hash,tool_name,created_at)
          VALUES ('op','parent','first','Executing','hash','sys_session_send',1)",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query(
@@ -962,9 +958,17 @@ async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
          (operation_id,parent_task_id,parent_attempt_id,child_task_id,session_id,engine_id,fencing_token,seq,created_at_millis)
          VALUES ('op','parent','first','a','session','engine',1,1,1)",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
+    let (dir, mut service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    reserve_child_a(&pool).await;
     let (code, body) = send(
         router(&mut service),
         json_request(
@@ -1024,4 +1028,71 @@ async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
     .await
     .unwrap();
     assert_eq!(wakes, ["first"]);
+}
+
+#[tokio::test]
+async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfirmed() {
+    use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
+    use octog::contracts::models::TaskId;
+    use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
+
+    let (dir, mut service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    reserve_child_a(&pool).await;
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let woken = SqliteAgentInbox::new(pool.clone())
+        .deliver_and_wake(InboxDelivery {
+            parent_task_id: TaskId::new("parent"),
+            child_task_id: TaskId::new("b"),
+            key: "child-b-failed".into(),
+            kind: InboxKind::Failed,
+            timestamp_millis: 10,
+        })
+        .await
+        .unwrap();
+    assert!(woken);
+
+    // A retry must preserve the same suspension and evidence.
+    let app = router(&mut service);
+    for now in [100, 101] {
+        let (code, body) = send(
+            app.clone(),
+            json_request(
+                "POST",
+                "/api/tasks/parent/cancel",
+                json!({"cancelled_at_millis":now}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "needs_human_check");
+        assert_eq!(body["updated_at_millis"], 100);
+    }
+    let status: (String, String, String) = sqlx::query_as(
+        "SELECT p.status, a.status, o.status FROM tasks p, tasks a, operations o
+         WHERE p.id='parent' AND a.id='a' AND o.id='op'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        status,
+        (
+            "needs_human_check".into(),
+            "needs_human_check".into(),
+            "Executing".into()
+        )
+    );
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events e JOIN outbox o ON o.payload=e.payload
+         WHERE e.task_id='parent' AND e.kind='cancel_unconfirmed' AND o.topic='task.orchestration'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
 }

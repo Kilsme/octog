@@ -1373,8 +1373,7 @@ async fn build_persistent_with_registry(
         )
         .with_ask_timeout_millis(timeouts.approval_millis),
     );
-    let task_manager =
-        TaskManager::new(Arc::new(task_ledger.clone())).with_cancellation(orchestration);
+    let task_manager = orchestration.task_manager();
     let watchdog_feed = TaskWatchdogFeed::new(64);
     let watchdog = Arc::new(
         TaskWatchdog::paged(

@@ -18,7 +18,7 @@ use crate::domain::task_fsm::is_allowed;
 /// The persistent service delegates cancellation to the same tree owner as sys_cancel_task.
 #[async_trait]
 pub(crate) trait TaskCancellation: Send + Sync {
-    async fn cancel_managed(&self, request: TaskTransition) -> Result<TaskStatus, StorageError>;
+    async fn cancel_managed(&self, request: TaskTransition) -> Result<TaskRecord, StorageError>;
 }
 
 /// Runtime task management API shared by HTTP and monitoring consumers.
@@ -86,8 +86,8 @@ impl TaskManager {
 
     /// Cancels a Task through its authoritative state machine.
     ///
-    /// The repository performs a conditional `from` -> `to` update, so a concurrent status
-    /// change returns an explicit conflict instead of overwriting the newer lifecycle state.
+    /// A managed cascade validates the initial state before touching descendants,
+    /// then returns the actual result, including an existing human-check suspension.
     pub async fn cancel(
         &self,
         task_id: &TaskId,
@@ -113,15 +113,13 @@ impl TaskManager {
             outbox_topic: "task.lifecycle".to_string(),
             timestamp_millis: cancelled_at_millis,
         };
-        let status = if let Some(cancellation) = &self.cancellation {
-            cancellation.cancel_managed(request).await?
-        } else {
-            self.repository.commit_transition(request).await?;
-            TaskStatus::Cancelled
-        };
+        if let Some(cancellation) = &self.cancellation {
+            return Ok(cancellation.cancel_managed(request).await?);
+        }
+        self.repository.commit_transition(request).await?;
         Ok(TaskRecord {
             task_id: task_id.clone(),
-            status,
+            status: TaskStatus::Cancelled,
             created_at_millis: task.created_at_millis,
             updated_at_millis: cancelled_at_millis,
         })

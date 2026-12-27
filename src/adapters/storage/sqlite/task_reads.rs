@@ -116,7 +116,11 @@ impl WatchdogRepository for SqliteTaskLedger {
         if observed_updated_at > cutoff {
             return Ok(TaskTransitionOutcome::Stale);
         }
-        self.transition(transition, Some(observed_updated_at)).await
+        self.transition(
+            transition,
+            super::TransitionContext::Timeout(observed_updated_at),
+        )
+        .await
     }
 }
 
