@@ -275,6 +275,8 @@ impl Harnesses {
         let agents = resolver.list();
         let declaration_only = matches!(self, Self::Declarations(_));
         SessionInfo {
+            // Worker status never establishes confinement of the brain.
+            brain_readiness: false,
             spawnable_agents: agents
                 .iter()
                 .filter(|agent| self.check(&agent.executor.config.harness, false).is_ok())
@@ -323,6 +325,8 @@ fn run_dispatch_uses_worker_readiness_independently_of_the_brain() {
 /// Result of `sys_session_get_info`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionInfo {
+    /// Only a verified brain session may set this independently of worker readiness.
+    pub brain_readiness: bool,
     /// Declared agents that may be spawned, ordered by name.
     pub spawnable_agents: Vec<String>,
     /// Compatibility key to true or an admission failure category.
@@ -649,6 +653,23 @@ where
             .unwrap_or(&Harnesses::Declarations(BTreeMap::new()))
             .session_info(self.agents.as_ref());
         info.declared_package_harnesses = self.declared_package_harnesses.clone();
+        if self.harnesses.is_none() {
+            // Preserve the declaration-only service's existing queueing semantics.
+            // Discovery must not expose a package declaration as a ready worker.
+            info.configured_harnesses = self
+                .declared_package_harnesses
+                .iter()
+                .map(|(key, status)| {
+                    let status = match status {
+                        ReadinessStatus::Ready => {
+                            ReadinessStatus::NotReady(ReadinessReason::NeedsAuth)
+                        }
+                        ReadinessStatus::NotReady(reason) => ReadinessStatus::NotReady(*reason),
+                    };
+                    (key.clone(), status)
+                })
+                .collect();
+        }
         info
     }
 
@@ -1340,7 +1361,7 @@ impl ToolExecutor for SystemToolRouter {
 /// Registers the seven `sys_*` tools (RFC §1.5) in an internal tool registry.
 ///
 /// Every tool is Task-Track-only: the Interactive Track is read-only and no `sys_*` tool
-/// is a chat tool. The three read-only tools carry `SideEffect::None`; the rest may mutate
+/// is a chat tool. The two read-only tools carry `SideEffect::None`; the rest may mutate
 /// state and therefore require a named policy before they run.
 pub fn register_sys_tools(registry: &mut crate::kernel::tool_registry::InternalToolRegistry) {
     use crate::contracts::permissions::PermissionLevel;
@@ -1371,7 +1392,7 @@ pub fn register_sys_tools(registry: &mut crate::kernel::tool_registry::InternalT
         (
             tool_names::READ_INBOX,
             "Read and consume the caller's unread orchestration inbox.",
-            read_only,
+            potential,
         ),
         (
             tool_names::SESSION_GET_INFO,

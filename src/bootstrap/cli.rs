@@ -63,6 +63,8 @@ pub fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
             println!(
                 "{}",
                 serde_json::json!({
+                    "brain_readiness": report.info.brain_readiness,
+                    "configured_harnesses": report.info.configured_harnesses,
                     "declared_package_harnesses": report.info.declared_package_harnesses
                 })
             );
