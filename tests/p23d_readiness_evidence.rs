@@ -26,6 +26,7 @@ fn bundle(root: &Path, preset: &AcpPreset) -> (PathBuf, PathBuf) {
     let binary = name.rsplit('/').next().unwrap();
     fs::create_dir_all(package.join("dist")).unwrap();
     fs::create_dir_all(modules.join("dependency/node_modules/transitive")).unwrap();
+    fs::create_dir_all(modules.join("dependency/node_modules/.bin")).unwrap();
     fs::write(
         package.join("package.json"),
         json!({
@@ -35,6 +36,12 @@ fn bundle(root: &Path, preset: &AcpPreset) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     fs::write(package.join("dist/entry.js"), b"fixture entry").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        package.join("dist/entry.js"),
+        modules.join("dependency/node_modules/.bin/transitive"),
+    )
+    .unwrap();
     fs::write(
         modules.join("dependency/node_modules/transitive/index.js"),
         b"fixture dependency",

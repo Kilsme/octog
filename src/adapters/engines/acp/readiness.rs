@@ -128,7 +128,11 @@ pub struct BridgeArtifact {
 
 impl BridgeArtifact {
     /// Resolve a single cached node_modules tree. Reject links, special files,
-    /// non-UTF-8 paths and unreadable subtrees instead of hashing partial input.
+    /// non-UTF-8 paths and unreadable subtrees instead of hashing partial
+    /// input. npm creates `.bin` launcher links (symlinks on Unix, scripts on
+    /// Windows); they are discovery shims and never launched, so every level
+    /// of `.bin` is excluded while the manifest-selected entry point is
+    /// attested directly.
     pub fn resolve(
         preset: &AcpPreset,
         modules: &Path,
@@ -147,6 +151,9 @@ impl BridgeArtifact {
             for child in fs::read_dir(dir).map_err(|_| AttestationFailed)? {
                 let path = child.map_err(|_| AttestationFailed)?.path();
                 if regular_metadata(&path)?.is_dir() {
+                    if path.file_name().is_some_and(|name| name == ".bin") {
+                        continue;
+                    }
                     pending.push(path);
                     continue;
                 }
