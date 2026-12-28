@@ -893,24 +893,28 @@ impl ToolOperationLedger for SqliteOperationLedger {
         let mut tx = begin_immediate(&self.pool).await?;
         // BEGIN IMMEDIATE serializes this comparison with the insert. A probe
         // binds one terminal outcome even if a second request changes call id.
-        let existing = sqlx::query_scalar::<_, bool>(
+        let comparison = if row.source == DenialSource::Probe {
             "SELECT session_hash = ?1 AND call_hash = ?2 AND tool_hash = ?3
                     AND input_hash = ?4 AND exit_class = ?5
-             FROM permission_denials WHERE source = ?6 AND scope_hash = ?7 AND (
-                (source = 'probe' AND (exit_class = 'PROBE_STARTED') = (?5 = 'PROBE_STARTED'))
-                OR (call_hash <> '' AND session_hash = ?1 AND call_hash = ?2)
-             )",
-        )
-        .bind(&row.session_hash)
-        .bind(call)
-        .bind(&row.tool_hash)
-        .bind(&row.input_hash)
-        .bind(exit)
-        .bind(source)
-        .bind(&row.scope_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_row)?;
+             FROM permission_denials WHERE source = ?6 AND scope_hash = ?7
+               AND (exit_class = 'PROBE_STARTED') = (?5 = 'PROBE_STARTED')"
+        } else {
+            // An ACP engine can serve many sessions. Use the full call key.
+            "SELECT tool_hash = ?3 AND input_hash = ?4 AND exit_class = ?5
+             FROM permission_denials WHERE source = ?6 AND scope_hash = ?7
+               AND session_hash = ?1 AND call_hash = ?2"
+        };
+        let existing = sqlx::query_scalar::<_, bool>(comparison)
+            .bind(&row.session_hash)
+            .bind(call)
+            .bind(&row.tool_hash)
+            .bind(&row.input_hash)
+            .bind(exit)
+            .bind(source)
+            .bind(&row.scope_hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_row)?;
         if let Some(identical) = existing {
             if !identical {
                 tx.rollback().await.map_err(unavailable)?;

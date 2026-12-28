@@ -30,11 +30,13 @@ CREATE UNIQUE INDEX idx_denial_call ON permission_denials(source, scope_hash, se
 CREATE TRIGGER denial_no_replace BEFORE INSERT ON permission_denials
 WHEN EXISTS (
     SELECT 1 FROM permission_denials
-    WHERE source = NEW.source AND scope_hash = NEW.scope_hash AND (
-        (source = 'probe' AND (exit_class = 'PROBE_STARTED') = (NEW.exit_class = 'PROBE_STARTED'))
-        OR (call_hash <> '' AND session_hash = NEW.session_hash AND call_hash = NEW.call_hash)
-    )
-)
+    WHERE source = NEW.source AND scope_hash = NEW.scope_hash
+      AND session_hash = NEW.session_hash AND call_hash = NEW.call_hash AND call_hash <> ''
+) OR (NEW.source = 'probe' AND EXISTS (
+    SELECT 1 FROM permission_denials
+    WHERE source = 'probe' AND scope_hash = NEW.scope_hash
+      AND (exit_class = 'PROBE_STARTED') = (NEW.exit_class = 'PROBE_STARTED')
+))
 BEGIN
     SELECT RAISE(ABORT, 'permission audit binding already exists');
 END;
@@ -45,6 +47,7 @@ WHEN NEW.source = 'probe' AND NEW.exit_class <> 'PROBE_STARTED' AND NOT EXISTS (
     WHERE source = 'probe' AND scope_hash = NEW.scope_hash AND session_hash = NEW.session_hash
       AND exit_class = 'PROBE_STARTED'
       AND (NEW.exit_class = 'DENIED_UNVERIFIABLE_TOOL' OR tool_hash = NEW.tool_hash)
+      AND (NEW.exit_class <> 'NOT_ATTEMPTED' OR input_hash = NEW.input_hash)
 )
 BEGIN
     SELECT RAISE(ABORT, 'probe has no matching attempt');

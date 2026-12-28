@@ -383,6 +383,12 @@ async fn permission_denials_preserve_v22_operations_and_reject_conflicting_repla
         .append_permission_denial(attempt.clone())
         .await
         .unwrap();
+    let unrelated = PermissionDenial {
+        input_hash: "f".repeat(64),
+        exit: DenialExit::NotAttempted,
+        ..attempt.clone()
+    };
+    assert!(ledger.append_permission_denial(unrelated).await.is_err());
     ledger
         .append_permission_denial(terminal.clone())
         .await
