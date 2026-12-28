@@ -364,3 +364,53 @@ async fn a_content_filter_finish_reason_is_not_a_completed_answer() {
         other => panic!("a filtered turn must not succeed: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn regression_eof_without_a_terminal_frame_fails_and_rolls_back() {
+    use octog::contracts::events::AgentEvent;
+    let partial = json!({"choices":[{"delta":{"content":"partial"},"finish_reason":null}]});
+    let provider = FakeProvider::start(vec![
+        Reply::RawSse(format!("data: {partial}\n\n")),
+        Reply::Sse(vec![text_frame("ok")]),
+    ])
+    .await;
+    let session = engine_at(&provider, Duration::from_secs(5))
+        .create_session(options())
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let result = session.prompt("first".into(), tx).await;
+    assert!(
+        matches!(result, Err(AgentError::Protocol { .. })),
+        "{result:?}"
+    );
+    assert!(matches!(
+        rx.recv().await,
+        Some(AgentEvent::TextDelta { .. })
+    ));
+    assert!(matches!(rx.recv().await, Some(AgentEvent::Failed { .. })));
+    assert!(rx.recv().await.is_none());
+
+    let (tx, _rx) = mpsc::channel(8);
+    assert_eq!(session.prompt("second".into(), tx).await.unwrap(), "ok");
+    let bodies = provider.requests();
+    assert_eq!(bodies[1]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(bodies[1]["messages"][0]["content"], "second");
+}
+
+#[tokio::test]
+async fn regression_eof_flushes_a_terminal_frame_without_a_newline() {
+    let delta = json!({"choices":[{"delta":{"content":"ok"}}]});
+    for body in [
+        format!("data: {delta}\n\ndata: [DONE]"),
+        format!("data: {}", text_frame("ok")),
+    ] {
+        let provider = FakeProvider::start(vec![Reply::RawSse(body)]).await;
+        let session = engine_at(&provider, Duration::from_secs(5))
+            .create_session(options())
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        assert_eq!(session.prompt("hello".into(), tx).await.unwrap(), "ok");
+    }
+}

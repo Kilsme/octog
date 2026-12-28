@@ -553,6 +553,14 @@ async fn c06_park_releases_locks_and_wake_is_coalesced() {
         .await
         .unwrap();
     assert_eq!(locks, 0, "parking must release the parent's locks");
+    assert_eq!(
+        waits
+            .wake(&TaskId::new("parent"), &AttemptId::new("stale"), 19)
+            .await
+            .unwrap(),
+        WakeOutcome::NotParked
+    );
+    assert_eq!(status(&pool, "parent").await, "waiting_children");
 
     assert_eq!(
         waits
@@ -1079,4 +1087,84 @@ async fn c17_task_ledger_refuses_waiting_children_to_completed() {
 
 async fn status_enum(pool: &SqlitePool, id: &str) -> TaskStatus {
     TaskStatus::parse(&status(pool, id).await).expect("known status")
+}
+
+#[tokio::test]
+async fn regression_cancel_commit_refuses_a_pending_child() {
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    // Simulate a child created after the caller enumerated the descendants.
+    let result = SqliteTaskLedger::new(pool.clone())
+        .commit_transition(octog::contracts::ports::TaskTransition {
+            task_id: TaskId::new("parent"),
+            from: TaskStatus::Running,
+            to: TaskStatus::Cancelled,
+            event_kind: "task.cancelled".into(),
+            event_payload: "{}".into(),
+            outbox_event_id: "cancel-parent".into(),
+            outbox_topic: "task.lifecycle".into(),
+            timestamp_millis: 10,
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(octog::contracts::errors::StorageError::Conflict { .. })
+    ));
+    assert_eq!(status(&pool, "parent").await, "running");
+    assert_eq!(status(&pool, "child").await, "queued");
+}
+
+#[tokio::test]
+async fn review_late_wake_requires_a_cascade_and_a_suspended_child() {
+    use octog::contracts::errors::StorageError;
+    use octog::contracts::ports::TaskTransition;
+
+    let (pool, _temp) = pool().await;
+    create_queued_child(&pool).await;
+    let ledger = SqliteTaskLedger::new(pool.clone());
+    let waits = SqliteParentWaitRepository::new(pool.clone());
+    let parent = TaskId::new("parent");
+    let attempt = AttemptId::new("att");
+    let wait = ParentWait {
+        parent_task_id: parent.clone(),
+        parent_attempt_id: attempt.clone(),
+        deadline_millis: 5000,
+    };
+    assert_eq!(waits.park(wait, 10).await.unwrap(), ParkOutcome::Parked);
+    let request = TaskTransition {
+        task_id: parent.clone(),
+        from: TaskStatus::WaitingChildren,
+        to: TaskStatus::NeedsHumanCheck,
+        event_kind: "cancel_unconfirmed".into(),
+        event_payload: "{}".into(),
+        outbox_event_id: "late-cancel".into(),
+        outbox_topic: "task.orchestration".into(),
+        timestamp_millis: 30,
+    };
+    // A wake lands between the orchestrator's last read and the ledger transaction.
+    assert_eq!(
+        waits.wake(&parent, &attempt, 20).await.unwrap(),
+        WakeOutcome::Woken
+    );
+    assert!(matches!(
+        ledger.commit_cancellation(request.clone()).await,
+        Err(StorageError::PreconditionFailed { .. })
+    ));
+    sqlx::query("UPDATE tasks SET status='needs_human_check' WHERE id='child'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // An ordinary transition cannot opt into the exception by copying the event name.
+    let ordinary = TaskTransition {
+        from: TaskStatus::Queued,
+        ..request.clone()
+    };
+    assert!(matches!(
+        ledger.commit_transition(ordinary).await,
+        Err(StorageError::PreconditionFailed { .. })
+    ));
+    assert_eq!(status(&pool, "parent").await, "queued");
+    ledger.commit_cancellation(request).await.unwrap();
+    assert_eq!(status(&pool, "parent").await, "needs_human_check");
 }

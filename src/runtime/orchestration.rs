@@ -25,11 +25,11 @@ use crate::contracts::orchestration::{
     CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, DriftVerdict,
     InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
     ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
-    SubTaskLineage, SubTaskRepository, WakeOutcome, WorkerLauncher, WorktreeBaseline,
+    SubTaskLineage, SubTaskRepository, WorkerLauncher, WorktreeBaseline,
     WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
-    OperationOutcome, StoredTaskEvent, TaskRepository, TaskTransition, ToolCallOutcome,
+    OperationOutcome, StoredTaskEvent, TaskRecord, TaskRepository, TaskTransition, ToolCallOutcome,
     ToolCallRequest, ToolExecutor,
 };
 use crate::kernel::policy_scope::current_tool_scope;
@@ -478,6 +478,33 @@ pub enum SendRefusal {
     Storage(#[from] crate::contracts::errors::StorageError),
 }
 
+enum CancelOrigin {
+    Management(TaskTransition),
+    Tool,
+    Descendant,
+}
+
+#[async_trait]
+impl<S, I, W, T> crate::runtime::task_manager::TaskCancellation for SubTaskOrchestrator<S, I, W, T>
+where
+    S: SubTaskRepository,
+    I: AgentInbox,
+    W: ParentWaitRepository,
+    T: TaskRepository,
+{
+    async fn cancel_managed(&self, request: TaskTransition) -> Result<TaskRecord, StorageError> {
+        let task_id = request.task_id.clone();
+        // Reject a stale management request before any stop request or child write.
+        if self.tasks.get(&task_id).await?.status != request.from {
+            return Err(StorageError::Conflict {
+                resource: format!("task {task_id} changed before cancellation"),
+            });
+        }
+        self.cancel_tree(&task_id, CancelOrigin::Management(request))
+            .await
+    }
+}
+
 impl<S, I, W, T> SubTaskOrchestrator<S, I, W, T>
 where
     S: SubTaskRepository,
@@ -485,6 +512,16 @@ where
     W: ParentWaitRepository,
     T: TaskRepository,
 {
+    /// Builds task management over the same ledger and cancellation cascade as the tools.
+    pub fn task_manager(self: &Arc<Self>) -> crate::runtime::task_manager::TaskManager
+    where
+        Self: 'static,
+        T: 'static,
+    {
+        crate::runtime::task_manager::TaskManager::new(self.tasks.clone())
+            .with_cancellation(self.clone())
+    }
+
     // Preserve simple names when the last separator unambiguously identifies the
     // title. For all other slots hash the unmodified pair, including non-ASCII titles.
     // A digest ID has no dash, so it cannot alias a simple parent-title pair.
@@ -710,54 +747,69 @@ where
                 outcome: "already-terminal",
             });
         }
-        let outcome = self.cancel_tree(&task_id).await?;
+        let result = self.cancel_tree(&task_id, CancelOrigin::Tool).await?;
+        let outcome = match result.status {
+            TaskStatus::Cancelled => "cancelled",
+            TaskStatus::NeedsHumanCheck => "needs-human-check",
+            _ => "already-terminal",
+        };
         Ok(CancelTaskResult { task_id, outcome })
     }
 
     /// Stops the worker of `task_id` and of every non-terminal descendant, depth first.
     ///
-    /// Returns `"cancelled"` when every stop was confirmed, otherwise `"needs-human-check"`.
     /// A Task whose worker cannot be confirmed stopped goes to `NeedsHumanCheck` and keeps its
     /// worktree; that failure propagates to the root of the cancel so the operator sees it.
     async fn cancel_tree(
         &self,
         task_id: &TaskId,
-    ) -> Result<&'static str, crate::contracts::errors::StorageError> {
+        origin: CancelOrigin,
+    ) -> Result<TaskRecord, StorageError> {
         let mut confirmed_all = true;
         for child in self.subtasks.children(task_id).await? {
             let status = self.tasks.get(&child.task_id).await?.status;
             if !status.is_terminal() {
-                let outcome = Box::pin(self.cancel_tree(&child.task_id)).await?;
-                if outcome != "cancelled" {
-                    confirmed_all = false;
-                }
+                let outcome =
+                    Box::pin(self.cancel_tree(&child.task_id, CancelOrigin::Descendant)).await?;
+                confirmed_all &= outcome.status.is_terminal();
             }
         }
+        // A sibling failure may have woken the parent during another child's stop.
+        // Complete the cancellation against the new state without restarting the cascade.
         let task = self.tasks.get(task_id).await?;
         if task.status.is_terminal() {
-            return Ok("cancelled");
+            return Ok(task);
         }
+        let now = match &origin {
+            CancelOrigin::Management(request) => request.timestamp_millis,
+            _ => (self.clock)(),
+        };
         let dispatch = self.subtasks.latest_dispatch(task_id).await?;
-        let verdict = match dispatch {
-            // Never dispatched: nothing was ever started, so nothing can be alive.
-            None => StopVerdict::Confirmed,
-            Some(_) => {
-                // Request the stop; the verdict below is what authorizes the terminal state.
-                if let Some(worker) = self.stops.evidence(task_id).await?
-                    && let Some(launcher) = &self.launcher
-                {
+        let verdict = if let Some(active) = &dispatch {
+            // A crash between reservation and the evidence write does not prove a stop.
+            if let Some(worker) = self.stops.evidence(task_id).await?
+                && worker.operation_id == active.operation_id
+            {
+                if let Some(launcher) = &self.launcher {
                     let _ = launcher
                         .terminate(&LaunchedWorker {
                             pid: worker.pid,
-                            process_start: worker.process_start.clone(),
+                            process_start: worker.process_start,
                         })
                         .await;
                 }
                 self.await_stop_verdict(task_id).await?
+            } else {
+                StopVerdict::Unconfirmed
             }
+        } else {
+            // Never dispatched: no worker was started.
+            StopVerdict::Confirmed
         };
-        let now = (self.clock)();
         if verdict != StopVerdict::Confirmed || !confirmed_all {
+            if task.status == TaskStatus::NeedsHumanCheck {
+                return Ok(task);
+            }
             let reason = if verdict != StopVerdict::Confirmed {
                 "cancel requested but the worker stop is unconfirmed"
             } else {
@@ -769,7 +821,7 @@ where
             })
             .to_string();
             self.tasks
-                .commit_transition(TaskTransition {
+                .commit_cancellation(TaskTransition {
                     task_id: task_id.clone(),
                     from: task.status,
                     to: TaskStatus::NeedsHumanCheck,
@@ -784,10 +836,19 @@ where
                 })
                 .await?;
             // The worktree is kept: its uncommitted state is the evidence a human needs.
-            return Ok("needs-human-check");
+            return Ok(TaskRecord {
+                status: TaskStatus::NeedsHumanCheck,
+                updated_at_millis: now,
+                ..task
+            });
         }
-        self.tasks
-            .commit_transition(TaskTransition {
+        let wake_parent = !matches!(origin, CancelOrigin::Descendant);
+        let transition = match origin {
+            CancelOrigin::Management(request) => TaskTransition {
+                from: task.status,
+                ..request
+            },
+            _ => TaskTransition {
                 task_id: task_id.clone(),
                 from: task.status,
                 to: TaskStatus::Cancelled,
@@ -796,11 +857,12 @@ where
                 outbox_event_id: format!("cancel-confirmed-{task_id}"),
                 outbox_topic: "task.orchestration".to_string(),
                 timestamp_millis: now,
-            })
-            .await?;
+            },
+        };
+        self.tasks.commit_cancellation(transition).await?;
         // The dispatch ends with the Task, under its fencing token; the child Attempt is
         // closed in the same transaction so a later dispatch of the child is not Busy.
-        if let Some(dispatch) = dispatch {
+        if let Some(dispatch) = &dispatch {
             self.subtasks
                 .complete_dispatch(
                     &dispatch.operation_id,
@@ -813,7 +875,8 @@ where
         // Only a confirmed stop authorizes reclaiming the worktree (RFC §2.6 item 1). A
         // worktree that cannot be removed (uncommitted changes) is kept, never forced: its
         // content may be exactly what a human needs to see.
-        if let Some(worktrees) = &self.worktrees
+        if dispatch.is_some()
+            && let Some(worktrees) = &self.worktrees
             && let Err(error) = worktrees.remove(task_id).await
         {
             tracing::warn!(
@@ -822,8 +885,13 @@ where
                 "a cancelled child keeps its worktree: the reclaim was refused"
             );
         }
-        let _ = self.on_child_terminal(task_id, TaskStatus::Cancelled).await;
-        Ok("cancelled")
+        self.notify_parent(task_id, TaskStatus::Cancelled, wake_parent)
+            .await?;
+        Ok(TaskRecord {
+            status: TaskStatus::Cancelled,
+            updated_at_millis: now,
+            ..task
+        })
     }
 
     /// Drift Check (RFC 0006 §2.6 item 4, C-14): compares the child's worktree with its
@@ -1197,6 +1265,15 @@ where
         child_task_id: &TaskId,
         status: TaskStatus,
     ) -> Result<bool, crate::contracts::errors::StorageError> {
+        self.notify_parent(child_task_id, status, true).await
+    }
+
+    async fn notify_parent(
+        &self,
+        child_task_id: &TaskId,
+        status: TaskStatus,
+        wake_parent: bool,
+    ) -> Result<bool, StorageError> {
         let Some(lineage) = self.subtasks.lineage(child_task_id).await? else {
             return Ok(false);
         };
@@ -1206,30 +1283,22 @@ where
             TaskStatus::NeedsHumanCheck => InboxKind::NeedsHumanCheck,
             _ => return Ok(false),
         };
-        let now = (self.clock)();
-        self.inbox
-            .deliver(InboxDelivery {
-                parent_task_id: lineage.parent_task_id.clone(),
-                key: format!("child-{child_task_id}-{}", kind.as_str()),
-                child_task_id: child_task_id.clone(),
-                kind,
-                timestamp_millis: now,
-            })
-            .await?;
-        if !kind.wakes_parent() {
-            return Ok(false);
+        // Lineage records the creating attempt. A sibling can already have woken that
+        // attempt, so the store resolves the active wait at delivery time.
+        let delivery = InboxDelivery {
+            parent_task_id: lineage.parent_task_id,
+            key: format!("child-{child_task_id}-{}", kind.as_str()),
+            child_task_id: child_task_id.clone(),
+            kind,
+            timestamp_millis: (self.clock)(),
+        };
+        if wake_parent {
+            self.inbox.deliver_and_wake(delivery).await
+        } else {
+            // Preserve the inbox record without requeueing a parent being cancelled.
+            self.inbox.deliver(delivery).await?;
+            Ok(false)
         }
-        let siblings = self.subtasks.children(&lineage.parent_task_id).await?;
-        let all_terminal = !has_pending_children(&self.tasks, &siblings).await?;
-        let should_wake = kind == InboxKind::Failed || all_terminal;
-        if !should_wake {
-            return Ok(false);
-        }
-        Ok(self
-            .waits
-            .wake(&lineage.parent_task_id, &lineage.parent_attempt_id, now)
-            .await?
-            == WakeOutcome::Woken)
     }
 
     /// Reads and consumes the parent's unread inbox entries.

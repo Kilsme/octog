@@ -644,3 +644,63 @@ async fn recovery_outbox_failure_rolls_back_state_and_event() {
         .unwrap();
     assert_eq!(events, 0);
 }
+
+#[tokio::test]
+async fn regression_restart_after_success_only_suspends_an_unfinished_attempt() {
+    for finished in [false, true] {
+        let (pool, temp) = pool().await;
+        seed_task(&pool, "task", "running").await;
+        seed_granted_approval(&pool, "task").await;
+        let ops = SqliteOperationLedger::new(pool.clone());
+        ops.begin_execution(execution_request("task", "ticket"))
+            .await
+            .unwrap();
+        ops.complete_execution(OperationCompletion {
+            operation_id: OperationId::new("operation"),
+            outcome: OperationOutcome::Succeeded,
+            result_json: Some("{}".into()),
+            event_kind: "OperationSucceeded".into(),
+            event_payload: "{}".into(),
+            outbox_event_id: Some("operation-result".into()),
+            outbox_topic: Some("operations".into()),
+            timestamp_millis: 3,
+        })
+        .await
+        .unwrap();
+        if finished {
+            sqlx::query("UPDATE attempts SET ended_at = 4 WHERE id = 'attempt'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+                 VALUES ('next', 'task', 'session', 'retry', 5)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+        // The occupied port stops the real service immediately after startup reconciliation.
+        for _ in 0..2 {
+            start_with_grant(temp.path(), "{}", 4);
+            let db = open(&temp.path().join("octog.db")).await.unwrap();
+            assert_eq!(operation_status(&db, "operation").await, "Succeeded");
+            let expected = if finished {
+                "queued"
+            } else {
+                "needs_human_check"
+            };
+            assert_eq!(task_status(&db, "task").await, expected);
+            let published: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM task_events e JOIN outbox o ON o.payload=e.payload
+                 WHERE e.task_id='task' AND e.kind='reconciled' AND o.topic='task.lifecycle'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(published, 1);
+            db.close().await;
+        }
+    }
+}

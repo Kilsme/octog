@@ -868,3 +868,231 @@ async fn startup_still_validates_tasks_beyond_the_first_row() {
         Err(octog::contracts::errors::StorageError::Corrupt { .. })
     ));
 }
+
+async fn seed_cancel_tree(pool: &sqlx::SqlitePool) {
+    seed_stale_running_task(pool, "parent").await;
+    seed_attempt(pool, "parent", "first").await;
+    sqlx::query("UPDATE tasks SET status='waiting_children' WHERE id='parent'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO parent_waits (parent_task_id,parent_attempt_id,deadline_millis,created_at_millis)
+         VALUES ('parent','first',1000,1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (id, status) in [("a", "queued"), ("b", "queued"), ("done", "completed")] {
+        sqlx::query("INSERT INTO tasks (id,status,created_at,updated_at) VALUES (?,?,1,1)")
+            .bind(id)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO subtasks
+             (task_id,parent_task_id,parent_attempt_id,root_task_id,title,agent,purpose,snapshot_hash,created_at_millis)
+             VALUES (?1,'parent','first','parent',?1,'peer','implement','snap',1)",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn regression_http_parent_cancel_cascades_without_waking_the_parent() {
+    let (dir, mut service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    let app = router(&mut service);
+    let (code, body) = send(
+        app,
+        json_request(
+            "POST",
+            "/api/tasks/parent/cancel",
+            json!({"cancelled_at_millis":100}),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], "cancelled");
+    assert_eq!(body["updated_at_millis"], 100);
+    let states: Vec<String> = sqlx::query_scalar("SELECT status FROM tasks ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(states, ["cancelled", "cancelled", "completed", "cancelled"]);
+    let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM parent_wakes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(wakes, 0);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events WHERE task_id='parent' AND kind='task.cancelled'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+}
+
+async fn reserve_child_a(pool: &sqlx::SqlitePool) {
+    // The worker was reserved, but its process identity has not been recorded.
+    sqlx::query("UPDATE tasks SET status='running' WHERE id='a'")
+        .execute(pool)
+        .await
+        .unwrap();
+    seed_attempt(pool, "a", "attempt-op").await;
+    sqlx::query(
+        "INSERT INTO operations (id,task_id,attempt_id,status,args_hash,tool_name,created_at)
+         VALUES ('op','parent','first','Executing','hash','sys_session_send',1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatches
+         (operation_id,parent_task_id,parent_attempt_id,child_task_id,session_id,engine_id,fencing_token,seq,created_at_millis)
+         VALUES ('op','parent','first','a','session','engine',1,1,1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn regression_http_parent_cancel_preserves_an_unconfirmed_dispatch() {
+    let (dir, mut service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    reserve_child_a(&pool).await;
+    let (code, body) = send(
+        router(&mut service),
+        json_request(
+            "POST",
+            "/api/tasks/parent/cancel",
+            json!({"cancelled_at_millis":100}),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], "needs_human_check");
+    let states: Vec<String> = sqlx::query_scalar("SELECT status FROM tasks ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        states,
+        [
+            "needs_human_check",
+            "cancelled",
+            "completed",
+            "needs_human_check"
+        ]
+    );
+    let op: String = sqlx::query_scalar("SELECT status FROM operations WHERE id='op'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op, "Executing");
+}
+
+#[tokio::test]
+async fn regression_http_child_cancel_wakes_its_waiting_parent_only_once() {
+    let (dir, mut service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    let (code, body) = send(
+        router(&mut service),
+        json_request(
+            "POST",
+            "/api/tasks/a/cancel",
+            json!({"cancelled_at_millis":100}),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], "cancelled");
+    let states: Vec<String> = sqlx::query_scalar("SELECT status FROM tasks ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(states, ["cancelled", "queued", "completed", "queued"]);
+    let wakes: Vec<String> = sqlx::query_scalar(
+        "SELECT parent_attempt_id FROM parent_wakes WHERE parent_task_id='parent'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wakes, ["first"]);
+}
+
+#[tokio::test]
+async fn review_queued_parent_requires_review_when_a_descendant_stop_is_unconfirmed() {
+    use octog::adapters::storage::sqlite::orchestration::SqliteAgentInbox;
+    use octog::contracts::models::TaskId;
+    use octog::contracts::orchestration::{AgentInbox, InboxDelivery, InboxKind};
+
+    let (dir, mut service) = composition().await;
+    let pool = open(&dir.path().join("octog.db")).await.unwrap();
+    seed_cancel_tree(&pool).await;
+    reserve_child_a(&pool).await;
+    sqlx::query("UPDATE tasks SET status='failed' WHERE id='b'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let woken = SqliteAgentInbox::new(pool.clone())
+        .deliver_and_wake(InboxDelivery {
+            parent_task_id: TaskId::new("parent"),
+            child_task_id: TaskId::new("b"),
+            key: "child-b-failed".into(),
+            kind: InboxKind::Failed,
+            timestamp_millis: 10,
+        })
+        .await
+        .unwrap();
+    assert!(woken);
+
+    // A retry must preserve the same suspension and evidence.
+    let app = router(&mut service);
+    for now in [100, 101] {
+        let (code, body) = send(
+            app.clone(),
+            json_request(
+                "POST",
+                "/api/tasks/parent/cancel",
+                json!({"cancelled_at_millis":now}),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "needs_human_check");
+        assert_eq!(body["updated_at_millis"], 100);
+    }
+    let status: (String, String, String) = sqlx::query_as(
+        "SELECT p.status, a.status, o.status FROM tasks p, tasks a, operations o
+         WHERE p.id='parent' AND a.id='a' AND o.id='op'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        status,
+        (
+            "needs_human_check".into(),
+            "needs_human_check".into(),
+            "Executing".into()
+        )
+    );
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events e JOIN outbox o ON o.payload=e.payload
+         WHERE e.task_id='parent' AND e.kind='cancel_unconfirmed' AND o.topic='task.orchestration'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+}

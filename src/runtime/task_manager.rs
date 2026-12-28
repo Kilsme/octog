@@ -8,24 +8,24 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::contracts::errors::TaskError;
+use crate::contracts::errors::{StorageError, TaskError};
 use crate::contracts::models::{TaskId, TaskStatus};
 use crate::contracts::ports::{
     CreateTaskRequest, TaskManagement, TaskRecord, TaskRepository, TaskTransition,
 };
 use crate::domain::task_fsm::is_allowed;
 
-/// Runtime task management API shared by future HTTP and monitoring consumers.
-pub struct TaskManager {
-    repository: Arc<dyn TaskRepository>,
+/// The persistent service delegates cancellation to the same tree owner as sys_cancel_task.
+#[async_trait]
+pub(crate) trait TaskCancellation: Send + Sync {
+    async fn cancel_managed(&self, request: TaskTransition) -> Result<TaskRecord, StorageError>;
 }
 
-impl Clone for TaskManager {
-    fn clone(&self) -> Self {
-        Self {
-            repository: self.repository.clone(),
-        }
-    }
+/// Runtime task management API shared by HTTP and monitoring consumers.
+#[derive(Clone)]
+pub struct TaskManager {
+    repository: Arc<dyn TaskRepository>,
+    cancellation: Option<Arc<dyn TaskCancellation>>,
 }
 
 impl std::fmt::Debug for TaskManager {
@@ -39,7 +39,15 @@ impl std::fmt::Debug for TaskManager {
 impl TaskManager {
     /// Creates a manager over the task persistence boundary.
     pub fn new(repository: Arc<dyn TaskRepository>) -> Self {
-        Self { repository }
+        Self {
+            repository,
+            cancellation: None,
+        }
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancellation: Arc<dyn TaskCancellation>) -> Self {
+        self.cancellation = Some(cancellation);
+        self
     }
 
     /// Creates and persists a Task.
@@ -78,8 +86,8 @@ impl TaskManager {
 
     /// Cancels a Task through its authoritative state machine.
     ///
-    /// The repository performs a conditional `from` -> `to` update, so a concurrent status
-    /// change returns an explicit conflict instead of overwriting the newer lifecycle state.
+    /// A managed cascade validates the initial state before touching descendants,
+    /// then returns the actual result, including an existing human-check suspension.
     pub async fn cancel(
         &self,
         task_id: &TaskId,
@@ -95,19 +103,20 @@ impl TaskManager {
             });
         }
 
-        self.repository
-            .commit_transition(TaskTransition {
-                task_id: task_id.clone(),
-                from: task.status,
-                to: TaskStatus::Cancelled,
-                event_kind: "task.cancelled".to_string(),
-                event_payload: json!({ "task_id": task_id.as_str() }).to_string(),
-                outbox_event_id: format!("task-cancelled-{}", task_id.as_str()),
-                outbox_topic: "task.lifecycle".to_string(),
-                timestamp_millis: cancelled_at_millis,
-            })
-            .await
-            .map_err(TaskError::from)?;
+        let request = TaskTransition {
+            task_id: task_id.clone(),
+            from: task.status,
+            to: TaskStatus::Cancelled,
+            event_kind: "task.cancelled".to_string(),
+            event_payload: json!({ "task_id": task_id.as_str() }).to_string(),
+            outbox_event_id: format!("task-cancelled-{}", task_id.as_str()),
+            outbox_topic: "task.lifecycle".to_string(),
+            timestamp_millis: cancelled_at_millis,
+        };
+        if let Some(cancellation) = &self.cancellation {
+            return Ok(cancellation.cancel_managed(request).await?);
+        }
+        self.repository.commit_transition(request).await?;
         Ok(TaskRecord {
             task_id: task_id.clone(),
             status: TaskStatus::Cancelled,

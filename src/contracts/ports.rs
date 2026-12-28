@@ -449,6 +449,18 @@ pub trait TaskRepository: Send + Sync {
         transition: TaskTransition,
     ) -> Result<CommittedTaskTransition, StorageError>;
 
+    /// Commits the outcome of a stop cascade after its initial status check.
+    ///
+    /// A concurrent child wake may move the parent from WaitingChildren to Queued.
+    /// Stores with child orchestration must recheck that wake and any unconfirmed
+    /// descendant under the write lock (RFC 0006 §2.4). Other stores use the usual CAS.
+    async fn commit_cancellation(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        self.commit_transition(transition).await
+    }
+
     /// Creates a Task with the requested initial status.
     ///
     /// A duplicate id is a storage conflict; implementations must not overwrite an existing

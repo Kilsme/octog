@@ -361,6 +361,11 @@ pub trait AgentInbox: Send + Sync {
     /// Delivers one entry, deduplicated by `(parent_task_id, key)`.
     async fn deliver(&self, delivery: InboxDelivery) -> Result<DeliveryOutcome, StorageError>;
 
+    /// Record a child outcome and wake the current parked attempt if eligible (RFC 0006 §2.1).
+    /// Deduplication, the wake and its Outbox event must commit together. Returns true
+    /// only for a newly committed wake.
+    async fn deliver_and_wake(&self, delivery: InboxDelivery) -> Result<bool, StorageError>;
+
     /// Unconsumed entries of one parent in causal order.
     async fn unread(&self, parent_task_id: &TaskId) -> Result<Vec<InboxEntry>, StorageError>;
 

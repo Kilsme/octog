@@ -82,6 +82,14 @@ pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     )
 }
 
+/// RFC 0006 §2.4 additionally requires suspending an already woken parent
+/// when a descendant cannot be confirmed stopped. The caller must verify the
+/// descendant's suspension in the same transaction as the cancellation.
+pub(crate) const fn allows_cancel_suspension(from: TaskStatus, has_suspended_child: bool) -> bool {
+    is_allowed(from, TaskStatus::NeedsHumanCheck)
+        || (matches!(from, TaskStatus::Queued) && has_suspended_child)
+}
+
 /// State machine holding the current status of a Task.
 ///
 /// It stores the status only; it holds neither the Task identifier nor a persistence handle,
