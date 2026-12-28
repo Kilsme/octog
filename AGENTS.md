@@ -118,6 +118,7 @@ Phase goals and deliverables follow spec §16, and the dependency allowlist is d
 5. Direct dependencies of each product crate fall within the **current phase** allowlist (spec §15.2, §16). The allowlist check covers `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, and their respective `[target.<spec>…]` forms; `[workspace.dependencies]` does not count, because declaring versions at the root does not create a dependency for a product crate — a crate that actually uses the dependency must list it in its own table. Tool crates under `tools/` are not limited by this allowlist but must not be referenced by `crates/`.
 6. Supervisor isolation (RFC 0269 §11, R1–R4): `crates/octog-supervisor` may depend only on its own allowlist and must not depend on octog, storage drivers, or protocol SDKs; no other product crate may depend on it. Violations include the rule number (`violates R1/R2/R3/R4 (RFC 0269 §11)`).
 7. Spec §3.1 conformance: parse the architecture tree in `docs/PROJECT_SPEC.md` §3.1 and verify every path exists with a matching type (file/directory); entries annotated `[planned]` are skipped and counted in passing output. For the real production root, also check reverse coverage: every actual directory under `src/adapters/` must appear in §3.1 or in the reverse allowlist. Violations print `docs/PROJECT_SPEC.md:<line>` and the actual path.
+8. Milestone identifiers: no `struct`, `enum`, `trait`, `type`, `fn`, `const` or `static` in a product crate is named after a roadmap phase (`Phase23BackgroundRunner`, `P21CLaunch`); the name carries the long-lived role and the phase belongs in the doc comment. `tools/` is not scanned. Violations print `file:line` and the identifier.
 
 **Extension contract (must be done together when changing the gate)**
 
@@ -205,6 +206,7 @@ The repository contains both Chinese and English text. English is the default fo
 ## Code style
 
 - `cargo fmt --all -- --check` produces no diff; `cargo clippy --locked --workspace --all-targets -- -D warnings` produces no warnings.
+- Type and function names describe the long-lived role or behavior, never the roadmap milestone, slice, PR/issue number, or review round that introduced them (`Phase23BackgroundRunner`, `Review2Handler` are forbidden; `octog-archcheck` denies the phase form, the rest is caught in review). Phase history belongs in doc comments.
 - New files start with these two header lines: `// Copyright (c) 2026 octog Authors.` and
   `// SPDX-License-Identifier: Apache-2.0` (the full license text is in the root `LICENSE`; copying it into every file is not required);
 - Public APIs must have doc comments; branches involving approval, permissions, credentials, or recovery must document the enforcement point and failure semantics.
