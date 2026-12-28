@@ -1147,7 +1147,7 @@ async fn review_late_wake_requires_a_cascade_and_a_suspended_child() {
         WakeOutcome::Woken
     );
     assert!(matches!(
-        ledger.commit_cancellation(request.clone()).await,
+        ledger.commit_cancellation(request.clone(), None).await,
         Err(StorageError::PreconditionFailed { .. })
     ));
     sqlx::query("UPDATE tasks SET status='needs_human_check' WHERE id='child'")
@@ -1165,6 +1165,6 @@ async fn review_late_wake_requires_a_cascade_and_a_suspended_child() {
         Err(StorageError::PreconditionFailed { .. })
     ));
     assert_eq!(status(&pool, "parent").await, "queued");
-    ledger.commit_cancellation(request).await.unwrap();
+    ledger.commit_cancellation(request, None).await.unwrap();
     assert_eq!(status(&pool, "parent").await, "needs_human_check");
 }

@@ -10,11 +10,11 @@ use sqlx::SqlitePool;
 use crate::contracts::errors::StorageError;
 use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::ports::{
-    CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
-    OperationOutcome, OperationRecord, OperationRepository, OutboxMessage, OutboxRepository,
-    ReconciliationReport, StartupReconciliation, StoredTaskEvent, TICKET_TTL_MILLIS, TaskRecord,
-    TaskRepository, TaskTransition, TaskTransitionOutcome, ToolOperationFinish,
-    ToolOperationLedger, ToolOperationStart,
+    CancellationDispatch, CommittedTaskTransition, CreateTaskRequest, OperationCompletion,
+    OperationExecutionRequest, OperationOutcome, OperationRecord, OperationRepository,
+    OutboxMessage, OutboxRepository, ReconciliationReport, StartupReconciliation, StoredTaskEvent,
+    TICKET_TTL_MILLIS, TaskRecord, TaskRepository, TaskTransition, TaskTransitionOutcome,
+    ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
 };
 use crate::domain::task_fsm::{allows_cancel_suspension, is_allowed};
 
@@ -132,7 +132,7 @@ pub struct SqliteTaskLedger {
 enum TransitionContext {
     Ordinary,
     Timeout(u64),
-    Cancellation,
+    Cancellation(Option<CancellationDispatch>),
 }
 
 impl SqliteTaskLedger {
@@ -148,8 +148,12 @@ impl SqliteTaskLedger {
         mut transition: TaskTransition,
         context: TransitionContext,
     ) -> Result<TaskTransitionOutcome, StorageError> {
-        let timeout_observation = match context {
-            TransitionContext::Timeout(observed) => Some(observed),
+        let timeout_observation = match &context {
+            TransitionContext::Timeout(observed) => Some(*observed),
+            _ => None,
+        };
+        let dispatch = match &context {
+            TransitionContext::Cancellation(dispatch) => dispatch.as_ref(),
             _ => None,
         };
         let mut tx = begin_immediate(&self.pool).await?;
@@ -179,7 +183,7 @@ impl SqliteTaskLedger {
             };
             status
         } else {
-            if matches!(context, TransitionContext::Ordinary) {
+            if matches!(&context, TransitionContext::Ordinary) {
                 insert_task_if_missing(
                     &mut tx,
                     &transition.task_id,
@@ -205,7 +209,7 @@ impl SqliteTaskLedger {
             tx.rollback().await.map_err(unavailable)?;
             return Ok(TaskTransitionOutcome::Stale);
         }
-        let cancelling = matches!(context, TransitionContext::Cancellation);
+        let cancelling = matches!(context, TransitionContext::Cancellation(_));
         // A wake can commit even after the orchestrator's final read. It ends the wait
         // without starting a new attempt. Reconcile only that race under the write lock.
         if cancelling
@@ -352,6 +356,29 @@ impl SqliteTaskLedger {
             timestamp_millis,
         )
         .await?;
+        // The dispatch finishes under the same write lock as the Task transition, after every
+        // Task guard has passed. A fenced-out dispatch rolls the Task back with it, so the
+        // Task is never terminal while its Attempt is open.
+        if let Some(dispatch) = dispatch {
+            let completed = super::orchestration::SqliteSubTaskRepository::complete_dispatch_in(
+                &mut tx,
+                &dispatch.operation_id,
+                dispatch.fencing_token,
+                OperationOutcome::Cancelled,
+                timestamp_millis as u64,
+                true,
+            )
+            .await?;
+            if completed != crate::contracts::orchestration::FencedWrite::Committed {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::Conflict {
+                    resource: format!(
+                        "dispatch {} of cancelled task {} was fenced out",
+                        dispatch.operation_id, transition.task_id
+                    ),
+                });
+            }
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(TaskTransitionOutcome::Committed(CommittedTaskTransition {
             event_seq: event_seq as u64,
@@ -384,6 +411,7 @@ impl TaskRepository for SqliteTaskLedger {
     async fn commit_cancellation(
         &self,
         transition: TaskTransition,
+        dispatch: Option<CancellationDispatch>,
     ) -> Result<CommittedTaskTransition, StorageError> {
         if !matches!(
             transition.to,
@@ -393,7 +421,7 @@ impl TaskRepository for SqliteTaskLedger {
                 reason: "invalid cancellation outcome".into(),
             });
         }
-        self.commit(transition, TransitionContext::Cancellation)
+        self.commit(transition, TransitionContext::Cancellation(dispatch))
             .await
     }
 

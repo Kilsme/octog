@@ -17,7 +17,7 @@ use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::agent_spec::{
     AgentSpec, Executor, ExecutorConfig, Guardrails, OsEnv, PolicyDeclaration, SPEC_VERSION, Tools,
 };
-use octog::contracts::models::{AttemptId, SessionId, TaskId, TaskStatus, Track};
+use octog::contracts::models::{AttemptId, OperationId, SessionId, TaskId, TaskStatus, Track};
 use octog::contracts::orchestration::AgentResolver;
 use octog::contracts::orchestration::{Purpose, StandingAuthorization};
 use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
@@ -780,5 +780,219 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
             .filter(|event| event.kind == "task.cancelled")
             .count(),
         1
+    );
+}
+
+/// A confirmed stop authorizes `Cancelled`, but the dispatch row is fenced separately. When the
+/// dispatch was already finished by another completion, the caller must not be told the
+/// cancellation fully succeeded, and the Task must stay in its previous, retryable state.
+#[tokio::test]
+async fn regression_fenced_out_dispatch_completion_is_reported() {
+    use octog::contracts::errors::StorageError;
+    use octog::contracts::orchestration::SubTaskRepository;
+    use octog::contracts::ports::OperationOutcome;
+
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    let child = TaskId::new("parent-a");
+    reserve_executing_dispatch(&h).await;
+
+    // Another completion finished the dispatch before the cancel reached it.
+    SqliteSubTaskRepository::new(h.pool.clone())
+        .complete_dispatch(
+            &OperationId::new("op-a"),
+            1,
+            OperationOutcome::Succeeded,
+            1005,
+        )
+        .await
+        .unwrap();
+    let before = h.tasks.get(&child).await.unwrap();
+    let manager = h.orchestrator.task_manager();
+    let error = manager.cancel(&child, 1010).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            octog::contracts::errors::TaskError::Storage(StorageError::Conflict { .. })
+        ),
+        "{error:?}"
+    );
+    // A fenced-out dispatch completion rolls the Task transition back: the Task is unchanged
+    // and the Operation keeps the state the fence saw.
+    assert_eq!(h.tasks.get(&child).await.unwrap(), before);
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Running, 0, "Succeeded".to_string())
+    );
+}
+
+/// Startup reconciliation moves every in-flight dispatch to `Unknown` and suspends the child.
+/// Once the stop is confirmed, the operator's cancel must still be the way out: the dispatch
+/// closes with the Task under the same token instead of being fenced out forever.
+#[tokio::test]
+async fn regression_confirmed_cancel_closes_a_reconciled_unknown_dispatch() {
+    use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
+    use octog::contracts::ports::StartupReconciliation;
+
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    reserve_executing_dispatch(&h).await;
+    let child = TaskId::new("parent-a");
+    SqliteStartupReconciliation::new(h.pool.clone())
+        .startup_reconciliation()
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::NeedsHumanCheck, 1, "Unknown".to_string())
+    );
+
+    let manager = h.orchestrator.task_manager();
+    let task = manager.cancel(&child, 1010).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Cancelled, 0, "Cancelled".to_string())
+    );
+}
+
+/// Reserves a dispatch for `parent-a` and records a stopped worker, the state a confirmed
+/// cancel starts from.
+async fn reserve_executing_dispatch(h: &Harness) -> OperationId {
+    use octog::contracts::orchestration::{
+        DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
+    };
+
+    let operation = OperationId::new("op-a");
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    repo.reserve_dispatch(
+        DispatchRecord {
+            operation_id: operation.clone(),
+            parent_task_id: TaskId::new("parent"),
+            parent_attempt_id: AttemptId::new("first"),
+            child_task_id: TaskId::new("parent-a"),
+            session_id: "session-a".into(),
+            engine_id: "acp:claude".into(),
+            fencing_token: 1,
+            seq: 0,
+        },
+        "session-a".into(),
+        "acp:claude".into(),
+        6,
+        1001,
+    )
+    .await
+    .unwrap();
+    let recorded = repo
+        .record_worker_evidence(
+            &operation,
+            1,
+            ProcessEvidence {
+                operation_id: operation.clone(),
+                pid: 42,
+                process_start: "start-a".into(),
+                tree_snapshot: "[]".into(),
+                recorded_at_millis: 1002,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded, FencedWrite::Committed);
+    operation
+}
+
+async fn persisted_cancel_state(h: &Harness) -> (TaskStatus, i64, String) {
+    let open_attempts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM attempts WHERE task_id = 'parent-a' AND ended_at IS NULL",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let operation: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = 'op-a'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    (status(h, "parent-a").await, open_attempts, operation)
+}
+
+/// A confirmed stop commits the Task, the Operation and the Attempt close together.
+#[tokio::test]
+async fn regression_confirmed_cancel_commits_task_dispatch_and_attempt_together() {
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    reserve_executing_dispatch(&h).await;
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Running, 1, "Executing".to_string())
+    );
+
+    let manager = h.orchestrator.task_manager();
+    let task = manager
+        .cancel(&TaskId::new("parent-a"), 1010)
+        .await
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Cancelled, 0, "Cancelled".to_string())
+    );
+}
+
+/// The dispatch writes its `dispatch_finished` event after the Operation update and the Attempt
+/// close. A failure there, still inside the cancellation transaction, must roll the Task, the
+/// dispatch and the Attempt back together.
+#[tokio::test]
+async fn regression_failed_cancel_commit_leaves_task_dispatch_and_attempt_unchanged() {
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    reserve_executing_dispatch(&h).await;
+    let before = h.tasks.get(&TaskId::new("parent-a")).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_cancel BEFORE INSERT ON task_events
+         WHEN NEW.kind = 'dispatch_finished'
+         BEGIN SELECT RAISE(ABORT, 'simulate dispatch_finished failure'); END",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // The Task row, its event and its Outbox row were written before the failing event; the
+    // rollback must undo them as well.
+    let ledger_rows = |pool: sqlx::SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT COUNT(*) FROM task_events) + (SELECT COUNT(*) FROM outbox)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let rows_before = ledger_rows(h.pool.clone()).await;
+
+    let manager = h.orchestrator.task_manager();
+    assert!(
+        manager
+            .cancel(&TaskId::new("parent-a"), 1010)
+            .await
+            .is_err()
+    );
+    assert_eq!(h.tasks.get(&TaskId::new("parent-a")).await.unwrap(), before);
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Running, 1, "Executing".to_string())
+    );
+    assert_eq!(ledger_rows(h.pool.clone()).await, rows_before);
+    sqlx::query("DROP TRIGGER reject_cancel")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    // Nothing was half-applied, so the retry completes the same cancellation.
+    let task = manager
+        .cancel(&TaskId::new("parent-a"), 1011)
+        .await
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Cancelled, 0, "Cancelled".to_string())
     );
 }
