@@ -978,6 +978,108 @@ async fn legacy_worktree_is_reused_and_isolated_from_a_case_variant() {
 }
 
 #[tokio::test]
+async fn invalid_child_id_cannot_reuse_a_recorded_worktree() {
+    let rt = runtime(&[tool_names::SESSION_SEND]).await;
+    let child = TaskId::new("legacy__child");
+    seed(&rt, child.as_str(), TaskStatus::Running, "legacy").await;
+    let adapter = git_adapter(rt._temp.path());
+    let legacy = adapter
+        .create(child.as_str(), "octog/child/legacy__child")
+        .unwrap();
+    let record = WorktreeRecord {
+        path: legacy.path.to_str().unwrap().to_owned(),
+        branch: legacy.branch,
+    };
+    let records = SqliteWorktreeRecordStore::new(rt.pool.clone());
+    records.insert(&child, record.clone(), "", 1).await.unwrap();
+    let trees = worktrees(adapter, &rt.pool);
+    let before = trees.state_of(&child).await.unwrap();
+
+    assert!(matches!(
+        trees.ensure(&child, None).await,
+        Err(StorageError::Corrupt { .. })
+    ));
+    assert_eq!(records.get(&child).await.unwrap(), Some(record));
+    assert_eq!(trees.state_of(&child).await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn invalid_legacy_child_cannot_reserve_a_worker_dispatch() {
+    use octog::adapters::agent_spec::AgentDirectory;
+    use octog::adapters::engines::acp::worker::LocalWorkerLauncher;
+    use octog::adapters::storage::sqlite::orchestration::{
+        LocalProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
+        SqliteStandingAuthorizationStore, SqliteSubTaskRepository,
+    };
+    use octog::contracts::orchestration::LaunchCommand;
+    use octog::runtime::orchestration::{OrchestrationPorts, SubTaskOrchestrator, ToolRefusal};
+
+    let (rt, agents) = runtime_with_agents(&[tool_names::SESSION_SEND]).await;
+    seed(&rt, "parent", TaskStatus::Running, "a1").await;
+    // Restore a historical slot without using the current child creation validator.
+    let child = TaskId::new("legacy__child");
+    sqlx::query("INSERT INTO tasks(id,status,created_at,updated_at) VALUES (?, 'queued', 0, 0)")
+        .bind(child.as_str())
+        .execute(&rt.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO subtasks (task_id, parent_task_id, parent_attempt_id, root_task_id, title,
+                               agent, purpose, snapshot_hash, created_at_millis)
+         VALUES (?, 'parent', 'a1', 'parent', 'slot', 'worker', 'implement', 'snap', 0)",
+    )
+    .bind(child.as_str())
+    .execute(&rt.pool)
+    .await
+    .unwrap();
+    let launcher = Arc::new(LocalWorkerLauncher::new([(
+        "codex-native".into(),
+        LaunchCommand {
+            executable: rt._temp.path().join("never-launch").display().to_string(),
+            arguments: vec![],
+            env_allowlist: vec![],
+            vendor: None,
+        },
+    )]));
+    let trees = worktrees(git_adapter(rt._temp.path()), &rt.pool);
+    for allocation in [Some(Arc::new(trees) as Arc<dyn ChildWorktrees>), None] {
+        let orchestrator = SubTaskOrchestrator::new(
+            Arc::new(SqliteSubTaskRepository::new(rt.pool.clone())),
+            Arc::new(SqliteAgentInbox::new(rt.pool.clone())),
+            Arc::new(SqliteParentWaitRepository::new(rt.pool.clone())),
+            rt.tasks.clone(),
+            OrchestrationPorts {
+                agents: Arc::new(AgentDirectory::load(agents.path()).unwrap()),
+                stops: Arc::new(SqliteProcessStopEvidence::new(
+                    rt.pool.clone(),
+                    LocalProcessProbe::boxed(),
+                )),
+                auth: Arc::new(SqliteStandingAuthorizationStore::new(rt.pool.clone())),
+                worktrees: allocation,
+                launcher: Some(launcher.clone()),
+                baselines: None,
+            },
+            Arc::new(|| 1_000),
+        );
+        let result = orchestrator.spawn_worker(&child, None).await;
+        assert_eq!(status(&rt, child.as_str()).await, TaskStatus::Queued);
+        assert!(matches!(
+            result,
+            Err(ToolRefusal::Storage(StorageError::Corrupt { .. }))
+        ));
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM attempts WHERE task_id = ?) +
+                    (SELECT count(*) FROM dispatches) + (SELECT count(*) FROM operations)",
+        )
+        .bind(child.as_str())
+        .fetch_one(&rt.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "a rejected slot must not consume a dispatch");
+    }
+}
+
+#[tokio::test]
 async fn invalid_child_id_cannot_allocate_a_worktree() {
     let rt = runtime(&[tool_names::SESSION_SEND]).await;
     let trees = worktrees(git_adapter(rt._temp.path()), &rt.pool);

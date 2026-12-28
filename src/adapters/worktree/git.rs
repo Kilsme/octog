@@ -331,9 +331,8 @@ fn unavailable(error: std::io::Error) -> StorageError {
 
 /// A `GitWorktreeAdapter` bound to a durable record store: the `ChildWorktrees` Port.
 ///
-/// Allocation is idempotent per child Task (RFC D6): a recorded allocation is returned as is,
-/// whatever `head` a later caller passes. The branch is derived from the child id, never taken
-/// from untrusted input.
+/// Allocation is idempotent per child Task (RFC D6). A valid ID reuses its recorded
+/// allocation regardless of `head`. New branches are derived from the child ID.
 pub struct GitChildWorktrees {
     adapter: GitWorktreeAdapter,
     records: Arc<dyn WorktreeRecordStore>,
@@ -362,13 +361,15 @@ impl ChildWorktrees for GitChildWorktrees {
         child_task_id: &TaskId,
         head: Option<&str>,
     ) -> Result<String, StorageError> {
-        if let Some(record) = self.records.get(child_task_id).await? {
-            return Ok(record.path);
-        }
+        // A legacy row remains readable for recovery, but its path can only be
+        // handed to a worker under a valid child ID.
         if !child_task_id.is_valid() {
             return Err(StorageError::Corrupt {
                 reason: "invalid child task id".to_string(),
             });
+        }
+        if let Some(record) = self.records.get(child_task_id).await? {
+            return Ok(record.path);
         }
         // Task IDs may contain dots, differ only in case or span 255 bytes. Use one
         // bounded component for both Git names. The leading '_' separates it from

@@ -928,6 +928,14 @@ where
         child_task_id: &TaskId,
         head: Option<&str>,
     ) -> Result<(), ToolRefusal> {
+        // Legacy slots remain readable, but an invalid ID must not open an Attempt
+        // or leave a dispatch Executing, even when no worktree adapter is wired.
+        if !child_task_id.is_valid() {
+            return Err(StorageError::Corrupt {
+                reason: "invalid child task id".to_string(),
+            }
+            .into());
+        }
         let Some(launcher) = &self.launcher else {
             return Err(ToolRefusal::Storage(
                 crate::contracts::errors::StorageError::PreconditionFailed {
