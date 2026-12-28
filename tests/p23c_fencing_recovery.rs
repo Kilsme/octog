@@ -11,12 +11,16 @@ use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
 use octog::adapters::storage::sqlite::orchestration::LocalProcessProbe;
 use octog::adapters::storage::sqlite::orchestration::{
     SqliteParentWaitRepository, SqliteProcessStopEvidence, SqliteSubTaskRepository,
+    SqliteWorktreeRecordStore,
 };
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use octog::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
+use octog::contracts::errors::StorageError;
 use octog::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId};
 use octog::contracts::orchestration::{
-    CreateChildRequest, DispatchRecord, FencedWrite, ParentWait, ParentWaitRepository, ParkOutcome,
-    ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict, SubTaskLineage, SubTaskRepository,
+    ChildWorktrees, CreateChildRequest, DispatchRecord, FencedWrite, ParentWait,
+    ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict,
+    SubTaskLineage, SubTaskRepository,
 };
 use octog::contracts::ports::{
     ApprovalRecord, ApprovalRepository, OperationOutcome, StartupReconciliation,
@@ -111,6 +115,52 @@ async fn op_status(pool: &sqlx::SqlitePool, id: &str) -> String {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn worktree_collision_after_reservation_is_reconciled_without_replay() {
+    let (pool, dir) = pool().await;
+    let (repo, op) = dispatched(&pool, 1).await;
+    let root = dir.path().join("worktrees");
+    // Pin the directory mapping for the reserved slot. No allocation record owns it.
+    let occupied =
+        root.join("_child-0afbc7c3c11c0f7d165fc3801ee0a4f400832fcb600a05f20d7d6a2d860711da");
+    std::fs::create_dir_all(&occupied).unwrap();
+    let trees = GitChildWorktrees::new(
+        GitWorktreeAdapter::new(dir.path(), root),
+        Arc::new(SqliteWorktreeRecordStore::new(pool.clone())),
+        Arc::new(|| 3),
+    );
+    let child = TaskId::new("child");
+    assert!(matches!(
+        trees.ensure(&child, None).await,
+        Err(StorageError::Conflict { .. })
+    ));
+    assert!(!trees.exists(&child).await.unwrap());
+    assert_eq!(op_status(&pool, op.as_str()).await, "Executing");
+    drop((trees, repo));
+    pool.close().await;
+
+    let reopened = open(&dir.path().join("octog.db")).await.unwrap();
+    let reconcile = SqliteStartupReconciliation::new(reopened.clone());
+    for expected in [1, 0] {
+        let report = reconcile.startup_reconciliation().await.unwrap();
+        assert_eq!(report.operations_unknown, expected);
+        assert_eq!(report.tasks_requeued, 0);
+        assert_eq!(op_status(&reopened, op.as_str()).await, "Unknown");
+    }
+    let state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM tasks WHERE status='needs_human_check'),
+                (SELECT COUNT(*) FROM agent_inbox WHERE parent_task_id='parent'
+                    AND child_task_id='child' AND kind='notice'),
+                (SELECT COUNT(*) FROM child_worktrees)",
+    )
+    .fetch_one(&reopened)
+    .await
+    .unwrap();
+    assert_eq!(state, (2, 1, 0));
+    assert!(occupied.read_dir().unwrap().next().is_none());
+    reopened.close().await;
 }
 
 /// C-08: a write under the issued token commits; a stale token is rejected and changes nothing.
