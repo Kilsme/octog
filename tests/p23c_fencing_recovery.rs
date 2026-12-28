@@ -569,3 +569,49 @@ async fn c07_a_past_dispatch_does_not_cut_short_another_attempts_approval() {
     .unwrap();
     assert_eq!(state, ("waiting_approval".into(), 0));
 }
+
+#[tokio::test]
+async fn worker_evidence_rejects_older_or_conflicting_snapshots_and_allows_exact_retries() {
+    let (pool, _temp) = pool().await;
+    let (repo, op) = dispatched(&pool, 1).await;
+    let snapshot = |tree: &str, recorded_at_millis| ProcessEvidence {
+        operation_id: op.clone(),
+        pid: 42,
+        process_start: "root".into(),
+        tree_snapshot: tree.into(),
+        recorded_at_millis,
+    };
+    let full = snapshot(r#"[[43,"descendant"]]"#, 4);
+    for (evidence, expected) in [
+        (full.clone(), FencedWrite::Committed),
+        (snapshot("[]", 3), FencedWrite::Rejected),
+        (snapshot("[]", 4), FencedWrite::Rejected),
+        (
+            ProcessEvidence {
+                operation_id: OperationId::new("unrelated"),
+                ..snapshot("[]", 5)
+            },
+            FencedWrite::Rejected,
+        ),
+        (full.clone(), FencedWrite::Committed),
+    ] {
+        assert_eq!(
+            repo.record_worker_evidence(&op, 1, evidence).await.unwrap(),
+            expected
+        );
+    }
+    let store = SqliteProcessStopEvidence::new(
+        pool.clone(),
+        Arc::new(|_, _| Box::pin(async { Ok(false) })),
+    );
+    assert_eq!(
+        store.evidence(&TaskId::new("child")).await.unwrap(),
+        Some(full)
+    );
+    assert_eq!(
+        repo.record_worker_evidence(&op, 1, snapshot("[]", 5))
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+}

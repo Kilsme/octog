@@ -401,21 +401,19 @@ pub struct CommittedTaskTransition {
     pub event_seq: u64,
 }
 
-/// The dispatch a cancellation must finish in the same transaction as the Task transition.
+/// The dispatch and process snapshot observed before a cancellation probe.
 ///
-/// Passing `Some` binds the cancellation to the dispatch's current fencing token and to its
-/// Operation being `Executing`, or `Unknown` and unreviewed (startup reconciliation moves every
-/// in-flight dispatch there; a confirmed stop may still close it). Either check failing rolls
-/// the whole cancellation back. `None` leaves the dispatch untouched: it is for a Task that
-/// was never dispatched, or for a cancellation that could not confirm the stop and must keep
-/// the `Executing` Operation as evidence. A caller that confirmed the stop of a live dispatch
-/// must pass it; `None` is never a way to skip the fence.
+/// The store must recheck the child, token and snapshot under the task write
+/// lock, including for an unconfirmed stop. Only a confirmed cancellation
+/// closes the dispatch. A missing dispatch means the task was never dispatched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancellationDispatch {
     /// Operation that reserved the dispatch.
     pub operation_id: OperationId,
     /// Fencing token the dispatch row issued.
     pub fencing_token: u64,
+    /// The exact worker tree probed for this stop, or no evidence at reservation time.
+    pub worker: Option<crate::contracts::orchestration::ProcessEvidence>,
 }
 
 /// Result of rechecking a conditional task transition under the write lock.
@@ -471,8 +469,9 @@ pub trait TaskRepository: Send + Sync {
     /// A concurrent child wake may move the parent from WaitingChildren to Queued.
     /// Stores with child orchestration must recheck that wake and any unconfirmed
     /// descendant under the write lock (RFC 0006 §2.4). Other stores use the usual CAS.
-    /// When `dispatch` is `Some`, the Task transition, the Operation outcome and the Attempt
-    /// close commit together or not at all; a fenced-out dispatch leaves the Task unchanged.
+    /// Recheck the observed dispatch (including its absence) for both outcomes.
+    /// Cancellation finishes the dispatch atomically with the Task. Suspension keeps
+    /// the Operation and Attempt intact. A conflict rolls back the entire transition.
     async fn commit_cancellation(
         &self,
         transition: TaskTransition,

@@ -14,9 +14,9 @@ use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use octog::contracts::orchestration::{
     AgentInbox, CreateChildOutcome, CreateChildRefusal, CreateChildRequest, DeliveryOutcome,
-    DispatchRecord, DispatchRefusal, InboxDelivery, InboxKind, ParentWait, ParentWaitRepository,
-    ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict, StopVerdictReason,
-    SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
+    DispatchRecord, DispatchRefusal, FencedWrite, InboxDelivery, InboxKind, ParentWait,
+    ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict,
+    StopVerdictReason, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
 use octog::contracts::ports::{CreateTaskRequest, TaskRepository};
 use sqlx::SqlitePool;
@@ -89,13 +89,13 @@ fn lineage(child: &str, parent: &str, attempt: &str, title: &str, agent: &str) -
     }
 }
 
-fn evidence(operation: &str, pid: u32, start: &str, tree: &str) -> ProcessEvidence {
+fn evidence(operation: &str, pid: u32, start: &str, tree: &str, at: u64) -> ProcessEvidence {
     ProcessEvidence {
         operation_id: OperationId::new(operation),
         pid,
         process_start: start.to_string(),
         tree_snapshot: tree.to_string(),
-        recorded_at_millis: 1,
+        recorded_at_millis: at,
     }
 }
 
@@ -144,7 +144,14 @@ async fn c18_stop_evidence_verdict_mapping() {
     let repo = SqliteSubTaskRepository::new(pool.clone());
     let child = TaskId::new("child-c18");
 
-    // No recorded spawn: nothing was started, so nothing can be alive.
+    let record = async |snapshot: ProcessEvidence| {
+        assert_eq!(
+            repo.record_worker_evidence(&op, 1, snapshot).await.unwrap(),
+            FencedWrite::Committed
+        );
+    };
+
+    // The standalone probe has no spawn record to check.
     assert_eq!(
         evidence_store.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TreeGone
@@ -155,9 +162,7 @@ async fn c18_stop_evidence_verdict_mapping() {
     );
 
     // Root gone, descendant gone: whole tree confirmed.
-    repo.record_worker_evidence(&op, 1, evidence("op", 10, "root-start", "[]"))
-        .await
-        .expect("record root");
+    record(evidence("op", 10, "root-start", "[]", 1)).await;
     assert_eq!(
         evidence_store.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TreeGone
@@ -166,13 +171,14 @@ async fn c18_stop_evidence_verdict_mapping() {
     // A descendant alive with its recorded identity: first alive PID is reported.
     let alive =
         SqliteProcessStopEvidence::new(pool.clone(), probe(&[("op", 11, "descendant-start")]));
-    repo.record_worker_evidence(
-        &op,
-        1,
-        evidence("op", 10, "root-start", "[[11,\"descendant-start\"]]"),
-    )
-    .await
-    .expect("record tree");
+    record(evidence(
+        "op",
+        10,
+        "root-start",
+        "[[11,\"descendant-start\"]]",
+        2,
+    ))
+    .await;
     assert_eq!(
         alive.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::TrackedProcessAlive { pid: 11 }
@@ -180,9 +186,7 @@ async fn c18_stop_evidence_verdict_mapping() {
     assert_eq!(alive.is_stopped(&child).await.unwrap(), StopVerdict::Alive);
 
     // Empty recorded identity: the worker died before its handle was recorded.
-    repo.record_worker_evidence(&op, 1, evidence("op", 10, "", "[]"))
-        .await
-        .expect("record empty identity");
+    record(evidence("op", 10, "", "[]", 3)).await;
     assert_eq!(
         evidence_store.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::NoIdentity
@@ -194,9 +198,7 @@ async fn c18_stop_evidence_verdict_mapping() {
 
     // Probe fault: the tree state is unknown and never confirmed.
     let fault = SqliteProcessStopEvidence::new(pool.clone(), faulting_probe());
-    repo.record_worker_evidence(&op, 1, evidence("op", 10, "root-start", "[]"))
-        .await
-        .expect("record fault");
+    record(evidence("op", 10, "root-start", "[]", 4)).await;
     assert_eq!(
         fault.verdict_reason(&child).await.unwrap(),
         StopVerdictReason::ProbeFault
@@ -204,6 +206,18 @@ async fn c18_stop_evidence_verdict_mapping() {
     assert_eq!(
         fault.is_stopped(&child).await.unwrap(),
         StopVerdict::Unconfirmed
+    );
+
+    // Unreadable descendants must never be treated as an empty tree.
+    record(evidence("op", 10, "root-start", "invalid", 5)).await;
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::ProbeFault
+    );
+    record(evidence("op", 10, "root-start", r#"[[11,""]]"#, 6)).await;
+    assert_eq!(
+        evidence_store.verdict_reason(&child).await.unwrap(),
+        StopVerdictReason::NoIdentity
     );
 }
 

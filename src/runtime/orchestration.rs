@@ -785,28 +785,29 @@ where
             _ => (self.clock)(),
         };
         let dispatch = self.subtasks.latest_dispatch(task_id).await?;
-        let verdict = if let Some(active) = &dispatch {
-            // A crash between reservation and the evidence write does not prove a stop.
-            if let Some(worker) = self.stops.evidence(task_id).await?
-                && worker.operation_id == active.operation_id
-            {
+        let worker = if dispatch.is_some() {
+            self.stops.evidence(task_id).await?
+        } else {
+            None
+        };
+        let verdict = match (&dispatch, &worker) {
+            (None, _) => StopVerdict::Confirmed,
+            (Some(active), Some(worker)) if worker.operation_id == active.operation_id => {
                 if let Some(launcher) = &self.launcher {
                     let _ = launcher
                         .terminate(&LaunchedWorker {
                             pid: worker.pid,
-                            process_start: worker.process_start,
+                            process_start: worker.process_start.clone(),
                         })
                         .await;
                 }
-                self.await_stop_verdict(task_id).await?
-            } else {
-                StopVerdict::Unconfirmed
+                self.await_stop_verdict(worker).await
             }
-        } else {
-            // Never dispatched: no worker was started.
-            StopVerdict::Confirmed
+            // A crash between reservation and the evidence write does not prove a stop.
+            _ => StopVerdict::Unconfirmed,
         };
-        if verdict != StopVerdict::Confirmed || !confirmed_all {
+        let wake_parent = !matches!(origin, CancelOrigin::Descendant);
+        let transition = if verdict != StopVerdict::Confirmed || !confirmed_all {
             if task.status == TaskStatus::NeedsHumanCheck {
                 return Ok(task);
             }
@@ -820,58 +821,63 @@ where
                 "verdict": format!("{verdict:?}"),
             })
             .to_string();
-            self.tasks
-                .commit_cancellation(
-                    TaskTransition {
-                        task_id: task_id.clone(),
-                        from: task.status,
-                        to: TaskStatus::NeedsHumanCheck,
-                        event_kind: "cancel_unconfirmed".to_string(),
-                        event_payload: payload,
-                        outbox_event_id: format!(
-                            "cancel-unconfirmed-{task_id}-{}",
-                            task.status.as_str()
-                        ),
-                        outbox_topic: "task.orchestration".to_string(),
-                        timestamp_millis: now,
-                    },
-                    None,
-                )
-                .await?;
-            // The worktree is kept: its uncommitted state is the evidence a human needs.
-            return Ok(TaskRecord {
-                status: TaskStatus::NeedsHumanCheck,
-                updated_at_millis: now,
-                ..task
-            });
-        }
-        let wake_parent = !matches!(origin, CancelOrigin::Descendant);
-        let transition = match origin {
-            CancelOrigin::Management(request) => TaskTransition {
-                from: task.status,
-                ..request
-            },
-            _ => TaskTransition {
+            // A resumed task can be suspended again from the same status, even
+            // within one clock tick. Give each suspension its own outbox key.
+            let revision = self
+                .tasks
+                .latest_event(task_id)
+                .await?
+                .map_or(task.updated_at_millis, |event| event.seq);
+            TaskTransition {
                 task_id: task_id.clone(),
                 from: task.status,
-                to: TaskStatus::Cancelled,
-                event_kind: "cancel_confirmed".to_string(),
-                event_payload: serde_json::json!({ "stopped": "confirmed" }).to_string(),
-                outbox_event_id: format!("cancel-confirmed-{task_id}"),
+                to: TaskStatus::NeedsHumanCheck,
+                event_kind: "cancel_unconfirmed".to_string(),
+                event_payload: payload,
+                outbox_event_id: format!(
+                    "cancel-unconfirmed-{task_id}-{}-{revision}",
+                    task.status.as_str()
+                ),
                 outbox_topic: "task.orchestration".to_string(),
                 timestamp_millis: now,
-            },
+            }
+        } else {
+            match origin {
+                CancelOrigin::Management(request) => TaskTransition {
+                    from: task.status,
+                    ..request
+                },
+                _ => TaskTransition {
+                    task_id: task_id.clone(),
+                    from: task.status,
+                    to: TaskStatus::Cancelled,
+                    event_kind: "cancel_confirmed".to_string(),
+                    event_payload: serde_json::json!({ "stopped": "confirmed" }).to_string(),
+                    outbox_event_id: format!("cancel-confirmed-{task_id}"),
+                    outbox_topic: "task.orchestration".to_string(),
+                    timestamp_millis: now,
+                },
+            }
         };
-        // The dispatch ends in the same transaction as the Task transition, so the Task is
-        // never terminal while its Attempt is open, and a fenced-out dispatch leaves the
-        // Task in its previous, retryable state.
+        let status = transition.to;
+        // Both outcomes must still refer to the stop we requested. A stale
+        // cancellation must neither suspend the new worker nor reclaim its files.
         let cancellation_dispatch = dispatch.as_ref().map(|dispatch| CancellationDispatch {
             operation_id: dispatch.operation_id.clone(),
             fencing_token: dispatch.fencing_token,
+            worker,
         });
         self.tasks
             .commit_cancellation(transition, cancellation_dispatch)
             .await?;
+        let outcome = TaskRecord {
+            status,
+            updated_at_millis: now,
+            ..task
+        };
+        if status == TaskStatus::NeedsHumanCheck {
+            return Ok(outcome);
+        }
         // Only a confirmed stop authorizes reclaiming the worktree (RFC §2.6 item 1). A
         // worktree that cannot be removed (uncommitted changes) is kept, never forced: its
         // content may be exactly what a human needs to see.
@@ -887,11 +893,7 @@ where
         }
         self.notify_parent(task_id, TaskStatus::Cancelled, wake_parent)
             .await?;
-        Ok(TaskRecord {
-            status: TaskStatus::Cancelled,
-            updated_at_millis: now,
-            ..task
-        })
+        Ok(outcome)
     }
 
     /// Drift Check (RFC 0006 §2.6 item 4, C-14): compares the child's worktree with its
@@ -968,18 +970,14 @@ where
         Ok(true)
     }
 
-    /// Polls the stop evidence until `Confirmed` or until the confirmation budget is spent.
-    ///
-    /// A timeout is never evidence: the last verdict observed is returned as is.
-    async fn await_stop_verdict(
-        &self,
-        task_id: &TaskId,
-    ) -> Result<StopVerdict, crate::contracts::errors::StorageError> {
+    /// Probe only the original snapshot. Reloading between polls could confirm
+    /// a different process tree from the one checked at commit.
+    async fn await_stop_verdict(&self, worker: &ProcessEvidence) -> StopVerdict {
         let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION_BUDGET;
         loop {
-            let verdict = self.stops.is_stopped(task_id).await?;
+            let verdict = self.stops.probe_snapshot(worker).await.verdict();
             if verdict == StopVerdict::Confirmed || tokio::time::Instant::now() >= deadline {
-                return Ok(verdict);
+                return verdict;
             }
             tokio::time::sleep(STOP_CONFIRMATION_POLL).await;
         }

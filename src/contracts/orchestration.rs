@@ -208,6 +208,7 @@ pub trait SubTaskRepository: Send + Sync {
 
     /// Reserves a dispatch: `operations(Executing)` + the dispatch mapping + the per-parent
     /// sequence commit in one `BEGIN IMMEDIATE` transaction, before the worker starts.
+    /// Reject a token that does not advance the child's last fence before issuing work.
     async fn reserve_dispatch(
         &self,
         dispatch: DispatchRecord,
@@ -254,6 +255,8 @@ pub trait SubTaskRepository: Send + Sync {
     /// Fenced like [SubTaskRepository::complete_dispatch]: the token must be the current
     /// one and the operation must still be Executing; after restart reconciliation moved the
     /// operation to Unknown, a late worker cannot overwrite the recorded evidence.
+    /// Within a dispatch, reject older observations and incompatible writes for
+    /// the same millisecond. Repeating an identical observation is idempotent.
     async fn record_worker_evidence(
         &self,
         operation_id: &OperationId,
@@ -922,6 +925,12 @@ pub trait ProcessStopEvidence: Send + Sync {
         &self,
         child_task_id: &TaskId,
     ) -> Result<Option<ProcessEvidence>, StorageError>;
+
+    /// Probes exactly the identities in this snapshot, without reloading the child.
+    /// An adapter unable to probe a fixed snapshot cannot authorize cancellation.
+    async fn probe_snapshot(&self, _snapshot: &ProcessEvidence) -> StopVerdictReason {
+        StopVerdictReason::ProbeFault
+    }
 
     /// Probes the live process table: confirmed only when every `(pid, start identity)` pair
     /// of the recorded tree is gone. A reused PID does not count as stopped.

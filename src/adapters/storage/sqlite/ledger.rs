@@ -321,6 +321,20 @@ impl SqliteTaskLedger {
                 });
             }
         }
+        if cancelling
+            && !super::orchestration::cancellation_matches_in(
+                &mut tx,
+                &transition.task_id,
+                dispatch,
+                transition.to,
+            )
+            .await?
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("dispatch for task {}", transition.task_id),
+            });
+        }
         let moved =
             sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
                 .bind(transition.to.as_str())
@@ -359,7 +373,9 @@ impl SqliteTaskLedger {
         // The dispatch finishes under the same write lock as the Task transition, after every
         // Task guard has passed. A fenced-out dispatch rolls the Task back with it, so the
         // Task is never terminal while its Attempt is open.
-        if let Some(dispatch) = dispatch {
+        if transition.to == TaskStatus::Cancelled
+            && let Some(dispatch) = dispatch
+        {
             let completed = super::orchestration::SqliteSubTaskRepository::complete_dispatch_in(
                 &mut tx,
                 &dispatch.operation_id,

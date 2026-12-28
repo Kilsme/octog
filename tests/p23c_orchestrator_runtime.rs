@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use octog::adapters::storage::sqlite::orchestration::{
     ProcessProbe, SqliteAgentInbox, SqliteParentWaitRepository, SqliteProcessStopEvidence,
@@ -17,13 +18,19 @@ use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::agent_spec::{
     AgentSpec, Executor, ExecutorConfig, Guardrails, OsEnv, PolicyDeclaration, SPEC_VERSION, Tools,
 };
+use octog::contracts::errors::{StorageError, TaskError};
 use octog::contracts::models::{AttemptId, OperationId, SessionId, TaskId, TaskStatus, Track};
-use octog::contracts::orchestration::AgentResolver;
-use octog::contracts::orchestration::{Purpose, StandingAuthorization};
-use octog::contracts::ports::{CreateTaskRequest, TaskRepository, ToolCallRequest, ToolExecutor};
+use octog::contracts::orchestration::{
+    AgentResolver, ChildWorktrees, FencedWrite, Purpose, StandingAuthorization, SubTaskRepository,
+};
+use octog::contracts::ports::{
+    CreateTaskRequest, OperationOutcome, TaskRepository, ToolCallRequest, ToolExecutor,
+    WorktreeSnapshot,
+};
 use octog::kernel::policy_scope::ToolExecutionScope;
 use octog::kernel::policy_scope::with_tool_scope;
 use octog::runtime::orchestration::{SubTaskOrchestrator, tool_names};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 struct Peers(BTreeMap<String, AgentSpec>);
@@ -65,7 +72,34 @@ fn peer(name: &str, spawn: bool, harness: &str) -> AgentSpec {
     }
 }
 
+#[derive(Default)]
+struct WorkerWorktree {
+    removed: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ChildWorktrees for WorkerWorktree {
+    async fn ensure(&self, _: &TaskId, _: Option<&str>) -> Result<String, StorageError> {
+        unreachable!("the worker is already running")
+    }
+
+    async fn exists(&self, _: &TaskId) -> Result<bool, StorageError> {
+        Ok(!self.removed.load(Ordering::Relaxed))
+    }
+
+    async fn remove(&self, child: &TaskId) -> Result<(), StorageError> {
+        assert_eq!(child.as_str(), "parent-a");
+        assert!(!self.removed.swap(true, Ordering::Relaxed));
+        Ok(())
+    }
+
+    async fn state_of(&self, _: &TaskId) -> Result<WorktreeSnapshot, StorageError> {
+        unreachable!("cancellation does not check drift")
+    }
+}
+
 struct Harness {
+    worktree: Arc<WorkerWorktree>,
     _temp: tempfile::TempDir,
     pool: sqlx::SqlitePool,
     tasks: Arc<SqliteTaskLedger>,
@@ -98,6 +132,7 @@ async fn harness_with_probe(quota: u32, probe: ProcessProbe) -> Harness {
         ("nospawn".to_string(), peer("nospawn", false, "acp:pi")),
     ])));
     let clock: octog::runtime::orchestration::Clock = Arc::new(|| 1_000);
+    let worktree = Arc::new(WorkerWorktree::default());
     let orchestrator = Arc::new(
         SubTaskOrchestrator::new(
             Arc::new(SqliteSubTaskRepository::new(pool.clone())),
@@ -108,7 +143,7 @@ async fn harness_with_probe(quota: u32, probe: ProcessProbe) -> Harness {
                 agents,
                 stops: Arc::new(SqliteProcessStopEvidence::new(pool.clone(), probe)),
                 auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
-                worktrees: None,
+                worktrees: Some(worktree.clone()),
                 launcher: None,
                 baselines: None,
             },
@@ -117,6 +152,7 @@ async fn harness_with_probe(quota: u32, probe: ProcessProbe) -> Harness {
         .with_quota_limit(quota),
     );
     Harness {
+        worktree,
         _temp: temp,
         pool: pool.clone(),
         tasks,
@@ -678,14 +714,14 @@ async fn regression_remaining_child_wakes_the_current_parent_attempt() {
     assert_eq!(wakes, ["first", "second"]);
 }
 
-#[tokio::test]
-async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
-    use octog::contracts::models::OperationId;
-    use octog::contracts::orchestration::{
-        DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
-    };
-    use tokio::sync::Notify;
+// Advance only while the probe is in flight, after all concurrent SQLite writes.
+async fn exhaust_stop_budget() {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    tokio::time::resume();
+}
 
+async fn running_parent_with_worker(stays_alive: bool) -> (Harness, Arc<Notify>, Arc<Notify>) {
     let probing = Arc::new(Notify::new());
     let stopped = Arc::new(Notify::new());
     let probe: ProcessProbe = {
@@ -697,48 +733,61 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
             let stopped = stopped.clone();
             Box::pin(async move {
                 stopped.notified().await;
-                Ok(false)
+                if stays_alive {
+                    exhaust_stop_budget().await;
+                }
+                Ok(stays_alive)
             })
         })
     };
     let h = harness_with_probe(6, probe).await;
     seed_siblings(&h).await;
-    let parent = TaskId::new("parent");
-    let operation = OperationId::new("op-a");
+    reserve_worker(&h, "op-a", 1, 42, 1001).await;
+    (h, probing, stopped)
+}
+
+async fn reserve_worker(h: &Harness, id: &str, token: u64, pid: u32, now: u64) {
+    use octog::contracts::orchestration::{DispatchRecord, ProcessEvidence};
+
+    let operation = OperationId::new(id);
     let repo = SqliteSubTaskRepository::new(h.pool.clone());
     repo.reserve_dispatch(
         DispatchRecord {
             operation_id: operation.clone(),
-            parent_task_id: parent.clone(),
+            parent_task_id: TaskId::new("parent"),
             parent_attempt_id: AttemptId::new("first"),
             child_task_id: TaskId::new("parent-a"),
             session_id: "session-a".into(),
             engine_id: "acp:claude".into(),
-            fencing_token: 1,
+            fencing_token: token,
             seq: 0,
         },
         "session-a".into(),
         "acp:claude".into(),
         6,
-        1001,
+        now,
     )
     .await
     .unwrap();
     let recorded = repo
         .record_worker_evidence(
             &operation,
-            1,
+            token,
             ProcessEvidence {
                 operation_id: operation.clone(),
-                pid: 42,
-                process_start: "start-a".into(),
+                pid,
+                process_start: if pid == 42 { "start-a" } else { "start-b" }.into(),
                 tree_snapshot: "[]".into(),
-                recorded_at_millis: 1002,
+                recorded_at_millis: now + 1,
             },
         )
         .await
         .unwrap();
     assert_eq!(recorded, FencedWrite::Committed);
+}
+
+async fn parked_parent_with_worker(stays_alive: bool) -> (Harness, Arc<Notify>, Arc<Notify>) {
+    let (h, probing, stopped) = running_parent_with_worker(stays_alive).await;
     assert!(
         h.orchestrator
             .park_parent(&identity("parent", "first"))
@@ -746,6 +795,13 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
             .unwrap()
     );
 
+    (h, probing, stopped)
+}
+
+#[tokio::test]
+async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
+    let (h, probing, stopped) = parked_parent_with_worker(false).await;
+    let parent = TaskId::new("parent");
     let manager = h.orchestrator.task_manager();
     let wake = async {
         probing.notified().await;
@@ -781,6 +837,601 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
             .count(),
         1
     );
+}
+
+async fn assert_no_child_cancellation(h: &Harness) {
+    assert_eq!(status(h, "parent-a").await, TaskStatus::Running);
+    assert_eq!(status(h, "parent").await, TaskStatus::WaitingChildren);
+    assert_no_cancellation_effects(h).await;
+}
+
+async fn assert_no_cancellation_effects(h: &Harness) {
+    assert!(!h.worktree.removed.load(Ordering::Relaxed));
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COUNT(*) FROM task_events WHERE task_id='parent-a'
+             AND kind IN ('task.cancelled', 'cancel_confirmed', 'cancel_unconfirmed')),
+            (SELECT COUNT(*) FROM outbox WHERE event_id IN
+             ('task-cancelled-parent-a', 'cancel-confirmed-parent-a')
+             OR event_id LIKE 'cancel-unconfirmed-parent-a-%'),
+            (SELECT COUNT(*) FROM agent_inbox WHERE child_task_id='parent-a')",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(effects, (0, 0, 0));
+}
+
+async fn dispatch_state(h: &Harness) -> (String, bool, i64) {
+    sqlx::query_as(
+        "SELECT o.status, a.ended_at IS NOT NULL,
+            (SELECT COUNT(*) FROM task_events WHERE task_id='parent' AND kind='dispatch_finished')
+         FROM operations o JOIN attempts a ON a.id='attempt-' || o.id WHERE o.id='op-a'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn rejected_dispatch_after_fence_change_preserves_child_and_allows_retry() {
+    let (h, probing, stopped) = parked_parent_with_worker(false).await;
+    let child = TaskId::new("parent-a");
+    let manager = h.orchestrator.task_manager();
+    let rebind = async {
+        probing.notified().await;
+        sqlx::query("UPDATE dispatches SET fencing_token = 2 WHERE operation_id = 'op-a'")
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        stopped.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(manager.cancel(&child, 1010), rebind)
+    })
+    .await
+    .expect("cancellation must reach and finish the stop check");
+    assert!(
+        matches!(
+            result,
+            Err(TaskError::Storage(StorageError::Conflict { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_no_child_cancellation(&h).await;
+    assert_eq!(dispatch_state(&h).await, ("Executing".into(), false, 0));
+
+    stopped.notify_one();
+    let retry = manager.cancel(&child, 1011).await.unwrap();
+    assert_eq!(retry.status, TaskStatus::Cancelled);
+    assert_eq!(dispatch_state(&h).await, ("Cancelled".into(), true, 1));
+    assert!(h.worktree.removed.load(Ordering::Relaxed));
+    assert_eq!(status(&h, "parent").await, TaskStatus::Queued);
+}
+
+#[tokio::test]
+async fn rejected_dispatch_after_completion_does_not_report_tool_success() {
+    use octog::runtime::orchestration::{TaskAddress, ToolRefusal};
+
+    let (h, probing, stopped) = parked_parent_with_worker(false).await;
+    let parent = identity("parent", "first");
+    let address = TaskAddress {
+        task_id: "parent-a".into(),
+    };
+    let finish = async {
+        probing.notified().await;
+        let repo = SqliteSubTaskRepository::new(h.pool.clone());
+        let write = repo
+            .complete_dispatch(
+                &OperationId::new("op-a"),
+                1,
+                OperationOutcome::Succeeded,
+                1009,
+            )
+            .await
+            .unwrap();
+        assert_eq!(write, FencedWrite::Committed);
+        stopped.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(h.orchestrator.cancel_task(&parent, address), finish)
+    })
+    .await
+    .expect("cancellation must reach and finish the stop check");
+    assert!(
+        matches!(
+            result,
+            Err(ToolRefusal::Storage(StorageError::Conflict { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_no_child_cancellation(&h).await;
+    assert_eq!(dispatch_state(&h).await, ("Succeeded".into(), true, 1));
+}
+
+async fn assert_cancel_rolls_back(trigger: &'static str) {
+    let (h, _, stopped) = parked_parent_with_worker(false).await;
+    sqlx::query(trigger).execute(&h.pool).await.unwrap();
+    stopped.notify_one();
+    let manager = h.orchestrator.task_manager();
+    let result = manager.cancel(&TaskId::new("parent"), 1010).await;
+    assert!(
+        matches!(
+            result,
+            Err(TaskError::Storage(StorageError::Unavailable { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_no_child_cancellation(&h).await;
+    assert_eq!(dispatch_state(&h).await, ("Executing".into(), false, 0));
+}
+
+#[tokio::test]
+async fn rejected_dispatch_event_rolls_back_the_entire_cancellation() {
+    assert_cancel_rolls_back(
+        "CREATE TRIGGER reject_finish BEFORE INSERT ON task_events
+         WHEN NEW.kind = 'dispatch_finished'
+         BEGIN SELECT RAISE(ABORT, 'simulate event failure'); END",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_child_outbox_rolls_back_dispatch_completion() {
+    assert_cancel_rolls_back(
+        "CREATE TRIGGER reject_cancel BEFORE INSERT ON outbox
+         WHEN NEW.event_id = 'cancel-confirmed-parent-a'
+         BEGIN SELECT RAISE(ABORT, 'simulate outbox failure'); END",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_dispatch_cannot_cancel_a_different_child() {
+    use octog::contracts::orchestration::ProcessStopEvidence;
+    use octog::contracts::ports::TaskTransition;
+
+    let (h, _, _) = parked_parent_with_worker(false).await;
+    let transition = TaskTransition {
+        task_id: TaskId::new("parent-b"),
+        from: TaskStatus::Queued,
+        to: TaskStatus::Cancelled,
+        event_kind: "cancel_confirmed".into(),
+        event_payload: "{}".into(),
+        outbox_event_id: "cancel-confirmed-parent-b".into(),
+        outbox_topic: "task.orchestration".into(),
+        timestamp_millis: 1010,
+    };
+    let child = TaskId::new("parent-a");
+    let dispatch = SqliteSubTaskRepository::new(h.pool.clone())
+        .latest_dispatch(&child)
+        .await
+        .unwrap()
+        .unwrap();
+    let worker = SqliteProcessStopEvidence::new(
+        h.pool.clone(),
+        Arc::new(|_, _| Box::pin(async { Ok(false) })),
+    )
+    .evidence(&child)
+    .await
+    .unwrap()
+    .unwrap();
+    let result = h
+        .tasks
+        .commit_cancellation(
+            transition,
+            Some(octog::contracts::ports::CancellationDispatch {
+                operation_id: dispatch.operation_id,
+                fencing_token: dispatch.fencing_token,
+                worker: Some(worker),
+            }),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::Conflict { .. })),
+        "{result:?}"
+    );
+    assert_eq!(status(&h, "parent-b").await, TaskStatus::Queued);
+    assert_eq!(dispatch_state(&h).await, ("Executing".into(), false, 0));
+}
+
+#[tokio::test]
+async fn cancel_after_manual_closure_preserves_the_unknown_operation() {
+    use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
+    use octog::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
+    use octog::contracts::models::{
+        OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome,
+    };
+    use octog::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
+
+    let (h, _, stopped) = parked_parent_with_worker(false).await;
+    let child = TaskId::new("parent-a");
+    SqliteStartupReconciliation::new(h.pool.clone())
+        .startup_reconciliation_at(1010)
+        .await
+        .unwrap();
+    let manager = h.orchestrator.task_manager();
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::NeedsHumanCheck);
+    assert_eq!(dispatch_state(&h).await, ("Unknown".into(), false, 0));
+    assert!(!h.worktree.removed.load(Ordering::Relaxed));
+
+    SqliteOperationReviewRepository::new(h.pool.clone())
+        .submit(OperationReviewRequest {
+            review_id: OperationReviewId::new("review-a"),
+            operation_id: OperationId::new("op-a"),
+            task_id: TaskId::new("parent"),
+            reviewer: "operator".into(),
+            reviewed_at_millis: 1012,
+            outcome: OperationReviewOutcome::ManuallyClosed,
+            evidence_type: OperationReviewEvidenceType::HumanVoucher,
+            evidence_ref: "voucher:dispatch-a".into(),
+        })
+        .await
+        .unwrap();
+
+    stopped.notify_one();
+    let result = manager.cancel(&child, 1013).await.unwrap();
+    assert_eq!(result.status, TaskStatus::Cancelled);
+    assert_eq!(status(&h, "parent").await, TaskStatus::Cancelled);
+    assert_eq!(dispatch_state(&h).await, ("Unknown".into(), true, 0));
+    let review: String = sqlx::query_scalar("SELECT review_status FROM operations WHERE id='op-a'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(review, "ManuallyClosed");
+    assert!(h.worktree.removed.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn cancel_after_completion_cannot_close_a_newer_dispatch() {
+    assert_replaced_dispatch_is_untouched(false).await;
+}
+
+#[tokio::test]
+async fn cancel_timeout_cannot_suspend_a_newer_dispatch() {
+    assert_replaced_dispatch_is_untouched(true).await;
+}
+
+async fn requeue_worker(h: &Harness) {
+    use octog::contracts::ports::TaskTransition;
+
+    let child = TaskId::new("parent-a");
+    let mut from = status(h, "parent-a").await;
+    for to in [TaskStatus::NeedsHumanCheck, TaskStatus::Queued] {
+        if from == to {
+            continue;
+        }
+        h.tasks
+            .commit_transition(TaskTransition {
+                task_id: child.clone(),
+                from,
+                to,
+                event_kind: "test_transition".into(),
+                event_payload: "{}".into(),
+                outbox_event_id: format!("test-transition-{to}"),
+                outbox_topic: "task.lifecycle".into(),
+                timestamp_millis: 1011,
+            })
+            .await
+            .unwrap();
+        from = to;
+    }
+}
+
+#[tokio::test]
+async fn dispatch_must_reject_regressing_or_reused_fences_before_spawning() {
+    use octog::contracts::orchestration::DispatchRefusal;
+
+    let (h, _, _) = running_parent_with_worker(false).await;
+    let child = TaskId::new("parent-a");
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    let mut next = repo.latest_dispatch(&child).await.unwrap().unwrap();
+    assert_eq!(
+        repo.complete_dispatch(&next.operation_id, 1, OperationOutcome::Succeeded, 1010)
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+    requeue_worker(&h).await;
+    next.operation_id = OperationId::new("stale");
+    for token in [0, 1] {
+        next.fencing_token = token;
+        let result = repo
+            .reserve_dispatch(
+                next.clone(),
+                next.session_id.clone(),
+                next.engine_id.clone(),
+                6,
+                1012,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(DispatchRefusal::Storage(StorageError::Conflict { .. }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(status(&h, "parent-a").await, TaskStatus::Queued);
+    }
+    reserve_worker(&h, "op-b", 2, 43, 1013).await;
+    assert_eq!(
+        repo.latest_dispatch(&child)
+            .await
+            .unwrap()
+            .unwrap()
+            .fencing_token,
+        2
+    );
+}
+
+#[tokio::test]
+async fn cancel_timeout_after_redispatch_has_its_own_notice() {
+    let probe: ProcessProbe = Arc::new(|_, _| {
+        Box::pin(async {
+            exhaust_stop_budget().await;
+            Ok(true)
+        })
+    });
+    let h = harness_with_probe(6, probe).await;
+    seed_siblings(&h).await;
+    let child = TaskId::new("parent-a");
+    let manager = h.orchestrator.task_manager();
+    reserve_worker(&h, "op-a", 1, 42, 1001).await;
+    assert_eq!(
+        manager.cancel(&child, 1010).await.unwrap().status,
+        TaskStatus::NeedsHumanCheck
+    );
+    // The old worker subsequently finishes. A human resumes the child.
+    assert_eq!(
+        SqliteSubTaskRepository::new(h.pool.clone())
+            .complete_dispatch(&OperationId::new("op-a"), 1, OperationOutcome::Failed, 1011)
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+    requeue_worker(&h).await;
+    reserve_worker(&h, "op-b", 2, 43, 1012).await;
+    assert_eq!(
+        manager.cancel(&child, 1014).await.unwrap().status,
+        TaskStatus::NeedsHumanCheck
+    );
+    let effects: (i64, i64) = sqlx::query_as(
+        "SELECT
+          (SELECT COUNT(*) FROM task_events WHERE task_id='parent-a' AND kind='cancel_unconfirmed'),
+          (SELECT COUNT(*) FROM outbox WHERE event_id LIKE 'cancel-unconfirmed-parent-a-%')",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(effects, (2, 2));
+    assert!(!h.worktree.removed.load(Ordering::Relaxed));
+}
+
+async fn assert_replaced_dispatch_is_untouched(stays_alive: bool) {
+    let (h, probing, stopped) = running_parent_with_worker(stays_alive).await;
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    assert_eq!(
+        repo.complete_dispatch(
+            &OperationId::new("op-a"),
+            1,
+            OperationOutcome::Succeeded,
+            1009
+        )
+        .await
+        .unwrap(),
+        FencedWrite::Committed
+    );
+    let manager = h.orchestrator.task_manager();
+    let child = TaskId::new("parent-a");
+    let replace = async {
+        probing.notified().await;
+        requeue_worker(&h).await;
+        reserve_worker(&h, "op-b", 2, 43, 1012).await;
+        stopped.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(manager.cancel(&child, 1010), replace)
+    })
+    .await
+    .expect("stop check timed out");
+    assert!(
+        matches!(
+            result,
+            Err(TaskError::Storage(StorageError::Conflict { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::Running);
+    assert_eq!(dispatch_state(&h).await, ("Succeeded".into(), true, 1));
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM operations o JOIN attempts a ON a.id='attempt-' || o.id
+         WHERE o.id='op-b' AND o.status='Executing' AND a.ended_at IS NULL)",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(open);
+    assert_no_cancellation_effects(&h).await;
+}
+
+#[tokio::test]
+async fn cancel_rejects_a_process_tree_refreshed_during_the_stop_check() {
+    assert_refreshed_tree_is_untouched(false).await;
+}
+
+#[tokio::test]
+async fn cancel_timeout_cannot_suspend_a_worker_with_a_refreshed_process_tree() {
+    assert_refreshed_tree_is_untouched(true).await;
+}
+
+async fn assert_refreshed_tree_is_untouched(stays_alive: bool) {
+    use octog::contracts::orchestration::ProcessEvidence;
+
+    let (h, probing, stopped) = parked_parent_with_worker(stays_alive).await;
+    let child = TaskId::new("parent-a");
+    let manager = h.orchestrator.task_manager();
+    let refresh = async {
+        probing.notified().await;
+        let op = OperationId::new("op-a");
+        let update = SqliteSubTaskRepository::new(h.pool.clone())
+            .record_worker_evidence(
+                &op,
+                1,
+                ProcessEvidence {
+                    operation_id: op.clone(),
+                    pid: 42,
+                    process_start: "start-a".into(),
+                    tree_snapshot: r#"[[43,"descendant"]]"#.into(),
+                    recorded_at_millis: 1011,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(update, FencedWrite::Committed);
+        stopped.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(manager.cancel(&child, 1010), refresh)
+    })
+    .await
+    .expect("stop check timed out");
+    assert!(
+        matches!(
+            result,
+            Err(TaskError::Storage(StorageError::Conflict { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_no_child_cancellation(&h).await;
+    assert_eq!(dispatch_state(&h).await, ("Executing".into(), false, 0));
+}
+
+#[tokio::test]
+async fn cancel_after_completion_cannot_use_old_evidence_for_another_open_attempt() {
+    let (h, _, stopped) = parked_parent_with_worker(false).await;
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    assert_eq!(
+        repo.complete_dispatch(&OperationId::new("op-a"), 1, OperationOutcome::Failed, 1009)
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+         VALUES ('other', 'parent-a', 'session-a', 'resume', 1010)",
+    )
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    stopped.notify_one();
+    let result = h
+        .orchestrator
+        .task_manager()
+        .cancel(&TaskId::new("parent-a"), 1011)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TaskError::Storage(StorageError::Conflict { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_no_child_cancellation(&h).await;
+    assert_eq!(dispatch_state(&h).await, ("Failed".into(), true, 1));
+    let open: bool = sqlx::query_scalar("SELECT ended_at IS NULL FROM attempts WHERE id='other'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(open);
+}
+
+#[tokio::test]
+async fn cancel_timeout_keeps_the_current_worker_and_suspends_its_task() {
+    let (h, _, stopped) = running_parent_with_worker(true).await;
+    stopped.notify_one();
+    let task = h
+        .orchestrator
+        .task_manager()
+        .cancel(&TaskId::new("parent-a"), 1010)
+        .await
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::NeedsHumanCheck);
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::NeedsHumanCheck);
+    assert_eq!(dispatch_state(&h).await, ("Executing".into(), false, 0));
+    assert!(!h.worktree.removed.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn cancel_stop_checks_the_original_descendant_even_if_the_snapshot_changes_back() {
+    use std::sync::atomic::AtomicUsize;
+    let polling = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let descendant_probed = Arc::new(AtomicBool::new(false));
+    let probe: ProcessProbe = {
+        let polling = polling.clone();
+        let resume = resume.clone();
+        let descendant_probed = descendant_probed.clone();
+        let roots = AtomicUsize::new(0);
+        Arc::new(move |pid, start| {
+            if pid == 43 {
+                assert_eq!(start, "descendant");
+                descendant_probed.store(true, Ordering::Relaxed);
+                return Box::pin(async {
+                    exhaust_stop_budget().await;
+                    Ok(true)
+                });
+            }
+            assert_eq!(pid, 42);
+            let index = roots.fetch_add(1, Ordering::Relaxed);
+            let resume = resume.clone();
+            let polling = polling.clone();
+            Box::pin(async move {
+                if index < 2 {
+                    polling.notify_one();
+                    resume.notified().await;
+                }
+                Ok(index == 0)
+            })
+        })
+    };
+    let h = harness_with_probe(6, probe).await;
+    seed_siblings(&h).await;
+    reserve_worker(&h, "op-a", 1, 42, 1001).await;
+    let manager = h.orchestrator.task_manager();
+    let child = TaskId::new("parent-a");
+    // Inject out-of-order storage snapshots independently of the evidence writer's fence.
+    async fn set_tree(h: &Harness, tree: &'static str, at: i64) {
+        let changed = sqlx::query(
+            "UPDATE child_processes SET tree_snapshot=?, recorded_at_millis=?
+             WHERE child_task_id='parent-a' AND operation_id='op-a'",
+        )
+        .bind(tree)
+        .bind(at)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+    let full = r#"[[43,"descendant"]]"#;
+    set_tree(&h, full, 1004).await;
+    let refresh = async {
+        for (tree, at) in [("[]", 1003), (full, 1004)] {
+            polling.notified().await;
+            set_tree(&h, tree, at).await;
+            resume.notify_one();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(manager.cancel(&child, 1010), refresh)
+    })
+    .await
+    .expect("both root probes must finish");
+    assert!(descendant_probed.load(Ordering::Relaxed));
+    assert_eq!(result.unwrap().status, TaskStatus::NeedsHumanCheck);
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::NeedsHumanCheck);
+    assert_eq!(dispatch_state(&h).await, ("Executing".into(), false, 0));
+    assert!(!h.worktree.removed.load(Ordering::Relaxed));
 }
 
 /// A confirmed stop authorizes `Cancelled`, but the dispatch row is fenced separately. When the
@@ -859,46 +1510,8 @@ async fn regression_confirmed_cancel_closes_a_reconciled_unknown_dispatch() {
 /// Reserves a dispatch for `parent-a` and records a stopped worker, the state a confirmed
 /// cancel starts from.
 async fn reserve_executing_dispatch(h: &Harness) -> OperationId {
-    use octog::contracts::orchestration::{
-        DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
-    };
-
-    let operation = OperationId::new("op-a");
-    let repo = SqliteSubTaskRepository::new(h.pool.clone());
-    repo.reserve_dispatch(
-        DispatchRecord {
-            operation_id: operation.clone(),
-            parent_task_id: TaskId::new("parent"),
-            parent_attempt_id: AttemptId::new("first"),
-            child_task_id: TaskId::new("parent-a"),
-            session_id: "session-a".into(),
-            engine_id: "acp:claude".into(),
-            fencing_token: 1,
-            seq: 0,
-        },
-        "session-a".into(),
-        "acp:claude".into(),
-        6,
-        1001,
-    )
-    .await
-    .unwrap();
-    let recorded = repo
-        .record_worker_evidence(
-            &operation,
-            1,
-            ProcessEvidence {
-                operation_id: operation.clone(),
-                pid: 42,
-                process_start: "start-a".into(),
-                tree_snapshot: "[]".into(),
-                recorded_at_millis: 1002,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(recorded, FencedWrite::Committed);
-    operation
+    reserve_worker(h, "op-a", 1, 42, 1001).await;
+    OperationId::new("op-a")
 }
 
 async fn persisted_cancel_state(h: &Harness) -> (TaskStatus, i64, String) {

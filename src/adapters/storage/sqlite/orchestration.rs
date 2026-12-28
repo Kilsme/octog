@@ -28,7 +28,7 @@ use crate::contracts::orchestration::{
     TimeoutOutcome, WakeOutcome, WorktreeBaseline, WorktreeBaselineRepository, WorktreeRecord,
     WorktreeRecordStore,
 };
-use crate::contracts::ports::OperationOutcome;
+use crate::contracts::ports::{CancellationDispatch, OperationOutcome};
 
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable {
@@ -174,7 +174,28 @@ impl SqliteSubTaskRepository {
         .map_err(map_row)?
         .rows_affected();
         if updated != 1 {
-            return Ok(FencedWrite::Rejected);
+            // Manual closure already settled the parent-owned operation. A
+            // confirmed stop may close its dangling child attempt, but must
+            // preserve the Unknown outcome and its human review.
+            if !accept_unknown {
+                return Ok(FencedWrite::Rejected);
+            }
+            let closed = sqlx::query(
+                "UPDATE attempts SET ended_at = ? WHERE id = ? AND ended_at IS NULL
+                 AND EXISTS (SELECT 1 FROM operations WHERE id = ?
+                             AND status = 'Unknown' AND review_status = 'ManuallyClosed')",
+            )
+            .bind(now)
+            .bind(format!("attempt-{}", operation_id.as_str()))
+            .bind(operation_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            return Ok(if closed.rows_affected() == 1 {
+                FencedWrite::Committed
+            } else {
+                FencedWrite::Rejected
+            });
         }
         let (parent, child) = sqlx::query_as::<_, (String, String)>(
             "SELECT parent_task_id, child_task_id FROM dispatches WHERE operation_id = ?",
@@ -488,6 +509,29 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             });
         }
 
+        let fencing_token = i64::try_from(dispatch.fencing_token).map_err(|_| {
+            DispatchRefusal::Storage(StorageError::PreconditionFailed {
+                reason: "fencing token exceeds the SQLite integer range".to_string(),
+            })
+        })?;
+        // A clock rollback must not start a worker whose evidence would be
+        // rejected as stale. Check before opening the attempt or issuing work.
+        let stale = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM dispatches WHERE child_task_id = ? AND fencing_token >= ?)",
+        )
+        .bind(dispatch.child_task_id.as_str())
+        .bind(fencing_token)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if stale {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("dispatch for task {}", dispatch.child_task_id),
+            }
+            .into());
+        }
+
         // The child Attempt opens in the same transaction as its dispatch: the two-plane rule
         // above keys on an open Attempt, so a second dispatch of the same child is Busy from
         // here on, and a crash before the worker starts leaves a visible open Attempt.
@@ -562,11 +606,6 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             return Err(DispatchRefusal::Storage(map_row(error)));
         }
 
-        let fencing_token = i64::try_from(dispatch.fencing_token).map_err(|_| {
-            DispatchRefusal::Storage(StorageError::PreconditionFailed {
-                reason: "fencing token exceeds the SQLite integer range".to_string(),
-            })
-        })?;
         let seq = next_seq(&mut tx, &dispatch.parent_task_id)
             .await
             .map_err(DispatchRefusal::Storage)?;
@@ -729,13 +768,21 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         let token = i64::try_from(fencing_token).map_err(|_| StorageError::PreconditionFailed {
             reason: "fencing token exceeds the SQLite integer range".to_string(),
         })?;
+        if evidence.operation_id != *operation_id {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(FencedWrite::Rejected);
+        }
         // Same fence as `complete_dispatch`: the dispatch row issues the token, and the
         // operation must still be Executing. An Unknown operation (restart reconciliation)
         // never accepts evidence, so a late worker cannot overwrite the recovery picture.
         let child_task_id = sqlx::query_scalar::<_, String>(
             "SELECT d.child_task_id FROM dispatches d
              JOIN operations o ON o.id = d.operation_id
-             WHERE d.operation_id = ? AND d.fencing_token = ? AND o.status = 'Executing'",
+             WHERE d.operation_id = ? AND d.fencing_token = ? AND o.status = 'Executing'
+               AND NOT EXISTS (
+                   SELECT 1 FROM dispatches newer WHERE newer.child_task_id = d.child_task_id
+                   AND newer.fencing_token > d.fencing_token
+               )",
         )
         .bind(operation_id.as_str())
         .bind(token)
@@ -747,7 +794,9 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             return Ok(FencedWrite::Rejected);
         };
         let now = millis(evidence.recorded_at_millis, "recorded_at_millis")?;
-        sqlx::query(
+        // Evidence time orders observations of the same dispatch only. A new
+        // dispatch is authorized by its fence, independently of clock changes.
+        let written = sqlx::query(
             "INSERT INTO child_processes
              (child_task_id, operation_id, pid, process_start, tree_snapshot, recorded_at_millis)
              VALUES (?, ?, ?, ?, ?, ?)
@@ -756,7 +805,13 @@ impl SubTaskRepository for SqliteSubTaskRepository {
                 pid = excluded.pid,
                 process_start = excluded.process_start,
                 tree_snapshot = excluded.tree_snapshot,
-                recorded_at_millis = excluded.recorded_at_millis",
+                recorded_at_millis = excluded.recorded_at_millis
+             WHERE child_processes.operation_id <> excluded.operation_id
+                OR child_processes.recorded_at_millis < excluded.recorded_at_millis
+                OR (child_processes.recorded_at_millis = excluded.recorded_at_millis
+                    AND child_processes.pid = excluded.pid
+                    AND child_processes.process_start = excluded.process_start
+                    AND child_processes.tree_snapshot = excluded.tree_snapshot)",
         )
         .bind(&child_task_id)
         .bind(operation_id.as_str())
@@ -767,9 +822,64 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .execute(&mut *tx)
         .await
         .map_err(map_row)?;
+        if written.rows_affected() != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(FencedWrite::Rejected);
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(FencedWrite::Committed)
     }
+}
+
+/// Reject stale stop results before changing the Task, even for a timeout.
+/// The original worker can disappear while a new dispatch takes over the child.
+pub(super) async fn cancellation_matches_in(
+    tx: &mut sqlx::SqliteConnection,
+    child: &TaskId,
+    observed: Option<&CancellationDispatch>,
+    target: TaskStatus,
+) -> Result<bool, StorageError> {
+    let current = sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT d.operation_id, d.fencing_token, o.status
+         FROM dispatches d JOIN operations o ON o.id = d.operation_id
+         WHERE d.child_task_id = ? ORDER BY d.fencing_token DESC LIMIT 1",
+    )
+    .bind(child.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_row)?;
+    let Some(dispatch) = observed else {
+        return Ok(current.is_none());
+    };
+    let Some((operation, token, status)) = current else {
+        return Ok(false);
+    };
+    if operation != dispatch.operation_id.as_str()
+        || u64::try_from(token).ok() != Some(dispatch.fencing_token)
+        || !matches!(status.as_str(), "Executing" | "Unknown")
+        || worker_evidence_in(tx, child).await? != dispatch.worker
+    {
+        return Ok(false);
+    }
+    // Missing or mismatched spawn evidence only justifies suspension.
+    if target == TaskStatus::Cancelled
+        && dispatch
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.operation_id != dispatch.operation_id)
+    {
+        return Ok(false);
+    }
+    let other_attempt = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM attempts
+         WHERE task_id = ? AND ended_at IS NULL AND id <> ?)",
+    )
+    .bind(child.as_str())
+    .bind(format!("attempt-{operation}"))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_row)?;
+    Ok(!other_attempt)
 }
 
 fn dispatch_row(
@@ -1529,38 +1639,46 @@ impl std::fmt::Debug for SqliteProcessStopEvidence {
     }
 }
 
+async fn worker_evidence_in(
+    conn: &mut sqlx::SqliteConnection,
+    child_task_id: &TaskId,
+) -> Result<Option<ProcessEvidence>, StorageError> {
+    let row = sqlx::query_as::<_, (String, i64, String, String, i64)>(
+        "SELECT operation_id, pid, process_start, tree_snapshot, recorded_at_millis
+         FROM child_processes WHERE child_task_id = ?",
+    )
+    .bind(child_task_id.as_str())
+    .fetch_optional(conn)
+    .await
+    .map_err(map_row)?;
+    row.map(
+        |(operation_id, pid, process_start, tree_snapshot, recorded_at_millis)| {
+            Ok(ProcessEvidence {
+                operation_id: OperationId::new(operation_id),
+                pid: u32::try_from(pid).map_err(|_| StorageError::Corrupt {
+                    reason: "process id is negative".to_string(),
+                })?,
+                process_start,
+                tree_snapshot,
+                recorded_at_millis: u64::try_from(recorded_at_millis).map_err(|_| {
+                    StorageError::Corrupt {
+                        reason: "recorded_at_millis is negative".to_string(),
+                    }
+                })?,
+            })
+        },
+    )
+    .transpose()
+}
+
 #[async_trait]
 impl ProcessStopEvidence for SqliteProcessStopEvidence {
     async fn evidence(
         &self,
         child_task_id: &TaskId,
     ) -> Result<Option<ProcessEvidence>, StorageError> {
-        let row = sqlx::query_as::<_, (String, i64, String, String, i64)>(
-            "SELECT operation_id, pid, process_start, tree_snapshot, recorded_at_millis
-             FROM child_processes WHERE child_task_id = ?",
-        )
-        .bind(child_task_id.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_row)?;
-        row.map(
-            |(operation_id, pid, process_start, tree_snapshot, recorded_at_millis)| {
-                Ok(ProcessEvidence {
-                    operation_id: OperationId::new(operation_id),
-                    pid: u32::try_from(pid).map_err(|_| StorageError::Corrupt {
-                        reason: "process id is negative".to_string(),
-                    })?,
-                    process_start,
-                    tree_snapshot,
-                    recorded_at_millis: u64::try_from(recorded_at_millis).map_err(|_| {
-                        StorageError::Corrupt {
-                            reason: "recorded_at_millis is negative".to_string(),
-                        }
-                    })?,
-                })
-            },
-        )
-        .transpose()
+        let mut conn = self.pool.acquire().await.map_err(unavailable)?;
+        worker_evidence_in(&mut conn, child_task_id).await
     }
 
     async fn is_stopped(&self, child_task_id: &TaskId) -> Result<StopVerdict, StorageError> {
@@ -1571,32 +1689,30 @@ impl ProcessStopEvidence for SqliteProcessStopEvidence {
         &self,
         child_task_id: &TaskId,
     ) -> Result<StopVerdictReason, StorageError> {
-        // Every recorded (pid, start) pair must be gone. A PID that is alive with a different
-        // start identity was reused by an unrelated process and does not count as alive; a
-        // PID alive with the recorded identity does. An empty recorded identity means the
-        // worker died before its handle was recorded: its stop is unconfirmed, never
-        // confirmed (C-18).
         let Some(evidence) = self.evidence(child_task_id).await? else {
-            // No recorded spawn: nothing was ever started, so nothing can be alive.
+            // A caller with a reserved dispatch must separately require spawn evidence.
             return Ok(StopVerdictReason::TreeGone);
         };
-        let tree: Vec<(u32, String)> =
-            serde_json::from_str(&evidence.tree_snapshot).unwrap_or_default();
-        if evidence.process_start.is_empty() {
-            return Ok(StopVerdictReason::NoIdentity);
-        }
-        let mut members = vec![(evidence.pid, evidence.process_start.clone())];
-        members.extend(tree);
-        for (pid, start) in members {
+        Ok(self.probe_snapshot(&evidence).await)
+    }
+
+    async fn probe_snapshot(&self, evidence: &ProcessEvidence) -> StopVerdictReason {
+        // A malformed tree or a missing start identity cannot prove a stop.
+        let Ok(tree) = serde_json::from_str::<Vec<(u32, String)>>(&evidence.tree_snapshot) else {
+            return StopVerdictReason::ProbeFault;
+        };
+        let root = (evidence.pid, evidence.process_start.clone());
+        for (pid, start) in std::iter::once(root).chain(tree) {
+            if start.is_empty() {
+                return StopVerdictReason::NoIdentity;
+            }
             match (self.probe)(pid, start).await {
-                Err(()) => return Ok(StopVerdictReason::ProbeFault),
-                Ok(true) => {
-                    return Ok(StopVerdictReason::TrackedProcessAlive { pid });
-                }
+                Err(()) => return StopVerdictReason::ProbeFault,
+                Ok(true) => return StopVerdictReason::TrackedProcessAlive { pid },
                 Ok(false) => {}
             }
         }
-        Ok(StopVerdictReason::TreeGone)
+        StopVerdictReason::TreeGone
     }
 }
 
