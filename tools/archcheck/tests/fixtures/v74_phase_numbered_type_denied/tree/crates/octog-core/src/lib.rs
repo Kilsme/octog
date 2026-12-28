@@ -5,3 +5,7 @@ pub mod domain;
 pub struct Phase23BackgroundRunner;
 
 pub fn P21CLaunch() {}
+
+/// Bare milestone and lower-case suffix are denied too.
+pub struct Phase23;
+pub struct Phase23runner;

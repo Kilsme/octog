@@ -2924,7 +2924,7 @@ fn check_phase_dependencies(
 /// written as `P23c…` is not matched and must be caught in review.
 static MILESTONE_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:struct|enum|trait|type|fn|const|static)\s+(?:r#)?((?:Phase\d+[A-Z_]|P\d+[A-Z_][A-Za-z0-9_]*)[A-Za-z0-9_]*)",
+        r"\b(?:struct|enum|trait|type|fn|const|static)\s+(?:r#)?((?:Phase\d+|P\d+[A-Z_])[A-Za-z0-9_]*)",
     )
     .expect("MILESTONE_IDENT_RE is a valid pattern")
 });
@@ -4198,6 +4198,9 @@ mod tests {
             "type Phase14Notice = u8;",
             "fn Phase7Start() {}",
             "static Phase9TABLE: u8 = 9;",
+            "pub struct Phase23;",
+            "pub struct Phase23runner;",
+            "pub struct r#Phase23;",
         ] {
             assert!(MILESTONE_IDENT_RE.is_match(hit), "{hit}");
         }

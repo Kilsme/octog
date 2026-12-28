@@ -137,7 +137,7 @@ tests/fixtures/<case>/
 | `v71_phase23_yaml_serde_before_phase23_denied` | spec | Root manifest declares `phase = 22` and `octog-core` depends on `yaml_serde`: rejected as outside the Phase 22 allowlist, which pins that the dependency is authorised only from Phase 23 (RFC 0006 §3.2: `phase`, `PHASE_SCOPES` and fixtures land in the same PR) |
 | `v72_supervisor_yaml_serde_allowed` | spec | `phase = 23` with `crates/octog-supervisor` declaring the full R1 set plus `yaml_serde = "=0.10.7"`, the unified configuration parser: passes, which pins that the R1 allow-list gained exactly this crate (RFC 0269 §4b YAML amendment) |
 | `v73_supervisor_unlisted_dep_denied` | spec | The same Supervisor manifest additionally declares `toml = "0.8"`: denied under rule R1 (RFC 0269 §11), which pins that the allow-list stayed closed around the added parser |
-| `v74_phase_numbered_type_denied` | AGENTS.md | `crates/octog-core` declares `struct Phase23BackgroundRunner` and `fn P21CLaunch`: two findings with `file:line` and the identifier, which pins that a roadmap milestone is denied in `struct`/`enum`/`trait`/`type`/`fn`/`const`/`static` names in every product crate (the pattern #110 removed) |
+| `v74_phase_numbered_type_denied` | AGENTS.md | `crates/octog-core` declares `struct Phase23BackgroundRunner`, `fn P21CLaunch`, `struct Phase23` and `struct Phase23runner`: four findings with `file:line` and the identifier, which pins that a roadmap milestone is denied in `struct`/`enum`/`trait`/`type`/`fn`/`const`/`static` names in every product crate, with or without a suffix (the pattern #110 removed; bare `Phase23` was a review finding on #111) |
 | `v75_milestone_suffix_and_tools_ignored` | AGENTS.md | `PhaseScope`, `RunnerPhase23`, `P2pSocket`, `enum Phase`, `PHASE23`, `phase_run`, a doc comment, a `//` comment, a string literal and a phase-free file under `tools/`: passes, which pins that only a leading milestone counts, masked text is not read, and `tools/` is not a product crate |
 
 ## Deltas from the oracle
@@ -307,6 +307,7 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Scan raw source for `HOME` environment arguments without masking comments | `f5_home_env_in_comment` (exit 0 → 1) |
 | Collapse multi-byte characters to one masked byte | `f6_home_env_after_unicode_comment` (exit 1 → 0 or panic) |
 | Drop the milestone-identifier check | `v74_phase_numbered_type_denied` (exit 1 → 0) |
+| Require an upper-case suffix after `Phase<digits>` (the first #111 regex) | `v74_phase_numbered_type_denied` (4 findings → 2; stderr differs) |
 | Feed the milestone check raw text instead of the masked code | `v75_milestone_suffix_and_tools_ignored` (exit 0 → 1: the `//` comment is reported) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
