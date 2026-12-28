@@ -969,6 +969,32 @@ async fn legacy_worktree_is_reused_and_isolated_from_a_case_variant() {
 }
 
 #[tokio::test]
+async fn invalid_child_id_cannot_reuse_a_recorded_worktree() {
+    let rt = runtime(&[tool_names::SESSION_SEND]).await;
+    let child = TaskId::new("legacy__child");
+    seed(&rt, child.as_str(), TaskStatus::Running, "legacy").await;
+    let adapter = git_adapter(rt._temp.path());
+    let legacy = adapter
+        .create(child.as_str(), "octog/child/legacy__child")
+        .unwrap();
+    let record = WorktreeRecord {
+        path: legacy.path.to_str().unwrap().to_owned(),
+        branch: legacy.branch,
+    };
+    let records = SqliteWorktreeRecordStore::new(rt.pool.clone());
+    records.insert(&child, record.clone(), "", 1).await.unwrap();
+    let trees = worktrees(adapter, &rt.pool);
+    let before = trees.state_of(&child).await.unwrap();
+
+    assert!(matches!(
+        trees.ensure(&child, None).await,
+        Err(StorageError::Corrupt { .. })
+    ));
+    assert_eq!(records.get(&child).await.unwrap(), Some(record));
+    assert_eq!(trees.state_of(&child).await.unwrap(), before);
+}
+
+#[tokio::test]
 async fn invalid_child_id_cannot_allocate_a_worktree() {
     let rt = runtime(&[tool_names::SESSION_SEND]).await;
     let trees = worktrees(git_adapter(rt._temp.path()), &rt.pool);
