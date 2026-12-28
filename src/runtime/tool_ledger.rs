@@ -18,8 +18,9 @@ use crate::contracts::errors::{PermissionError, StorageError, ToolError};
 use crate::contracts::models::OperationId;
 use crate::contracts::permissions::{PermissionDecision, PermissionRequest};
 use crate::contracts::ports::{
-    OperationOutcome, PermissionHandler, ToolCallOutcome, ToolCallRequest, ToolExecutor,
-    ToolOperationFinish, ToolOperationLedger, ToolOperationStart,
+    DenialExit, DenialSource, OperationOutcome, PermissionDenial, PermissionHandler,
+    ToolCallOutcome, ToolCallRequest, ToolExecutor, ToolOperationFinish, ToolOperationLedger,
+    ToolOperationStart,
 };
 use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::policy::blast_radius_action;
@@ -142,6 +143,37 @@ impl ToolExecutor for LedgerBoundToolExecutor {
 }
 
 impl GovernedState {
+    async fn refuse(
+        &self,
+        scope: &ToolExecutionScope,
+        request: &ToolCallRequest,
+        exit: DenialExit,
+        mut reason: String,
+    ) -> ToolError {
+        let row = PermissionDenial {
+            source: DenialSource::Governed,
+            scope_hash: canonical_sha256(&serde_json::json!([
+                scope.task_id.as_str(),
+                scope.attempt_id.as_str()
+            ])),
+            session_hash: canonical_sha256(&serde_json::json!(scope.session_id.as_str())),
+            call_hash: Some(canonical_sha256(&serde_json::json!(request.call_id))),
+            tool_hash: canonical_sha256(&serde_json::json!(request.normalized_name)),
+            input_hash: input_hash(&request.arguments_json),
+            exit,
+            timestamp_millis: (self.clock)(),
+        };
+        // Audit failure must never turn a denial into a retryable operation.
+        if self.operations.append_permission_denial(row).await.is_err() {
+            reason.push_str(" (permission audit unavailable)");
+        }
+        record(scope, request, false, None, Some(reason.clone()), None);
+        ToolError::Denied {
+            tool: request.normalized_name.clone(),
+            reason,
+        }
+    }
+
     async fn run(
         &self,
         request: ToolCallRequest,
@@ -161,13 +193,15 @@ impl GovernedState {
         match self.permission.decide(&permission_request).await {
             Ok(PermissionDecision::AllowOnce) => {}
             Ok(PermissionDecision::Deny { reason }) => {
-                record(scope, &request, false, None, Some(reason.clone()), None);
-                return Err(ToolError::Denied { tool, reason });
+                return Err(self
+                    .refuse(scope, &request, DenialExit::DeniedByPep, reason)
+                    .await);
             }
             Err(error) => {
                 let reason = permission_error_reason(&error);
-                record(scope, &request, false, None, Some(reason.clone()), None);
-                return Err(ToolError::Denied { tool, reason });
+                return Err(self
+                    .refuse(scope, &request, DenialExit::Rejected, reason)
+                    .await);
             }
         }
 
@@ -180,14 +214,13 @@ impl GovernedState {
                 "blast_radius action `{}` requires human approval and cannot be auto-released by the executor: {}",
                 action.id, action.description
             );
-            record(scope, &request, false, None, Some(reason.clone()), None);
-            return Err(ToolError::Denied { tool, reason });
+            return Err(self
+                .refuse(scope, &request, DenialExit::Rejected, reason)
+                .await);
         }
 
         let operation_id = self.next_operation_id();
-        let arguments = serde_json::from_str::<serde_json::Value>(&request.arguments_json)
-            .unwrap_or_else(|_| serde_json::Value::String(request.arguments_json.clone()));
-        let args_hash = canonical_sha256(&arguments);
+        let args_hash = input_hash(&request.arguments_json);
         let started_at = (self.clock)();
         let start = ToolOperationStart {
             operation_id: operation_id.clone(),
@@ -447,6 +480,12 @@ fn mcp_server_of(normalized_tool_name: &str) -> Option<String> {
         .map(|(server, _)| server.to_string())
 }
 
+fn input_hash(raw: &str) -> String {
+    canonical_sha256(
+        &serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.into())),
+    )
+}
+
 fn permission_error_reason(error: &PermissionError) -> String {
     format!("permission decision failed: {error}")
 }
@@ -489,6 +528,10 @@ mod tests {
 
     #[async_trait]
     impl ToolOperationLedger for NoopLedger {
+        async fn append_permission_denial(&self, _: PermissionDenial) -> Result<(), StorageError> {
+            Ok(())
+        }
+
         async fn begin_tool_operation(
             &self,
             _start: ToolOperationStart,

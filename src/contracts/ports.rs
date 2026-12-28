@@ -1467,6 +1467,55 @@ pub struct ToolOperationFinish {
     pub timestamp_millis: u64,
 }
 
+/// Origin of an audit record. Only the acceptance harness creates probe records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialSource {
+    /// ACP permission request in a running session.
+    Acp,
+    /// Call through the governed executor.
+    Governed,
+    /// One capability in a confinement probe.
+    Probe,
+}
+
+/// Only an explicit denial by the permission enforcement point is PEP evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenialExit {
+    /// Host intent committed before a probe prompt, with no bridge call id yet.
+    ProbeStarted,
+    /// No permission request arrived before the probe ended.
+    NotAttempted,
+    /// Tool identity failed verification before policy evaluation.
+    UnverifiableTool,
+    /// Policy explicitly denied the request.
+    DeniedByPep,
+    /// A runtime guard, handler failure or missing safe permission option blocked release.
+    Rejected,
+}
+
+/// Redacted append-only audit event. All identities and inputs are canonical JSON
+/// SHA-256 digests. A probe uses a fresh host scope per capability, independent
+/// of the untrusted bridge call id. No task or executing operation is required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionDenial {
+    /// Boundary that refused the call or initiated a probe.
+    pub source: DenialSource,
+    /// Engine, task/attempt pair, or unique probe capability attempt.
+    pub scope_hash: String,
+    /// Session binding.
+    pub session_hash: String,
+    /// Call identity, absent only before dispatch or when no request arrived.
+    pub call_hash: Option<String>,
+    /// Normalized name or unverified declaration.
+    pub tool_hash: String,
+    /// Canonical input digest, or probe intent digest before any request.
+    pub input_hash: String,
+    /// Attempt marker or terminal classification.
+    pub exit: DenialExit,
+    /// Milliseconds since the Unix epoch, excluded from replay equality.
+    pub timestamp_millis: u64,
+}
+
 /// Ledger contract for governed tool calls (RFC 0006 §2.5 item 1).
 ///
 /// It is separate from [`OperationRepository`] because a governed tool call starts without a
@@ -1474,6 +1523,10 @@ pub struct ToolOperationFinish {
 /// Implementations still own every transaction handle inside the adapter.
 #[async_trait]
 pub trait ToolOperationLedger: Send + Sync {
+    /// Append a refusal or probe marker without creating an executable operation.
+    /// Identical retries are idempotent. Conflicting bindings fail closed.
+    async fn append_permission_denial(&self, row: PermissionDenial) -> Result<(), StorageError>;
+
     /// Commits the `Executing` row and its start event in one `BEGIN IMMEDIATE` transaction.
     async fn begin_tool_operation(&self, start: ToolOperationStart) -> Result<(), StorageError>;
 

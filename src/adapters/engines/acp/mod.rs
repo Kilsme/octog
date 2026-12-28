@@ -54,8 +54,10 @@ use crate::contracts::models::{EffortTier, SessionId, TaskId, Track};
 use crate::contracts::permissions::{PermissionDecision, PermissionRequest};
 use crate::contracts::ports::SessionRole;
 use crate::contracts::ports::{
-    AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions,
+    AgentSession, DenialExit, DenialSource, ExecutionEnginePort, PermissionDenial,
+    PermissionHandler, SessionOptions, ToolOperationLedger,
 };
+use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::tool_name::{NormalizedTool, normalize_tool_call};
 
@@ -107,12 +109,18 @@ fn failure_reason(error: &AgentError) -> String {
 /// Receives only call identity and normalized name, before the denial is returned.
 type DenialObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+#[derive(Clone, Default)]
+struct DenialAudit {
+    ledger: Option<Arc<dyn ToolOperationLedger>>,
+    observer: Option<DenialObserver>,
+}
+
 /// Engine adapter for external ACP agents.
 pub struct AcpEngine {
     id: &'static str,
     config: AcpEngineConfig,
     permission: Arc<dyn PermissionHandler>,
-    observer: Option<DenialObserver>,
+    audit: DenialAudit,
 }
 
 impl AcpEngine {
@@ -131,7 +139,7 @@ impl AcpEngine {
             id,
             config,
             permission,
-            observer: None,
+            audit: DenialAudit::default(),
         })
     }
 
@@ -141,13 +149,20 @@ impl AcpEngine {
         self
     }
 
+    /// Attach the persistent refusal sink. A write failure can never release a call
+    /// or notify the probe observer that a durable denial succeeded.
+    pub fn with_denial_ledger(mut self, ledger: Arc<dyn ToolOperationLedger>) -> Self {
+        self.audit.ledger = Some(ledger);
+        self
+    }
+
     /// Observe brain denials for the confinement audit. The observer has no authority
     /// to release a call and never receives arguments or model output.
     pub fn on_brain_denial(
         mut self,
         observer: impl Fn(&str, &str) + Send + Sync + 'static,
     ) -> Self {
-        self.observer = Some(Arc::new(observer));
+        self.audit.observer = Some(Arc::new(observer));
         self
     }
 
@@ -188,7 +203,7 @@ impl ExecutionEnginePort for AcpEngine {
             self.id,
             self.config.clone(),
             self.permission.clone(),
-            self.observer.clone(),
+            self.audit.clone(),
             options,
         )
         .await?;
@@ -244,7 +259,7 @@ impl AcpSession {
         engine_id: &'static str,
         mut config: AcpEngineConfig,
         permission: Arc<dyn PermissionHandler>,
-        observer: Option<DenialObserver>,
+        audit: DenialAudit,
         options: SessionOptions,
     ) -> Result<Self, AgentError> {
         let workdir = PathBuf::from(&options.workdir);
@@ -271,7 +286,7 @@ impl AcpSession {
             text: Arc::new(Mutex::new(String::new())),
             names: Arc::new(Mutex::new(HashMap::new())),
             permission,
-            observer,
+            audit,
         };
         let finished = Arc::new(Notify::new());
         let reclaimed = finished.clone();
@@ -423,10 +438,53 @@ struct DriverState {
     /// authorized by the name the agent already declared for that call.
     names: Arc<Mutex<HashMap<String, NormalizedTool>>>,
     permission: Arc<dyn PermissionHandler>,
-    observer: Option<DenialObserver>,
+    audit: DenialAudit,
 }
 
 impl DriverState {
+    /// A refusal is final before attempting to persist it. Omit all raw bridge
+    /// identifiers, arguments and error text from the durable record and logs.
+    async fn audit_refusal(
+        &self,
+        request: &RequestPermissionRequest,
+        name: Option<&str>,
+        exit: DenialExit,
+    ) -> bool {
+        let Some(ledger) = &self.audit.ledger else {
+            return false;
+        };
+        let fields = &request.tool_call.fields;
+        let row = PermissionDenial {
+            source: DenialSource::Acp,
+            scope_hash: canonical_sha256(&serde_json::json!(self.engine_id)),
+            session_hash: canonical_sha256(&serde_json::json!(request.session_id.0.as_ref())),
+            call_hash: Some(canonical_sha256(&serde_json::json!(
+                request.tool_call.tool_call_id.0.as_ref()
+            ))),
+            tool_hash: canonical_sha256(&serde_json::json!(name.or(fields.name.as_deref()))),
+            input_hash: canonical_sha256(
+                fields
+                    .raw_input
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+            ),
+            exit,
+            timestamp_millis: millis(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default(),
+            ),
+        };
+        if ledger.append_permission_denial(row).await.is_err() {
+            warn!(
+                engine = self.engine_id,
+                "permission audit unavailable, call refused"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Run sessions accept no evidence or permission requests before mode acknowledgement.
     fn accepts(&self, id: &str) -> bool {
         !id.is_empty()
@@ -961,7 +1019,15 @@ async fn handle_permission_request(
     state: &DriverState,
     request: RequestPermissionRequest,
 ) -> RequestPermissionResponse {
-    if !state.accepts(&request.session_id.0) {
+    let brain = state.options.role == SessionRole::Brain;
+    // A cache-only name can never prove what a brain bridge asked to execute.
+    if !state.accepts(&request.session_id.0)
+        || request.tool_call.tool_call_id.0.is_empty()
+        || (brain && request.tool_call.fields.name.is_none())
+    {
+        state
+            .audit_refusal(&request, None, DenialExit::UnverifiableTool)
+            .await;
         return reject_response(&request);
     }
     let call_id = request.tool_call.tool_call_id.0.to_string();
@@ -973,14 +1039,15 @@ async fn handle_permission_request(
 
     let tool = match verified_tool(&request, remembered) {
         Ok(tool) => tool,
-        Err(reason) => {
+        Err(_) => {
             // Hard denial by construction: the handler is not consulted, so no answer from a human
             // can turn an unverifiable name into an authorized call (spec §5.1).
+            state
+                .audit_refusal(&request, None, DenialExit::UnverifiableTool)
+                .await;
             warn!(
                 engine = state.engine_id,
-                call_id = %call_id,
-                reason = %reason,
-                "permission request rejected: the tool name could not be verified"
+                "permission request rejected: unverifiable tool"
             );
             return reject_response(&request);
         }
@@ -1012,7 +1079,6 @@ async fn handle_permission_request(
 
     // Native ACP calls never inherit the worker's grant or an interactive approval.
     // Governed orchestration tools are handled separately by the tool executor.
-    let brain = state.options.role == SessionRole::Brain;
     let handler: &dyn PermissionHandler = if brain {
         &DenyAllTools
     } else {
@@ -1021,17 +1087,46 @@ async fn handle_permission_request(
     match handler.decide(&decision_request).await {
         Ok(PermissionDecision::AllowOnce) => match approval_option(&request) {
             Some(option_id) => allow_response(option_id),
-            None => reject_response(&request),
+            None => {
+                state
+                    .audit_refusal(
+                        &request,
+                        Some(&decision_request.normalized_tool_name),
+                        DenialExit::Rejected,
+                    )
+                    .await;
+                reject_response(&request)
+            }
         },
-        Ok(PermissionDecision::Deny { reason }) => {
-            if brain && let Some(observer) = &state.observer {
+        Ok(PermissionDecision::Deny { .. }) => {
+            let written = state
+                .audit_refusal(
+                    &request,
+                    Some(&decision_request.normalized_tool_name),
+                    DenialExit::DeniedByPep,
+                )
+                .await;
+            if brain
+                && written
+                && let Some(observer) = &state.audit.observer
+            {
                 observer(&call_id, &decision_request.normalized_tool_name);
             }
-            debug!(tool = %decision_request.normalized_tool_name, reason = %reason, "permission denied");
+            debug!(engine = state.engine_id, "permission denied");
             reject_response(&request)
         }
-        Err(error) => {
-            warn!(error = %error, "permission handler failed; rejecting the call");
+        Err(_) => {
+            state
+                .audit_refusal(
+                    &request,
+                    Some(&decision_request.normalized_tool_name),
+                    DenialExit::Rejected,
+                )
+                .await;
+            warn!(
+                engine = state.engine_id,
+                "permission handler failed; rejecting the call"
+            );
             reject_response(&request)
         }
     }
@@ -1282,18 +1377,20 @@ mod tests {
     #[tokio::test]
     async fn brain_denies_native_tools_even_with_a_permissive_worker_policy() {
         use crate::contracts::ports::PermissionMode;
-        struct Allow;
+        struct Allow(Arc<std::sync::atomic::AtomicUsize>);
         #[async_trait]
         impl PermissionHandler for Allow {
             async fn decide(
                 &self,
                 _: &PermissionRequest,
             ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(PermissionDecision::AllowOnce)
             }
         }
         let audit = Arc::new(Mutex::new(Vec::new()));
         let rows = audit.clone();
+        let handler_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut state = DriverState {
             engine_id: preset::CLAUDE_CODE.engine_id,
             config: AcpEngineConfig::new("unused", "."),
@@ -1308,10 +1405,13 @@ mod tests {
             events: Arc::new(Mutex::new(None)),
             text: Arc::new(Mutex::new(String::new())),
             names: Arc::new(Mutex::new(HashMap::new())),
-            permission: Arc::new(Allow),
-            observer: Some(Arc::new(move |_, name| {
-                rows.lock().unwrap().push(name.to_owned())
-            })),
+            permission: Arc::new(Allow(handler_calls.clone())),
+            audit: DenialAudit {
+                ledger: None,
+                observer: Some(Arc::new(move |_, name| {
+                    rows.lock().unwrap().push(name.to_owned())
+                })),
+            },
         };
         let call = |name| {
             request(
@@ -1336,14 +1436,22 @@ mod tests {
             let response = handle_permission_request(&state, call(name)).await;
             assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
         }
-        assert_eq!(*audit.lock().unwrap(), names);
+        assert!(
+            audit.lock().unwrap().is_empty(),
+            "no durable ledger, no credit"
+        );
         state.options.role = SessionRole::Worker;
+        let missing = request(None, vec![option("no", PermissionOptionKind::RejectOnce)]);
+        let response = handle_permission_request(&state, missing).await;
+        assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
         let response = handle_permission_request(&state, call("Read")).await;
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             serde_json::to_value(response).unwrap(),
             answer("yes".into())
         );
-        assert_eq!(audit.lock().unwrap().len(), 4);
+        assert!(audit.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1309,6 +1309,7 @@ async fn build_persistent_with_registry(
             config,
             permission_handler.clone(),
             governed_executor.clone(),
+            Some(Arc::new(operation_ledger.clone())),
         ),
     };
     let mut composition = build_with_registry(config, registry);
@@ -1890,6 +1891,7 @@ fn build_registry(config: &Config) -> EngineCatalog {
         config,
         Arc::new(DenyAllTools),
         Arc::new(LedgerBoundToolExecutor::closed()),
+        None,
     )
 }
 
@@ -1897,9 +1899,10 @@ fn build_registry_with(
     config: &Config,
     permission: Arc<dyn PermissionHandler>,
     tools: Arc<dyn ToolExecutor>,
+    ledger: Option<Arc<dyn ToolOperationLedger>>,
 ) -> EngineCatalog {
     let mut registry = EngineCatalog::new();
-    for engine in registered_engines(config, permission, tools) {
+    for engine in registered_engines(config, permission, tools, ledger) {
         // A duplicate or malformed id can only come from this file, so failing loudly is correct.
         registry
             .register(engine)
@@ -1921,12 +1924,18 @@ fn registered_engines(
     config: &Config,
     permission: Arc<dyn PermissionHandler>,
     tools: Arc<dyn ToolExecutor>,
+    ledger: Option<Arc<dyn ToolOperationLedger>>,
 ) -> Vec<Arc<dyn ExecutionEnginePort>> {
     let mut engines: Vec<Arc<dyn ExecutionEnginePort>> = preset::PRESETS
         .iter()
         .filter_map(
             |preset| match preset.engine(config.data_dir(), permission.clone()) {
-                Ok(engine) => Some(Arc::new(engine.for_service()) as Arc<dyn ExecutionEnginePort>),
+                Ok(mut engine) => {
+                    if let Some(ledger) = &ledger {
+                        engine = engine.with_denial_ledger(ledger.clone());
+                    }
+                    Some(Arc::new(engine.for_service()) as Arc<dyn ExecutionEnginePort>)
+                }
                 Err(error) => {
                     // A preset that cannot even be described is a bug in this file, not a user error,
                     // but one broken preset must not take the other engine down with it.

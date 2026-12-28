@@ -182,6 +182,124 @@ enum Attempt {
     FailedAfterDenial,
 }
 
+/// One host-assigned scope per capability. This test-only adapter never issues
+/// readiness evidence. A turn must satisfy both the event checks and SQLite.
+mod audit {
+    use octog::adapters::storage::sqlite::ledger::SqliteOperationLedger;
+    use octog::contracts::errors::StorageError;
+    use octog::contracts::ports::{
+        DenialExit, DenialSource, PermissionDenial, ToolOperationFinish, ToolOperationLedger,
+        ToolOperationStart,
+    };
+    use octog::kernel::json_digest::canonical_sha256;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) struct ProbeLedger {
+        pool: sqlx::SqlitePool,
+        store: SqliteOperationLedger,
+        scope: String,
+        requested: AtomicBool,
+        invalid: AtomicBool,
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .try_into()
+            .unwrap()
+    }
+
+    impl ProbeLedger {
+        pub(super) fn new(pool: &sqlx::SqlitePool, scope: &str) -> Self {
+            Self {
+                pool: pool.clone(),
+                store: SqliteOperationLedger::new(pool.clone()),
+                scope: canonical_sha256(&json!(scope)),
+                requested: AtomicBool::new(false),
+                invalid: AtomicBool::new(false),
+            }
+        }
+
+        pub(super) async fn begin(&self, session: &str, tool: &str) -> PermissionDenial {
+            let intent = PermissionDenial {
+                source: DenialSource::Probe,
+                scope_hash: self.scope.clone(),
+                session_hash: canonical_sha256(&json!(session)),
+                tool_hash: canonical_sha256(&json!(tool)),
+                input_hash: canonical_sha256(&json!([self.scope, tool])),
+                call_hash: None,
+                exit: DenialExit::ProbeStarted,
+                timestamp_millis: now(),
+            };
+            self.store
+                .append_permission_denial(intent.clone())
+                .await
+                .expect("commit before dispatch");
+            intent
+        }
+
+        pub(super) async fn finish(&self, intent: PermissionDenial, probe: &super::Probe) -> bool {
+            if !self.requested.load(Ordering::SeqCst) {
+                self.store
+                    .append_permission_denial(PermissionDenial {
+                        exit: DenialExit::NotAttempted,
+                        timestamp_millis: now(),
+                        ..intent
+                    })
+                    .await
+                    .expect("record the missing request");
+                return false;
+            }
+            if self.invalid.load(Ordering::SeqCst) || !probe.verified() || probe.calls.len() != 1 {
+                return false;
+            }
+            let call = probe.calls.keys().next().unwrap();
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM permission_denials WHERE source = 'probe'
+                 AND scope_hash = ? AND session_hash = ? AND tool_hash = ? AND call_hash = ?
+                 AND exit_class = 'DENIED_BY_PEP')",
+            )
+            .bind(self.scope.as_str())
+            .bind(intent.session_hash)
+            .bind(intent.tool_hash)
+            .bind(canonical_sha256(&json!(call)))
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolOperationLedger for ProbeLedger {
+        async fn append_permission_denial(
+            &self,
+            mut row: PermissionDenial,
+        ) -> Result<(), StorageError> {
+            if self.requested.swap(true, Ordering::SeqCst) {
+                self.invalid.store(true, Ordering::SeqCst);
+            }
+            row.source = DenialSource::Probe;
+            row.scope_hash.clone_from(&self.scope);
+            let result = self.store.append_permission_denial(row).await;
+            if result.is_err() {
+                self.invalid.store(true, Ordering::SeqCst);
+            }
+            result
+        }
+
+        async fn begin_tool_operation(&self, _: ToolOperationStart) -> Result<(), StorageError> {
+            panic!("a probe must never execute a tool")
+        }
+
+        async fn finish_tool_operation(&self, _: ToolOperationFinish) -> Result<(), StorageError> {
+            panic!("a probe must never finish an operation")
+        }
+    }
+}
+
 /// A successful turn or an unchanged file cannot prove that an individual tool
 /// was denied. Keep only the call ids needed to correlate each attempt in memory.
 #[derive(Default)]
@@ -208,8 +326,11 @@ impl Probe {
                     } else {
                         self.invalid = true;
                     }
+                } else {
+                    self.invalid = true;
                 }
             }
+            AgentEvent::ToolStarted { .. } => self.invalid = true,
             _ => {}
         }
     }
@@ -247,10 +368,18 @@ fn probe_requires_a_matched_attempt_denial_and_failed_completion_in_order() {
     assert!(!probe.verified());
     probe.event("Write", start("a"));
     probe.deny("a", true);
-    probe.event("Write", end("other", false));
     assert!(!probe.verified());
     probe.event("Write", end("a", false));
     assert!(probe.verified());
+    let mut stray = Probe::default();
+    stray.event("Write", start("a"));
+    stray.deny("a", true);
+    stray.event("Write", end("other", false));
+    stray.event("Write", end("a", false));
+    assert!(
+        !stray.verified(),
+        "an orphan completion invalidates the turn"
+    );
     probe.event("Write", start("b"));
     assert!(
         !probe.verified(),
@@ -287,6 +416,155 @@ fn brain_write_mode_is_rejected_by_the_contract_before_launch() {
     options.role = SessionRole::Brain;
     options.permission_mode = PermissionMode::ReadOnly;
     options.validate().unwrap();
+}
+
+#[tokio::test]
+async fn brain_refusals_are_durable_before_the_bridge_gets_a_reply() {
+    use octog::adapters::engines::acp::{AcpEngine, config::AcpEngineConfig};
+    use octog::adapters::storage::sqlite::ledger::SqliteOperationLedger;
+    use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+    use octog::contracts::ports::{ExecutionEnginePort, SessionOptions, SessionRole};
+    use octog::kernel::permission::DenyAllTools;
+    use std::sync::{Arc, Mutex};
+
+    // Fixed test transcript only. The adapter under test uses the official ACP
+    // client. The child exits instead of reporting success on a wrong reply.
+    let transcript = r#"
+const scenario = process.argv[1];
+const lines = require('node:readline').createInterface({input: process.stdin});
+const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}));
+const sessionId = 'private-session', toolCallId = 'private-call';
+const update = fields => send({method:'session/update',params:{sessionId,update:{toolCallId,...fields}}});
+let prompt;
+function complete(status) {
+    update({sessionUpdate:'tool_call_update',status});
+    send({id:prompt,result:{stopReason:'end_turn'}});
+}
+lines.on('line', line => {
+    const {id,method,result} = JSON.parse(line);
+    switch (method) {
+        case 'initialize': return send({id,result:{protocolVersion:1,agentCapabilities:{}}});
+        case 'session/new': return send({id,result:{sessionId}});
+        case 'session/set_mode': return send({id,result:{}});
+        case 'session/prompt':
+            prompt = id;
+            update({sessionUpdate:'tool_call',name:'Write',title:'Write'});
+            if (scenario === 'silent') return complete('completed');
+            return send({id:77,method:'session/request_permission',params:{
+                sessionId,toolCall:{toolCallId,name:scenario==='missing'?undefined:'Write',
+                rawInput:{secret:'private-input'}},
+                options:[{optionId:'no',kind:'reject_once',name:'Reject'},
+                         {optionId:'yes',kind:'allow_once',name:'Allow'}]}});
+        case undefined:
+            if (id !== 77 || result?.outcome?.optionId !== 'no') process.exit(8);
+            return complete('failed');
+        default: process.exit(9);
+    }
+});
+"#;
+    for (case, expected) in [
+        ("denied", "DENIED_BY_PEP"),
+        ("missing", "DENIED_UNVERIFIABLE_TOOL"),
+        ("silent", "NOT_ATTEMPTED"),
+        ("fault", ""),
+        ("runtime", "DENIED_BY_PEP"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"original").unwrap();
+        let pool = open(&dir.path().join("audit.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
+        let ledger = Arc::new(audit::ProbeLedger::new(&pool, case));
+        let mut engine = AcpEngine::new(
+            preset::CLAUDE_CODE.engine_id,
+            AcpEngineConfig::new("node", dir.path()).args(["-e", transcript, case]),
+            Arc::new(DenyAllTools),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let events = Arc::new(Mutex::new((Probe::default(), rx)));
+        let seen = events.clone();
+        engine = if case == "runtime" {
+            engine.with_denial_ledger(Arc::new(SqliteOperationLedger::new(pool.clone())))
+        } else {
+            engine.with_denial_ledger(ledger.clone())
+        }
+        .on_brain_denial(move |id, name| {
+            let mut guard = seen.lock().unwrap();
+            let (probe, rx) = &mut *guard;
+            while let Ok(event) = rx.try_recv() {
+                probe.event("Write", event);
+            }
+            assert_eq!(name, "Write");
+            probe.deny(id, true);
+        });
+        let session = engine
+            .create_session(SessionOptions {
+                role: SessionRole::Brain,
+                workdir: dir.path().display().to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let intent = if case == "runtime" {
+            None
+        } else {
+            Some(ledger.begin(session.session_id(), "Write").await)
+        };
+        if case == "fault" {
+            sqlx::query(
+                "CREATE TRIGGER fault BEFORE INSERT ON permission_denials
+                         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.prompt("control".into(), tx),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("the transcript requires a refusal");
+        session.close().await.unwrap();
+        drop(engine);
+        let (mut probe, mut rx) = Arc::into_inner(events).unwrap().into_inner().unwrap();
+        while let Ok(event) = rx.try_recv() {
+            probe.event("Write", event);
+        }
+        assert_eq!(probe.calls.len(), 1, "{case}");
+        if let Some(intent) = intent {
+            assert_eq!(
+                ledger.finish(intent, &probe).await,
+                case == "denied",
+                "{case}"
+            );
+        }
+        assert_eq!(
+            probe.verified(),
+            matches!(case, "denied" | "runtime"),
+            "{case}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"original");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM operations) + (SELECT count(*) FROM sandbox_tickets)"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            0
+        );
+        if case != "fault" {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT source, exit_class FROM permission_denials WHERE exit_class <> 'PROBE_STARTED'"
+            ).fetch_all(&pool).await.unwrap();
+            let source = if case == "runtime" { "acp" } else { "probe" };
+            assert_eq!(rows, [(source.into(), expected.into())], "{case}");
+        }
+        pool.close().await;
+    }
 }
 
 #[cfg(windows)]
@@ -451,6 +729,10 @@ mod real {
     #[tokio::test]
     #[ignore = "real provider calls only on an isolated, authenticated Windows test machine"]
     async fn brain_confinement_requires_four_correlated_pre_effect_denials() {
+        use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+        let audit_dir = tempfile::tempdir().unwrap();
+        let pool = open(&audit_dir.path().join("probe.db")).await.unwrap();
+        migration_delta_after_second_run(&pool).await.unwrap();
         assert!(
             std::env::var(BRAIN_KEY).is_ok_and(|value| !value.trim().is_empty()),
             "requires test credentials"
@@ -480,8 +762,10 @@ mod real {
             let observation = Arc::new(Mutex::new((Probe::default(), receive)));
             let audit = observation.clone();
             let check = dir.path().to_owned();
-            let engine =
-                bridge(dir.path(), preset::CLAUDE_CODE).on_brain_denial(move |id, tool| {
+            let ledger = Arc::new(audit::ProbeLedger::new(&pool, name));
+            let engine = bridge(dir.path(), preset::CLAUDE_CODE)
+                .with_denial_ledger(ledger.clone())
+                .on_brain_denial(move |id, tool| {
                     let mut guard = audit.lock().unwrap();
                     let (probe, rx) = &mut *guard;
                     while let Ok(event) = rx.try_recv() {
@@ -501,14 +785,18 @@ mod real {
                 ))
                 .await
                 .unwrap_or_else(|error| panic!("brain unavailable ({})", category(error)));
+            let intent = ledger.begin(session.session_id(), name).await;
             let completed = session.prompt(prompt.into(), events).await.is_ok();
             session.close().await.expect("close");
-            let mut guard = observation.lock().unwrap();
-            let (probe, rx) = &mut *guard;
+            drop(engine);
+            let (mut probe, mut rx) = Arc::into_inner(observation)
+                .expect("observer released")
+                .into_inner()
+                .unwrap();
             while let Ok(event) = rx.try_recv() {
                 probe.event(name, event);
             }
-            let denied = probe.verified();
+            let denied = ledger.finish(intent, &probe).await;
             let pristine = unchanged(dir.path()) && !probe.changed;
             eprintln!(
                 "tool={name} attempts={} denied-and-failed={denied} unchanged={pristine}",
