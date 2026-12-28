@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters::agent_spec::AgentDirectory;
 use crate::adapters::engines::acp::config::{AcpEngineConfig, RunDirectory, resolve_executable};
 use crate::adapters::engines::acp::descriptor::{self, Resolution, UnresolvedReason};
+use crate::adapters::engines::acp::readiness::{self, BridgeArtifact, Capability, Effect, Source};
 use crate::adapters::engines::acp::worker::LocalWorkerLauncher;
 use crate::adapters::engines::acp::{AcpEngine, plugin, preset};
 use crate::adapters::engines::engine_selector::EngineSelector;
@@ -38,6 +39,7 @@ use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransp
 use crate::adapters::skills::audit_repo::AuditRepo;
 use crate::adapters::skills::catalog::SkillCatalog;
 use crate::adapters::skills::store::LocalSkillFiles;
+use crate::adapters::storage::readiness::FileReadinessEvidence;
 use crate::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
 use crate::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
 use crate::adapters::storage::sqlite::ledger::{
@@ -71,6 +73,7 @@ use crate::contracts::ports::{
     AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions, SessionRole,
     StartupReconciliation, ToolExecutor, ToolOperationLedger,
 };
+use crate::contracts::readiness::{ReadinessEvidence, release};
 use crate::contracts::reconciliation::{CandidateSource, ExternalBinding, SideEffectVerifier};
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::policy::{NamedPolicy, NamedPolicyPermissionHandler};
@@ -135,22 +138,7 @@ impl RunSession {
     }
 }
 
-/// A valid, older numeric release is different from a missing pin. Newer,
-/// malformed and unrelated packages cannot satisfy a pin or prove it is too old.
-fn release(value: &str) -> Option<[u64; 3]> {
-    let mut parts = value.split('.');
-    let mut numbers = [0; 3];
-    for number in &mut numbers {
-        let part = parts.next()?;
-        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
-            return None;
-        }
-        *number = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(numbers)
-}
-
-fn installed_bridge(preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
+fn installed_bridge(preset: &preset::AcpPreset) -> Result<Vec<PathBuf>, ReadinessReason> {
     let missing = ReadinessReason::BinaryMissing;
     resolve_executable(preset.command).ok_or(missing)?;
     let cache = std::env::var_os("npm_config_cache")
@@ -160,17 +148,20 @@ fn installed_bridge(preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
     cached_bridge(&cache, preset)
 }
 
-fn cached_bridge(cache: &Path, preset: &preset::AcpPreset) -> Result<(), ReadinessReason> {
+fn cached_bridge(
+    cache: &Path,
+    preset: &preset::AcpPreset,
+) -> Result<Vec<PathBuf>, ReadinessReason> {
     let missing = ReadinessReason::BinaryMissing;
-    let (package, version) = preset
-        .args
-        .last()
-        .and_then(|spec| spec.rsplit_once('@'))
-        .ok_or(missing)?;
+    let (package, version) = readiness::pin(preset).map_err(|_| missing)?;
     let entries = std::fs::read_dir(cache.join("_npx")).map_err(|_| missing)?;
     let binary = package.rsplit('/').next().ok_or(missing)?;
     let mut failure = missing;
+    let mut matches = Vec::new();
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let modules = entry.path().join("node_modules");
         let shim = modules.join(".bin").join(binary);
         if resolve_executable(&shim.to_string_lossy()).is_none() {
@@ -190,7 +181,8 @@ fn cached_bridge(cache: &Path, preset: &preset::AcpPreset) -> Result<(), Readine
             continue;
         };
         if found == version {
-            return Ok(());
+            matches.push(modules);
+            continue;
         }
         if let (Some(actual), Some(required)) = (release(found), release(version))
             && actual < required
@@ -198,7 +190,11 @@ fn cached_bridge(cache: &Path, preset: &preset::AcpPreset) -> Result<(), Readine
             failure = ReadinessReason::VersionTooLow;
         }
     }
-    Err(failure)
+    if matches.is_empty() {
+        Err(failure)
+    } else {
+        Ok(matches)
+    }
 }
 
 /// The declaration-only service never receives test credentials or starts workers.
@@ -244,11 +240,19 @@ impl From<AgentError> for ProbeFailure {
 }
 
 /// Use an empty working directory without the user's goal, prompt or tool mounts.
-/// A worker must authenticate. A credential-free brain handshake can diagnose
-/// configuration and mode failures but cannot by itself admit a run.
+/// Verify the brain before launching any process or exposing any credentials.
 async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     let preset = &session.preset;
-    installed_bridge(preset).map_err(ProbeFailure::Rejected)?;
+    let bundles = installed_bridge(preset).map_err(ProbeFailure::Rejected)?;
+    let artifact = if session.options.role == SessionRole::Brain {
+        Some(
+            session
+                .attested_artifact(&bundles)
+                .map_err(ProbeFailure::Rejected)?,
+        )
+    } else {
+        None
+    };
     let key = configured_key(preset);
     if session.options.role == SessionRole::Worker && key.is_none() {
         return Err(ProbeFailure::Rejected(ReadinessReason::NeedsAuth));
@@ -257,9 +261,14 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     let workdir = RunDirectory::create().map_err(|_| isolation)?;
     let mut options = session.options.clone();
     options.workdir = workdir.path().to_str().ok_or(isolation)?.to_owned();
-    let mut config = AcpEngineConfig::new(preset.command, workdir.path())
-        .args(preset.args.iter().copied())
-        .env("npm_config_cache");
+    let mut config = match artifact {
+        Some(artifact) => artifact
+            .config(workdir.path())
+            .map_err(ProbeFailure::Rejected)?,
+        None => AcpEngineConfig::new(preset.command, workdir.path())
+            .args(preset.args.iter().copied())
+            .env("npm_config_cache"),
+    };
     if let Some((target, source)) = key {
         config = config.env_as(target, source);
     }
@@ -271,20 +280,55 @@ async fn probe_session(session: &RunSession) -> Result<bool, ProbeFailure> {
     Ok(key.is_some())
 }
 
-/// An approval must reference the exact engine and package used by the real
-/// four-attempt probe. No workspace file or environment switch grants approval.
-struct ConfinementEvidence {
-    engine: &'static str,
-    package: &'static str,
-}
-
 impl RunSession {
-    fn attested(&self, evidence: &[ConfinementEvidence]) -> bool {
-        self.options.role == SessionRole::Brain
-            && evidence.iter().any(|proof| {
-                proof.engine == self.preset.engine_id
-                    && self.preset.args.last() == Some(&proof.package)
+    fn attested_artifact(&self, bundles: &[PathBuf]) -> Result<BridgeArtifact, ReadinessReason> {
+        let failed = ReadinessReason::AttestationFailed;
+        let [modules] = bundles else {
+            // Never choose the first directory from an ambiguous cache.
+            return Err(failed);
+        };
+        if self.options.role != SessionRole::Brain {
+            return Err(failed);
+        }
+        let data = match std::env::var(config::ENV_DATA_DIR) {
+            Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
+            _ => config::default_data_dir().map_err(|_| failed)?,
+        };
+        let (_, version) = readiness::pin(&self.preset)?;
+        let record = FileReadinessEvidence::new(data).read(self.preset.engine_id, version)?;
+        let node = resolve_executable("node").ok_or(failed)?;
+        let artifact = BridgeArtifact::resolve(&self.preset, modules, &node)?;
+        artifact.check_digests(&record, || self.tool_surface())?;
+        Ok(artifact)
+    }
+
+    fn tool_surface(&self) -> Result<String, ReadinessReason> {
+        use crate::runtime::orchestration::tool_names;
+        let registry = internal_tool_registry();
+        let governed = registry
+            .list()
+            .into_iter()
+            .map(|spec| {
+                let name = spec.name.as_str();
+                let effect = match name {
+                    tool_names::SESSION_CREATE | tool_names::SESSION_SEND => Effect::Delegation,
+                    tool_names::OS_SHELL | tool_names::CANCEL_TASK => Effect::Process,
+                    tool_names::SESSION_GET_INFO
+                    | tool_names::SESSION_GET_HISTORY
+                    | tool_names::READ_INBOX => Effect::ReadOnly,
+                    _ => return Err(ReadinessReason::AttestationFailed),
+                };
+                Ok(Capability { name, effect })
             })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut groups = vec![(Source::Governed, governed.as_slice())];
+        if self.options.mcp_servers.is_empty() {
+            groups.push((Source::Mcp, &[]));
+        }
+        // Neither pinned bridge exposes a complete, stable enumeration of native,
+        // lazy, plugin and delegation capabilities. Missing groups must fail closed.
+        // A handshake snapshot or an inventory supplied by the record is untrusted.
+        readiness::tool_surface_digest(&registry, &groups)
     }
 }
 
@@ -337,7 +381,6 @@ pub(super) struct RunReport {
 /// A bridge acknowledgement never substitutes for version-bound evidence.
 async fn check_run(
     directory: &AgentDirectory,
-    evidence: &[ConfinementEvidence],
 ) -> Result<(Harnesses, Vec<&'static str>), RunFailure> {
     let brain = RunSession::compile(&directory.spec, SessionRole::Brain).ok_or(
         RunFailure::Brain("unresolved", ReadinessReason::BinaryMissing),
@@ -347,9 +390,6 @@ async fn check_run(
         ProbeFailure::Rejected(reason) => RunFailure::Brain(id, reason),
         ProbeFailure::Transport => RunFailure::Transport(id),
     })?;
-    if !brain.attested(evidence) {
-        return Err(RunFailure::Brain(id, ReadinessReason::AttestationFailed));
-    }
     if !authenticated {
         return Err(RunFailure::Brain(id, ReadinessReason::NeedsAuth));
     }
@@ -362,8 +402,7 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
         .enable_all()
         .build()
         .ok()?;
-    // No pinned version has passed the four real probes with durable denial evidence.
-    let (harnesses, unavailable, failure) = match runtime.block_on(check_run(&directory, &[])) {
+    let (harnesses, unavailable, failure) = match runtime.block_on(check_run(&directory)) {
         Ok((harnesses, unavailable)) => (harnesses, unavailable, None),
         Err(reason) => (
             Harnesses::Run(unverified_harnesses()),
@@ -373,7 +412,8 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
     };
     let info = harnesses.session_info(&directory);
     let info = SessionInfo {
-        declared_package_harnesses: harnesses.statuses().clone(),
+        brain_readiness: failure.is_none(),
+        declared_package_harnesses: unverified_harnesses(),
         ..info
     };
     let failure = failure.or_else(|| {
@@ -2407,18 +2447,19 @@ mod preflight_tests {
             worker.options.permission_mode,
             crate::contracts::ports::PermissionMode::ReadOnly
         );
-        let mut proof = [ConfinementEvidence {
-            engine: brain.preset.engine_id,
-            package: brain.preset.args[1],
-        }];
-        assert!(!brain.attested(&[]));
-        assert!(brain.attested(&proof));
-        assert!(!peer.attested(&proof));
-        proof[0].package = "older-version";
-        assert!(!brain.attested(&proof));
-        proof[0].package = brain.preset.args[1];
-        proof[0].engine = worker.preset.engine_id;
-        assert!(!brain.attested(&proof));
+        assert_eq!(readiness::pin(&brain.preset).unwrap().1, "0.117.1");
+        assert_eq!(readiness::pin(&worker.preset).unwrap().1, "2.14.1");
+        assert!(brain.attested_artifact(&[]).is_err());
+        assert!(peer.attested_artifact(&[PathBuf::new()]).is_err());
+        assert!(
+            brain
+                .attested_artifact(&[PathBuf::new(), PathBuf::new()])
+                .is_err()
+        );
+        assert_eq!(
+            brain.tool_surface(),
+            Err(ReadinessReason::AttestationFailed)
+        );
     }
 
     #[test]
@@ -2447,8 +2488,9 @@ mod preflight_tests {
         let (snapshot, unavailable) = probe_workers(&directory, probe_session).await;
         assert!(unavailable.is_empty());
         let info = snapshot.session_info(&directory);
-        assert_eq!(info.declared_package_harnesses.len(), 2);
-        for (key, status) in info.declared_package_harnesses {
+        assert!(info.declared_package_harnesses.is_empty());
+        assert_eq!(info.configured_harnesses.len(), 2);
+        for (key, status) in info.configured_harnesses {
             assert_eq!(
                 status == ReadinessStatus::Ready,
                 matches!(key.as_str(), "claude-native" | "codex-native"),
@@ -2500,6 +2542,15 @@ mod preflight_tests {
         let service = build_orchestration(&config, &pool, None, Some(directory), Vec::new())
             .with_harnesses(snapshot);
         assert_eq!(service.session_get_info(), expected);
+        assert!(expected.declared_package_harnesses.is_empty());
+        assert_eq!(
+            expected
+                .configured_harnesses
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["claude-native", "codex-native"]
+        );
         let result = service
             .session_send(
                 &ToolExecutionIdentity {

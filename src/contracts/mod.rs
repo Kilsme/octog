@@ -22,6 +22,7 @@ pub mod operation_review;
 pub mod orchestration;
 pub mod permissions;
 pub mod ports;
+pub mod readiness;
 pub mod reconciliation;
 pub mod sandbox;
 pub mod signals;

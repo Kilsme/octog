@@ -534,6 +534,15 @@ async fn c05_get_info_reports_declared_agents_and_harnesses() {
     assert_eq!(value["spawnable_agents"], serde_json::json!(["worker"]));
     assert_eq!(value["agent_harnesses"][0]["agent"], "worker");
     assert_eq!(value["agent_harnesses"][0]["harness"], "codex-native");
+    assert_eq!(value["brain_readiness"], false);
+    let configured = value["configured_harnesses"].as_object().unwrap();
+    assert_eq!(configured.len(), 2);
+    for key in ["claude-native", "codex-native"] {
+        assert!(matches!(
+            configured[key].as_str(),
+            Some("binary-missing" | "needs-auth" | "version-too-low")
+        ));
+    }
     let rows = value["declared_package_harnesses"].as_object().unwrap();
     assert_eq!(rows.len(), 2);
     for &key in descriptor::READINESS_KEYS {

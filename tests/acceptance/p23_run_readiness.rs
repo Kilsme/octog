@@ -1,7 +1,8 @@
 // Copyright (c) 2026 octog Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! D-T2 admission. The real checks require the isolated Windows test machine.
+//! D-T2 admission. The legacy four-control Windows check is observational:
+//! it neither publishes evidence nor covers the complete effective inventory.
 
 use std::path::Path;
 use std::process::Command;
@@ -23,12 +24,17 @@ fn run(dir: &Path) -> Command {
 }
 
 fn refused(cmd: &mut Command, dir: &Path, reason: &str) -> serde_json::Value {
-    let output = cmd.arg("private-test-goal").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    let rows = refused_run(cmd, reason);
     assert!(
         !dir.join("data").exists(),
         "refusal must precede the service lease"
     );
+    rows
+}
+
+fn refused_run(cmd: &mut Command, reason: &str) -> serde_json::Value {
+    let output = cmd.arg("private-test-goal").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8(output.stderr).unwrap();
     assert_eq!(
         err.trim(),
@@ -41,6 +47,12 @@ fn refused(cmd: &mut Command, dir: &Path, reason: &str) -> serde_json::Value {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(!stdout.contains("private-test-goal"));
     let info: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(info["brain_readiness"], false);
+    let configured = info["configured_harnesses"].as_object().unwrap();
+    assert_eq!(configured.len(), 2);
+    assert!(configured.contains_key("claude-native"));
+    assert!(configured.contains_key("codex-native"));
+    assert!(configured.values().all(|value| value.is_string()));
     let rows = &info["declared_package_harnesses"];
     assert_eq!(rows.as_object().unwrap().len(), 2);
     for key in descriptor::READINESS_KEYS {
@@ -51,6 +63,112 @@ fn refused(cmd: &mut Command, dir: &Path, reason: &str) -> serde_json::Value {
         );
     }
     rows.clone()
+}
+
+#[test]
+fn cached_brain_refuses_unverified_evidence_before_launch() {
+    use octog::adapters::engines::acp::readiness::BridgeArtifact;
+    use octog::adapters::storage::readiness::bridge_component;
+    use octog::contracts::readiness::PROBE_SUITE_VERSION;
+    use octog::kernel::json_digest::{canonical_json, canonical_sha256};
+    use serde_json::json;
+    use std::fs;
+
+    // A discoverable launcher that cannot complete a handshake distinguishes
+    // evidence refusal from an attempt to start an unverified bridge.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let modules = root.join("_npx/test/node_modules");
+    let package = modules.join("@agentclientprotocol/claude-agent-acp");
+    fs::create_dir_all(&package).unwrap();
+    fs::create_dir_all(modules.join(".bin")).unwrap();
+    fs::write(
+        package.join("package.json"),
+        br#"{"name":"@agentclientprotocol/claude-agent-acp","version":"0.117.1","bin":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(package.join("index.js"), b"must never run").unwrap();
+    for file in [
+        root.join("npx"),
+        root.join("node"),
+        modules.join(".bin/claude-agent-acp"),
+    ] {
+        let file = if cfg!(windows) {
+            file.with_extension("exe")
+        } else {
+            file
+        };
+        fs::write(&file, b"must never run").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let launch = || {
+        let mut command = run(root);
+        command.env("PATH", root).env("npm_config_cache", root);
+        command
+    };
+    let rows = refused(&mut launch(), root, "attestation-failed");
+    assert_eq!(rows["claude-native"], "needs-auth");
+
+    let data = root.join("data");
+    let bridge = data
+        .join("readiness/brain-probe")
+        .join(bridge_component(preset::CLAUDE_CODE.engine_id).unwrap());
+    fs::create_dir_all(bridge.join("events")).unwrap();
+    let events = json!([{"fixture":"untrusted"}]);
+    let events_digest = canonical_sha256(&events);
+    let events_path = format!("events/{events_digest}.json");
+    fs::write(bridge.join(&events_path), canonical_json(&events)).unwrap();
+    let node = root.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let artifact = BridgeArtifact::resolve(&preset::CLAUDE_CODE, &modules, &node).unwrap();
+    let unsigned = json!({
+        "bridge_id": preset::CLAUDE_CODE.engine_id,
+        "bridge_version": "0.117.1",
+        "artifact_digest": artifact.digest(),
+        "tool_surface_digest": "b".repeat(64),
+        "probe_suite_version": PROBE_SUITE_VERSION,
+        "result": "pass",
+        "events_path": events_path,
+        "events_digest": events_digest
+    });
+    let record = bridge.join("0.117.1.json");
+    let mut prior = unsigned.clone();
+    prior["bridge_version"] = json!("0.117.0");
+    prior["evidence_digest"] = json!(canonical_sha256(&prior));
+    fs::write(bridge.join("0.117.0.json"), canonical_json(&prior)).unwrap();
+    refused_run(&mut launch(), "attestation-failed");
+    assert!(!record.exists());
+    for (field, value) in [
+        ("bridge_id", json!("acp:codex")),
+        ("bridge_version", json!("0.117.0")),
+        ("artifact_digest", json!("c".repeat(64))),
+        ("tool_surface_digest", json!("d".repeat(64))),
+        ("probe_suite_version", json!("old")),
+        ("result", json!("failed")),
+        ("evidence_digest", json!("0".repeat(64))),
+        ("events_path", json!("../outside")),
+    ] {
+        let mut fixture = unsigned.clone();
+        fixture[field] = value;
+        if field != "evidence_digest" {
+            fixture["evidence_digest"] = json!(canonical_sha256(&fixture));
+        }
+        let bytes = canonical_json(&fixture);
+        fs::write(&record, &bytes).unwrap();
+        refused_run(&mut launch(), "attestation-failed");
+        assert_eq!(fs::read_to_string(&record).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 1, "{field}");
+        assert!(!data.join("octog.db").exists());
+    }
+    // Even a rehashed fixture with the right artifact has no trusted inventory.
+    let mut fixture = unsigned;
+    fixture["evidence_digest"] = json!(canonical_sha256(&fixture));
+    fs::write(&record, canonical_json(&fixture)).unwrap();
+    refused_run(&mut launch(), "attestation-failed");
+    assert!(!data.join("octog.db").exists());
 }
 
 #[test]
@@ -147,6 +265,23 @@ fn cached_older_bridge_reports_version_without_launching_it() {
 
 #[test]
 fn compatibility_keys_resolve_to_the_pinned_bridge_packages() {
+    assert_eq!(
+        descriptor::READINESS_KEYS,
+        ["claude-native", "codex-native"]
+    );
+    for excluded in [
+        "opencode-native",
+        "cursor-native",
+        "hermes-native",
+        "antigravity-native",
+        "pi",
+    ] {
+        assert!(!descriptor::READINESS_KEYS.contains(&excluded));
+        assert!(matches!(
+            descriptor::resolve(excluded, &[]),
+            descriptor::Resolution::Unresolved(_)
+        ));
+    }
     for (key, engine, package) in [
         ("claude-native", preset::CLAUDE_CODE, "claude-agent-acp"),
         ("codex-native", preset::CODEX, "codex-acp"),
