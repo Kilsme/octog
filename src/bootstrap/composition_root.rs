@@ -1530,7 +1530,7 @@ async fn build_persistent_with_registry(
     let monitor = RuntimeStatusMonitor::new(
         task_ledger.clone(),
         resource_locks,
-        RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+        RuntimeQueue::new(Arc::new(UnwiredRuntimeQueueState)),
         composition.engine_ids.clone(),
         vec![
             composition.routing.chat().to_string(),
@@ -1621,7 +1621,7 @@ async fn build_persistent_with_registry(
     let sessions: Arc<dyn SessionFactory> =
         Arc::new(EngineSessionFactory::new(routed_engine.clone()));
     let orchestrator = Arc::new(Orchestrator::new(sessions));
-    let background_track = BackgroundTrack::new(Arc::new(Phase23BackgroundRunner {
+    let background_track = BackgroundTrack::new(Arc::new(UnboundAttemptTaskRunner {
         workdir: workdir.clone(),
     }));
     let interactive_track = Arc::new(
@@ -1824,12 +1824,12 @@ impl ExecutionEnginePort for RouterEngine {
 /// Phase 23-A wires the Background Track with the governed executor, but a task turn needs an
 /// Attempt identity that the scheduler assigns in P23-C; until then every submission fails closed
 /// instead of inventing an Attempt binding.
-struct Phase23BackgroundRunner {
+struct UnboundAttemptTaskRunner {
     workdir: String,
 }
 
 #[async_trait::async_trait]
-impl TaskRunner for Phase23BackgroundRunner {
+impl TaskRunner for UnboundAttemptTaskRunner {
     async fn run(
         &self,
         spec: TaskSpec,
@@ -2059,9 +2059,9 @@ impl crate::runtime::watchdog::TaskTimeoutSink for FeedSink {
 }
 
 #[derive(Debug)]
-struct EmptyRuntimeQueueState;
+struct UnwiredRuntimeQueueState;
 
-impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueState {
+impl crate::runtime::status_monitor::RuntimeQueueState for UnwiredRuntimeQueueState {
     fn pending_submissions(&self) -> u64 {
         0
     }
@@ -2124,7 +2124,7 @@ mod monitoring_tests {
             let monitor = RuntimeStatusMonitor::new(
                 ledger.clone(),
                 SqliteResourceLockRepository::new(pool.clone()),
-                RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+                RuntimeQueue::new(Arc::new(UnwiredRuntimeQueueState)),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
