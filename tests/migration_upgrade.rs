@@ -315,6 +315,153 @@ async fn database_at_version(dir: &std::path::Path, version: i64) -> sqlx::Sqlit
 }
 
 #[tokio::test]
+async fn permission_denials_preserve_v22_operations_and_reject_conflicting_replays() {
+    use octog::adapters::storage::sqlite::ledger::SqliteOperationLedger;
+    use octog::contracts::errors::StorageError;
+    use octog::contracts::ports::{
+        DenialExit, DenialSource, PermissionDenial, ToolOperationLedger,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let pool = database_at_version(dir.path(), 22).await;
+    sqlx::query("INSERT INTO tasks(id, status, updated_at) VALUES ('old', 'running', 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions(id, created_at) VALUES ('session', 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO attempts(id, task_id, session_id, reason, started_at)
+                 VALUES ('attempt', 'old', 'session', 'initial', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations(id, task_id, attempt_id, status, args_hash, created_at)
+                 VALUES ('op', 'old', 'attempt', 'Unknown', 'original', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migration_delta_after_second_run(&pool).await.unwrap(), 0);
+    assert_eq!(
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT status, args_hash FROM operations WHERE id = 'op'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        ("Unknown".into(), "original".into())
+    );
+    let ledger = SqliteOperationLedger::new(pool.clone());
+    let attempt = PermissionDenial {
+        source: DenialSource::Probe,
+        scope_hash: "a".repeat(64),
+        session_hash: "b".repeat(64),
+        call_hash: None,
+        tool_hash: "c".repeat(64),
+        input_hash: "d".repeat(64),
+        exit: DenialExit::ProbeStarted,
+        timestamp_millis: 1,
+    };
+    let terminal = PermissionDenial {
+        call_hash: Some("e".repeat(64)),
+        exit: DenialExit::DeniedByPep,
+        timestamp_millis: 2,
+        ..attempt.clone()
+    };
+    assert!(
+        ledger
+            .append_permission_denial(terminal.clone())
+            .await
+            .is_err()
+    );
+    ledger
+        .append_permission_denial(attempt.clone())
+        .await
+        .unwrap();
+    let unrelated = PermissionDenial {
+        input_hash: "f".repeat(64),
+        exit: DenialExit::NotAttempted,
+        ..attempt.clone()
+    };
+    assert!(ledger.append_permission_denial(unrelated).await.is_err());
+    ledger
+        .append_permission_denial(terminal.clone())
+        .await
+        .unwrap();
+    let mut replay = terminal.clone();
+    replay.timestamp_millis = 3;
+    ledger
+        .append_permission_denial(replay.clone())
+        .await
+        .unwrap();
+    replay.input_hash = "f".repeat(64);
+    assert!(matches!(
+        ledger.append_permission_denial(replay).await,
+        Err(StorageError::Conflict { .. })
+    ));
+    let missing = PermissionDenial {
+        exit: DenialExit::NotAttempted,
+        ..attempt
+    };
+    assert!(ledger.append_permission_denial(missing).await.is_err());
+    for statement in [
+        "UPDATE permission_denials SET input_hash = tool_hash",
+        "DELETE FROM permission_denials",
+        "INSERT INTO permission_denials SELECT * FROM permission_denials",
+        "INSERT OR REPLACE INTO permission_denials
+         SELECT source, scope_hash, session_hash, call_hash, tool_hash, tool_hash, exit_class, created_at
+         FROM permission_denials",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err());
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_denials")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_failed_denial_migration_rolls_back_its_schema_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = database_at_version(dir.path(), 22).await;
+    // A collision after CREATE TABLE must not leave a partial upgrade.
+    sqlx::query("CREATE INDEX idx_denial_probe_exit ON operations(created_at)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(migration_delta_after_second_run(&pool).await.is_err());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        22
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name='permission_denials'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
+    sqlx::query("DROP INDEX idx_denial_probe_exit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(migration_delta_after_second_run(&pool).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn monitoring_indexes_preserve_attempt_ownership_on_a_v21_upgrade() {
     let dir = tempfile::TempDir::new().unwrap();
     let pool = database_at_version(dir.path(), 21).await;

@@ -54,8 +54,10 @@ use crate::contracts::models::{EffortTier, SessionId, TaskId, Track};
 use crate::contracts::permissions::{PermissionDecision, PermissionRequest};
 use crate::contracts::ports::SessionRole;
 use crate::contracts::ports::{
-    AgentSession, ExecutionEnginePort, PermissionHandler, SessionOptions,
+    AgentSession, DenialExit, DenialSource, ExecutionEnginePort, PermissionDenial,
+    PermissionHandler, SessionOptions, ToolOperationLedger,
 };
+use crate::kernel::json_digest::canonical_sha256;
 use crate::kernel::permission::DenyAllTools;
 use crate::kernel::tool_name::{NormalizedTool, normalize_tool_call};
 
@@ -107,12 +109,18 @@ fn failure_reason(error: &AgentError) -> String {
 /// Receives only call identity and normalized name, before the denial is returned.
 type DenialObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+#[derive(Clone, Default)]
+struct DenialAudit {
+    ledger: Option<Arc<dyn ToolOperationLedger>>,
+    observer: Option<DenialObserver>,
+}
+
 /// Engine adapter for external ACP agents.
 pub struct AcpEngine {
     id: &'static str,
     config: AcpEngineConfig,
     permission: Arc<dyn PermissionHandler>,
-    observer: Option<DenialObserver>,
+    audit: DenialAudit,
 }
 
 impl AcpEngine {
@@ -131,7 +139,7 @@ impl AcpEngine {
             id,
             config,
             permission,
-            observer: None,
+            audit: DenialAudit::default(),
         })
     }
 
@@ -141,13 +149,20 @@ impl AcpEngine {
         self
     }
 
+    /// Attach the persistent refusal sink. A write failure can never release a call
+    /// or notify the probe observer that a durable denial succeeded.
+    pub fn with_denial_ledger(mut self, ledger: Arc<dyn ToolOperationLedger>) -> Self {
+        self.audit.ledger = Some(ledger);
+        self
+    }
+
     /// Observe brain denials for the confinement audit. The observer has no authority
     /// to release a call and never receives arguments or model output.
     pub fn on_brain_denial(
         mut self,
         observer: impl Fn(&str, &str) + Send + Sync + 'static,
     ) -> Self {
-        self.observer = Some(Arc::new(observer));
+        self.audit.observer = Some(Arc::new(observer));
         self
     }
 
@@ -188,7 +203,7 @@ impl ExecutionEnginePort for AcpEngine {
             self.id,
             self.config.clone(),
             self.permission.clone(),
-            self.observer.clone(),
+            self.audit.clone(),
             options,
         )
         .await?;
@@ -244,7 +259,7 @@ impl AcpSession {
         engine_id: &'static str,
         mut config: AcpEngineConfig,
         permission: Arc<dyn PermissionHandler>,
-        observer: Option<DenialObserver>,
+        audit: DenialAudit,
         options: SessionOptions,
     ) -> Result<Self, AgentError> {
         let workdir = PathBuf::from(&options.workdir);
@@ -268,10 +283,11 @@ impl AcpSession {
             options,
             session_id: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(None)),
+            lost_tool_event: AtomicBool::new(false),
             text: Arc::new(Mutex::new(String::new())),
             names: Arc::new(Mutex::new(HashMap::new())),
             permission,
-            observer,
+            audit,
         };
         let finished = Arc::new(Notify::new());
         let reclaimed = finished.clone();
@@ -418,18 +434,64 @@ struct DriverState {
     options: SessionOptions,
     session_id: Arc<Mutex<Option<String>>>,
     events: Arc<Mutex<Option<mpsc::Sender<AgentEvent>>>>,
+    /// A partial transcript can never attest this probe session.
+    lost_tool_event: AtomicBool,
     text: Arc<Mutex<String>>,
     /// Names seen on `ToolCall` updates, so a permission request that omits the name can still be
     /// authorized by the name the agent already declared for that call.
     names: Arc<Mutex<HashMap<String, NormalizedTool>>>,
     permission: Arc<dyn PermissionHandler>,
-    observer: Option<DenialObserver>,
+    audit: DenialAudit,
 }
 
 impl DriverState {
+    /// A refusal is final before attempting to persist it. Omit all raw bridge
+    /// identifiers, arguments and error text from the durable record and logs.
+    async fn audit_refusal(
+        &self,
+        request: &RequestPermissionRequest,
+        session_hash: String,
+        name: Option<&str>,
+        exit: DenialExit,
+    ) -> bool {
+        let Some(ledger) = &self.audit.ledger else {
+            return false;
+        };
+        let fields = &request.tool_call.fields;
+        let row = PermissionDenial {
+            source: DenialSource::Acp,
+            scope_hash: canonical_sha256(&serde_json::json!(self.engine_id)),
+            session_hash,
+            call_hash: Some(canonical_sha256(&serde_json::json!(
+                request.tool_call.tool_call_id.0.as_ref()
+            ))),
+            tool_hash: canonical_sha256(&serde_json::json!(name.or(fields.name.as_deref()))),
+            input_hash: canonical_sha256(
+                fields
+                    .raw_input
+                    .as_ref()
+                    .unwrap_or(&serde_json::Value::Null),
+            ),
+            exit,
+            timestamp_millis: millis(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default(),
+            ),
+        };
+        if ledger.append_permission_denial(row).await.is_err() {
+            warn!(
+                engine = self.engine_id,
+                "permission audit unavailable, call refused"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Run sessions accept no evidence or permission requests before mode acknowledgement.
     fn accepts(&self, id: &str) -> bool {
-        !id.is_empty()
+        !id.trim().is_empty()
             && self
                 .session_id
                 .lock()
@@ -438,12 +500,18 @@ impl DriverState {
 
     /// Pushes one event to the current turn's sink, if any.
     fn emit(&self, event: AgentEvent) {
-        let Ok(sink) = self.events.lock() else {
-            return;
-        };
-        if let Some(sink) = sink.as_ref()
-            && sink.try_send(event).is_err()
-        {
+        let tool_event = matches!(
+            &event,
+            AgentEvent::ToolStarted { .. } | AgentEvent::ToolCompleted { .. }
+        );
+        let delivered = self
+            .events
+            .lock()
+            .is_ok_and(|sink| sink.as_ref().is_some_and(|tx| tx.try_send(event).is_ok()));
+        if !delivered {
+            if tool_event {
+                self.lost_tool_event.store(true, Ordering::SeqCst);
+            }
             debug!("agent event sink is closed or full; the event was dropped");
         }
     }
@@ -880,6 +948,13 @@ async fn run_prompt(
             reason: format!("prompt failed: {error}"),
         }),
         Ok(Ok(response)) => match response.stop_reason {
+            StopReason::EndTurn
+                if state.options.role == SessionRole::Brain
+                    && state.audit.observer.is_some()
+                    && state.lost_tool_event.load(Ordering::SeqCst) =>
+            {
+                Err(EngineError::Admission(ReadinessReason::AttestationFailed).into())
+            }
             StopReason::EndTurn => Ok(state
                 .text
                 .lock()
@@ -922,13 +997,10 @@ fn handle_notification(state: &DriverState, update: &SessionUpdate) {
             }
             state.emit(event);
         }
-        Mapped::InvalidToolName { call_id, reason } => {
-            // Audit log only: the raw input may carry secrets, the normalized name is unusable by
-            // definition, and this call must never reach the permission layer.
+        Mapped::InvalidToolName => {
+            state.lost_tool_event.store(true, Ordering::SeqCst);
             warn!(
                 engine = state.engine_id,
-                call_id = %call_id,
-                reason = %reason,
                 "tool call name could not be normalized; treating it as a hard denial"
             );
         }
@@ -961,7 +1033,25 @@ async fn handle_permission_request(
     state: &DriverState,
     request: RequestPermissionRequest,
 ) -> RequestPermissionResponse {
-    if !state.accepts(&request.session_id.0) {
+    let brain = state.options.role == SessionRole::Brain;
+    // Bind the decision and the ledger key to the same acknowledgement snapshot.
+    // A foreign or pre-ack claim cannot reserve a real session's call id.
+    let current = state.session_id.lock().ok().and_then(|id| id.clone());
+    let claimed = request.session_id.0.as_ref();
+    let bound = !claimed.trim().is_empty() && current.as_deref() == Some(claimed);
+    let session_hash = if bound {
+        canonical_sha256(&serde_json::json!(claimed))
+    } else {
+        canonical_sha256(&serde_json::json!(["unbound", current, claimed]))
+    };
+    // A cache-only name can never prove what a brain bridge asked to execute.
+    if !bound
+        || request.tool_call.tool_call_id.0.trim().is_empty()
+        || (brain && request.tool_call.fields.name.is_none())
+    {
+        state
+            .audit_refusal(&request, session_hash, None, DenialExit::UnverifiableTool)
+            .await;
         return reject_response(&request);
     }
     let call_id = request.tool_call.tool_call_id.0.to_string();
@@ -972,28 +1062,23 @@ async fn handle_permission_request(
         .and_then(|names| names.get(&call_id).cloned());
 
     let tool = match verified_tool(&request, remembered) {
-        Ok(tool) => tool,
-        Err(reason) => {
+        Ok(tool) if !tool.name.trim().is_empty() => tool,
+        _ => {
             // Hard denial by construction: the handler is not consulted, so no answer from a human
             // can turn an unverifiable name into an authorized call (spec §5.1).
+            state
+                .audit_refusal(&request, session_hash, None, DenialExit::UnverifiableTool)
+                .await;
             warn!(
                 engine = state.engine_id,
-                call_id = %call_id,
-                reason = %reason,
-                "permission request rejected: the tool name could not be verified"
+                "permission request rejected: unverifiable tool"
             );
             return reject_response(&request);
         }
     };
 
-    let session_id = state
-        .session_id
-        .lock()
-        .ok()
-        .and_then(|id| id.clone())
-        .unwrap_or_default();
     let decision_request = PermissionRequest {
-        session_id: SessionId::new(session_id),
+        session_id: SessionId::new(claimed.to_owned()),
         // Phase 1 has no Task identity at the Session level yet; the Background Track arrives in Phase 3
         // with the scheduler that owns it.
         task_id: Option::<TaskId>::None,
@@ -1012,7 +1097,6 @@ async fn handle_permission_request(
 
     // Native ACP calls never inherit the worker's grant or an interactive approval.
     // Governed orchestration tools are handled separately by the tool executor.
-    let brain = state.options.role == SessionRole::Brain;
     let handler: &dyn PermissionHandler = if brain {
         &DenyAllTools
     } else {
@@ -1021,17 +1105,49 @@ async fn handle_permission_request(
     match handler.decide(&decision_request).await {
         Ok(PermissionDecision::AllowOnce) => match approval_option(&request) {
             Some(option_id) => allow_response(option_id),
-            None => reject_response(&request),
+            None => {
+                state
+                    .audit_refusal(
+                        &request,
+                        session_hash,
+                        Some(&decision_request.normalized_tool_name),
+                        DenialExit::Rejected,
+                    )
+                    .await;
+                reject_response(&request)
+            }
         },
-        Ok(PermissionDecision::Deny { reason }) => {
-            if brain && let Some(observer) = &state.observer {
+        Ok(PermissionDecision::Deny { .. }) => {
+            let written = state
+                .audit_refusal(
+                    &request,
+                    session_hash,
+                    Some(&decision_request.normalized_tool_name),
+                    DenialExit::DeniedByPep,
+                )
+                .await;
+            if brain
+                && written
+                && let Some(observer) = &state.audit.observer
+            {
                 observer(&call_id, &decision_request.normalized_tool_name);
             }
-            debug!(tool = %decision_request.normalized_tool_name, reason = %reason, "permission denied");
+            debug!(engine = state.engine_id, "permission denied");
             reject_response(&request)
         }
-        Err(error) => {
-            warn!(error = %error, "permission handler failed; rejecting the call");
+        Err(_) => {
+            state
+                .audit_refusal(
+                    &request,
+                    session_hash,
+                    Some(&decision_request.normalized_tool_name),
+                    DenialExit::Rejected,
+                )
+                .await;
+            warn!(
+                engine = state.engine_id,
+                "permission handler failed; rejecting the call"
+            );
             reject_response(&request)
         }
     }
@@ -1279,21 +1395,50 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct Refusals(Mutex<Vec<PermissionDenial>>);
+
+    #[async_trait]
+    impl ToolOperationLedger for Refusals {
+        async fn append_permission_denial(
+            &self,
+            row: PermissionDenial,
+        ) -> Result<(), crate::contracts::errors::StorageError> {
+            self.0.lock().unwrap().push(row);
+            Ok(())
+        }
+        async fn begin_tool_operation(
+            &self,
+            _: crate::contracts::ports::ToolOperationStart,
+        ) -> Result<(), crate::contracts::errors::StorageError> {
+            panic!("refusal must never execute")
+        }
+        async fn finish_tool_operation(
+            &self,
+            _: crate::contracts::ports::ToolOperationFinish,
+        ) -> Result<(), crate::contracts::errors::StorageError> {
+            panic!("refusal must never finish an operation")
+        }
+    }
+
     #[tokio::test]
     async fn brain_denies_native_tools_even_with_a_permissive_worker_policy() {
         use crate::contracts::ports::PermissionMode;
-        struct Allow;
+        struct Allow(Arc<std::sync::atomic::AtomicUsize>);
         #[async_trait]
         impl PermissionHandler for Allow {
             async fn decide(
                 &self,
                 _: &PermissionRequest,
             ) -> Result<PermissionDecision, crate::contracts::errors::PermissionError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(PermissionDecision::AllowOnce)
             }
         }
         let audit = Arc::new(Mutex::new(Vec::new()));
         let rows = audit.clone();
+        let handler_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refusals = Arc::new(Refusals::default());
         let mut state = DriverState {
             engine_id: preset::CLAUDE_CODE.engine_id,
             config: AcpEngineConfig::new("unused", "."),
@@ -1306,12 +1451,16 @@ mod tests {
             },
             session_id: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(None)),
+            lost_tool_event: AtomicBool::new(false),
             text: Arc::new(Mutex::new(String::new())),
             names: Arc::new(Mutex::new(HashMap::new())),
-            permission: Arc::new(Allow),
-            observer: Some(Arc::new(move |_, name| {
-                rows.lock().unwrap().push(name.to_owned())
-            })),
+            permission: Arc::new(Allow(handler_calls.clone())),
+            audit: DenialAudit {
+                ledger: Some(refusals.clone()),
+                observer: Some(Arc::new(move |_, name| {
+                    rows.lock().unwrap().push(name.to_owned())
+                })),
+            },
         };
         let call = |name| {
             request(
@@ -1331,19 +1480,59 @@ mod tests {
             assert!(audit.lock().unwrap().is_empty());
         }
         *state.session_id.lock().unwrap() = Some("session-1".into());
+        handle_permission_request(&state, call("Write")).await;
+        {
+            let rows = refusals.0.lock().unwrap();
+            assert_eq!(rows.len(), 3);
+            let accepted = &rows[2];
+            assert_eq!(accepted.exit, DenialExit::DeniedByPep);
+            for rejected in &rows[..2] {
+                assert_ne!(rejected.exit, DenialExit::DeniedByPep);
+                assert_ne!(
+                    rejected.session_hash, accepted.session_hash,
+                    "a foreign or pre-ack request cannot occupy the valid session's call key"
+                );
+            }
+        }
+        audit.lock().unwrap().clear();
+        for name in ["", "   "] {
+            let response = handle_permission_request(&state, call(name)).await;
+            assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
+            assert_eq!(
+                refusals.0.lock().unwrap().last().unwrap().exit,
+                DenialExit::UnverifiableTool
+            );
+        }
+        let mut blank = call("Write");
+        blank.tool_call.tool_call_id = "  ".into();
+        handle_permission_request(&state, blank).await;
+        assert_eq!(
+            refusals.0.lock().unwrap().last().unwrap().exit,
+            DenialExit::UnverifiableTool
+        );
+        assert!(audit.lock().unwrap().is_empty());
+        state.audit.ledger = None;
         let names = ["Write", "Edit", "Bash", "unknown_tool"];
         for name in names {
             let response = handle_permission_request(&state, call(name)).await;
             assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
         }
-        assert_eq!(*audit.lock().unwrap(), names);
+        assert!(
+            audit.lock().unwrap().is_empty(),
+            "no durable ledger, no credit"
+        );
         state.options.role = SessionRole::Worker;
+        let missing = request(None, vec![option("no", PermissionOptionKind::RejectOnce)]);
+        let response = handle_permission_request(&state, missing).await;
+        assert_eq!(serde_json::to_value(response).unwrap(), answer("no".into()));
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
         let response = handle_permission_request(&state, call("Read")).await;
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             serde_json::to_value(response).unwrap(),
             answer("yes".into())
         );
-        assert_eq!(audit.lock().unwrap().len(), 4);
+        assert!(audit.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

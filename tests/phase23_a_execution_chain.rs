@@ -591,6 +591,19 @@ async fn a02_denied_tool_makes_zero_upstream_calls_and_no_consumable_ticket() {
     );
     assert!(!log.exists(), "mock upstream must never be spawned");
     assert!(operation_rows(&db.pool, "task-a02").await.is_empty());
+    let refusals: Vec<(String, String)> = sqlx::query_as(
+        "SELECT exit_class, input_hash FROM permission_denials WHERE source = 'governed'",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        refusals,
+        [(
+            "DENIED_BY_PEP".into(),
+            octog::kernel::json_digest::canonical_sha256(&json!({"value":"must-not-run"})),
+        )]
+    );
     let tickets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_tickets")
         .fetch_one(&db.pool)
         .await
@@ -598,6 +611,48 @@ async fn a02_denied_tool_makes_zero_upstream_calls_and_no_consumable_ticket() {
     assert_eq!(
         tickets, 0,
         "a denied call must not issue a consumable ticket"
+    );
+}
+
+#[tokio::test]
+async fn refusal_survives_a_failed_audit_without_a_retryable_operation() {
+    let db = test_db().await;
+    let log = db._dir.path().join("refused.log");
+    sqlx::query(
+        "CREATE TRIGGER fail_permission_audit BEFORE INSERT ON permission_denials
+                 BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let executor = governed_executor(
+        &db.pool,
+        policy_handler(vec![NamedPolicy::new("allow-other", ["mcp__mock__read"])]),
+        McpToolProxy::new(vec![mock_spec("mock", &log, None, None)]),
+    );
+    let scope = Arc::new(ToolExecutionScope::new(
+        TaskId::new("task"),
+        AttemptId::new("attempt"),
+        SessionId::new("session"),
+        Track::Task,
+        db._dir.path().display().to_string(),
+        "snapshot".into(),
+        None,
+        CancellationToken::new(),
+    ));
+    let call = call_request("id", "mcp__mock__write", json!({}));
+    let outcome = with_tool_scope(scope, executor.execute(&call)).await;
+    assert!(matches!(outcome, Err(ToolError::Denied { reason, .. })
+        if reason.contains("permission audit unavailable")));
+    assert!(!log.exists());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM operations) + (SELECT count(*) FROM sandbox_tickets)"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        0
     );
 }
 
