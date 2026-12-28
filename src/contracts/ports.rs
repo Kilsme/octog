@@ -401,6 +401,20 @@ pub struct CommittedTaskTransition {
     pub event_seq: u64,
 }
 
+/// The dispatch a cancellation must finish in the same transaction as the Task transition.
+///
+/// Passing `Some` binds the cancellation to the dispatch's current fencing token and to its
+/// Operation still being `Executing`; either check failing rolls the whole cancellation back.
+/// A caller that holds a live dispatch must pass it: `None` is for a Task that was never
+/// dispatched, never a way to skip the fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancellationDispatch {
+    /// Operation that reserved the dispatch.
+    pub operation_id: OperationId,
+    /// Fencing token the dispatch row issued.
+    pub fencing_token: u64,
+}
+
 /// Result of rechecking a conditional task transition under the write lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskTransitionOutcome {
@@ -454,10 +468,18 @@ pub trait TaskRepository: Send + Sync {
     /// A concurrent child wake may move the parent from WaitingChildren to Queued.
     /// Stores with child orchestration must recheck that wake and any unconfirmed
     /// descendant under the write lock (RFC 0006 §2.4). Other stores use the usual CAS.
+    /// When `dispatch` is `Some`, the Task transition, the Operation outcome and the Attempt
+    /// close commit together or not at all; a fenced-out dispatch leaves the Task unchanged.
     async fn commit_cancellation(
         &self,
         transition: TaskTransition,
+        dispatch: Option<CancellationDispatch>,
     ) -> Result<CommittedTaskTransition, StorageError> {
+        if dispatch.is_some() {
+            return Err(StorageError::PreconditionFailed {
+                reason: "this store cannot finish a dispatch inside a cancellation".into(),
+            });
+        }
         self.commit_transition(transition).await
     }
 

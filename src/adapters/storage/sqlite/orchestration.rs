@@ -123,6 +123,77 @@ impl SqliteSubTaskRepository {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
+
+    /// Fenced dispatch completion inside a caller-owned transaction.
+    ///
+    /// Performs no commit or rollback: the caller decides. Returns `Rejected` without having
+    /// written anything when the token or the Operation state no longer match.
+    pub(super) async fn complete_dispatch_in(
+        tx: &mut sqlx::SqliteConnection,
+        operation_id: &OperationId,
+        fencing_token: u64,
+        outcome: OperationOutcome,
+        timestamp_millis: u64,
+    ) -> Result<FencedWrite, StorageError> {
+        let now = millis(timestamp_millis, "timestamp_millis")?;
+        let token = i64::try_from(fencing_token).map_err(|_| StorageError::PreconditionFailed {
+            reason: "fencing token exceeds the SQLite integer range".to_string(),
+        })?;
+        // The dispatch row is the token issuer: the write is fenced on (operation, token) in
+        // one conditional statement, so a stale Attempt can never race a newer one through.
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT fencing_token FROM dispatches WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if current != Some(token) {
+            return Ok(FencedWrite::Rejected);
+        }
+        let updated = sqlx::query(
+            "UPDATE operations SET status = ?, completed_at = ?
+             WHERE id = ? AND status = 'Executing'",
+        )
+        .bind(outcome.as_str())
+        .bind(now)
+        .bind(operation_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if updated != 1 {
+            return Ok(FencedWrite::Rejected);
+        }
+        let (parent, child) = sqlx::query_as::<_, (String, String)>(
+            "SELECT parent_task_id, child_task_id FROM dispatches WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        // The child Attempt opened by `reserve_dispatch` ends with its dispatch, under the same
+        // token: a later dispatch of the child is no longer Busy, and a late write of the old
+        // Attempt is still fenced out by the token check above.
+        sqlx::query(
+            "UPDATE attempts SET ended_at = ?
+             WHERE id = ? AND ended_at IS NULL",
+        )
+        .bind(now)
+        .bind(format!("attempt-{}", operation_id.as_str()))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let payload = serde_json::json!({
+            "operation_id": operation_id.as_str(),
+            "child_task_id": child,
+            "status": outcome.as_str(),
+            "fencing_token": fencing_token,
+        })
+        .to_string();
+        write_event(tx, &TaskId::new(parent), "dispatch_finished", &payload, now).await?;
+        Ok(FencedWrite::Committed)
+    }
 }
 
 #[async_trait]
@@ -620,74 +691,20 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         timestamp_millis: u64,
     ) -> Result<FencedWrite, StorageError> {
         let mut tx = begin_immediate(&self.pool).await?;
-        let now = millis(timestamp_millis, "timestamp_millis")?;
-        let token = i64::try_from(fencing_token).map_err(|_| StorageError::PreconditionFailed {
-            reason: "fencing token exceeds the SQLite integer range".to_string(),
-        })?;
-        // The dispatch row is the token issuer: the write is fenced on (operation, token) in
-        // one conditional statement, so a stale Attempt can never race a newer one through.
-        let current = sqlx::query_scalar::<_, i64>(
-            "SELECT fencing_token FROM dispatches WHERE operation_id = ?",
-        )
-        .bind(operation_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_row)?;
-        if current != Some(token) {
-            tx.rollback().await.map_err(unavailable)?;
-            return Ok(FencedWrite::Rejected);
-        }
-        let updated = sqlx::query(
-            "UPDATE operations SET status = ?, completed_at = ?
-             WHERE id = ? AND status = 'Executing'",
-        )
-        .bind(outcome.as_str())
-        .bind(now)
-        .bind(operation_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_row)?
-        .rows_affected();
-        if updated != 1 {
-            tx.rollback().await.map_err(unavailable)?;
-            return Ok(FencedWrite::Rejected);
-        }
-        let (parent, child) = sqlx::query_as::<_, (String, String)>(
-            "SELECT parent_task_id, child_task_id FROM dispatches WHERE operation_id = ?",
-        )
-        .bind(operation_id.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_row)?;
-        // The child Attempt opened by `reserve_dispatch` ends with its dispatch, under the same
-        // token: a later dispatch of the child is no longer Busy, and a late write of the old
-        // Attempt is still fenced out by the token check above.
-        sqlx::query(
-            "UPDATE attempts SET ended_at = ?
-             WHERE id = ? AND ended_at IS NULL",
-        )
-        .bind(now)
-        .bind(format!("attempt-{}", operation_id.as_str()))
-        .execute(&mut *tx)
-        .await
-        .map_err(map_row)?;
-        let payload = serde_json::json!({
-            "operation_id": operation_id.as_str(),
-            "child_task_id": child,
-            "status": outcome.as_str(),
-            "fencing_token": fencing_token,
-        })
-        .to_string();
-        write_event(
+        let completed = Self::complete_dispatch_in(
             &mut tx,
-            &TaskId::new(parent),
-            "dispatch_finished",
-            &payload,
-            now,
+            operation_id,
+            fencing_token,
+            outcome,
+            timestamp_millis,
         )
         .await?;
+        if completed != FencedWrite::Committed {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(completed);
+        }
         tx.commit().await.map_err(unavailable)?;
-        Ok(FencedWrite::Committed)
+        Ok(completed)
     }
 
     async fn record_worker_evidence(

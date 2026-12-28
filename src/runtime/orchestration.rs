@@ -29,8 +29,8 @@ use crate::contracts::orchestration::{
     WorktreeBaselineRepository,
 };
 use crate::contracts::ports::{
-    OperationOutcome, StoredTaskEvent, TaskRecord, TaskRepository, TaskTransition, ToolCallOutcome,
-    ToolCallRequest, ToolExecutor,
+    CancellationDispatch, StoredTaskEvent, TaskRecord, TaskRepository, TaskTransition,
+    ToolCallOutcome, ToolCallRequest, ToolExecutor,
 };
 use crate::kernel::policy_scope::current_tool_scope;
 
@@ -821,19 +821,22 @@ where
             })
             .to_string();
             self.tasks
-                .commit_cancellation(TaskTransition {
-                    task_id: task_id.clone(),
-                    from: task.status,
-                    to: TaskStatus::NeedsHumanCheck,
-                    event_kind: "cancel_unconfirmed".to_string(),
-                    event_payload: payload,
-                    outbox_event_id: format!(
-                        "cancel-unconfirmed-{task_id}-{}",
-                        task.status.as_str()
-                    ),
-                    outbox_topic: "task.orchestration".to_string(),
-                    timestamp_millis: now,
-                })
+                .commit_cancellation(
+                    TaskTransition {
+                        task_id: task_id.clone(),
+                        from: task.status,
+                        to: TaskStatus::NeedsHumanCheck,
+                        event_kind: "cancel_unconfirmed".to_string(),
+                        event_payload: payload,
+                        outbox_event_id: format!(
+                            "cancel-unconfirmed-{task_id}-{}",
+                            task.status.as_str()
+                        ),
+                        outbox_topic: "task.orchestration".to_string(),
+                        timestamp_millis: now,
+                    },
+                    None,
+                )
                 .await?;
             // The worktree is kept: its uncommitted state is the evidence a human needs.
             return Ok(TaskRecord {
@@ -859,28 +862,16 @@ where
                 timestamp_millis: now,
             },
         };
-        self.tasks.commit_cancellation(transition).await?;
-        // The dispatch ends with the Task, under its fencing token; the child Attempt is
-        // closed in the same transaction so a later dispatch of the child is not Busy.
-        if let Some(dispatch) = &dispatch {
-            let completed = self
-                .subtasks
-                .complete_dispatch(
-                    &dispatch.operation_id,
-                    dispatch.fencing_token,
-                    OperationOutcome::Cancelled,
-                    now,
-                )
-                .await?;
-            if completed != crate::contracts::orchestration::FencedWrite::Committed {
-                return Err(StorageError::Conflict {
-                    resource: format!(
-                        "dispatch {} of cancelled task {} was fenced out",
-                        dispatch.operation_id, task_id
-                    ),
-                });
-            }
-        }
+        // The dispatch ends in the same transaction as the Task transition, so the Task is
+        // never terminal while its Attempt is open, and a fenced-out dispatch leaves the
+        // Task in its previous, retryable state.
+        let cancellation_dispatch = dispatch.as_ref().map(|dispatch| CancellationDispatch {
+            operation_id: dispatch.operation_id.clone(),
+            fencing_token: dispatch.fencing_token,
+        });
+        self.tasks
+            .commit_cancellation(transition, cancellation_dispatch)
+            .await?;
         // Only a confirmed stop authorizes reclaiming the worktree (RFC §2.6 item 1). A
         // worktree that cannot be removed (uncommitted changes) is kept, never forced: its
         // content may be exactly what a human needs to see.
