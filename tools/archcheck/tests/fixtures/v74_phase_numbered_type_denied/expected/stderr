@@ -1,0 +1,4 @@
+architecture check failed: 2 violation(s)
+
+  - crates/octog-core/src/lib.rs:5: identifier `Phase23BackgroundRunner` is named after a roadmap phase; item names carry the role, the phase belongs in the doc comment
+  - crates/octog-core/src/lib.rs:7: identifier `P21CLaunch` is named after a roadmap phase; item names carry the role, the phase belongs in the doc comment

@@ -1,0 +1,21 @@
+[package]
+name = "octog-supervisor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = "1"
+tokio-util = "0.7"
+serde = "1"
+serde_json = "1"
+yaml_serde = "=0.10.7"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+reqwest = "0.12"
+getrandom = "0.4"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+tokio = "1"

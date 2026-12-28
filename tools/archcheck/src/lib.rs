@@ -3,7 +3,7 @@
 
 //! Architecture boundary checker (spec §3.2, §4.6, §16 Phase 0 dependency scope).
 //!
-//! Seven things are checked:
+//! Eight things are checked:
 //!
 //! 1. Layer dependency direction: `contracts/` depends on no upper layer; `domain/` depends only
 //!    on `contracts`; `kernel/` depends only on `contracts` and `domain`; `runtime/` does not
@@ -1423,6 +1423,7 @@ pub fn run(root: &Path) -> Outcome {
                 }
             };
             let code = strip_non_code(&text);
+            check_milestone_identifiers(&mut report, root, &path, &code);
             check_layer_direction(&mut report, root, &product.src, &path, &code, &product.name);
             check_contracts_purity(
                 &mut report,
@@ -2916,6 +2917,37 @@ fn check_phase_dependencies(
     }
 }
 
+/// A declared item whose identifier starts with a roadmap milestone: `Phase23…` or `P23C…`.
+///
+/// The `P` form requires the digit run to be followed by an upper-case letter or underscore so
+/// that ordinary identifiers such as `P2pSocket` or `PascalCase` are left alone; a slice id
+/// written as `P23c…` is not matched and must be caught in review.
+static MILESTONE_IDENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:struct|enum|trait|type|fn|const|static)\s+(?:r#)?((?:Phase\d+[A-Z_]|P\d+[A-Z_][A-Za-z0-9_]*)[A-Za-z0-9_]*)",
+    )
+    .expect("MILESTONE_IDENT_RE is a valid pattern")
+});
+
+/// Denies roadmap milestones in product-crate item names.
+///
+/// A phase number is the coordinate of the change that introduced a type, not part of its
+/// long-lived role, and it stops being true once the phase closes. Doc comments, string
+/// literals and `tools/` (not a product crate) are outside the check; `strip_non_code` has
+/// already blanked the first two before this runs.
+fn check_milestone_identifiers(report: &mut Report, root: &Path, path: &Path, code: &str) {
+    for captures in MILESTONE_IDENT_RE.captures_iter(code) {
+        let name = &captures[1];
+        let offset = captures.get(1).map_or(0, |m| m.start());
+        let line = code[..offset].bytes().filter(|b| *b == b'\n').count() + 1;
+        report.fail(format!(
+            "{}:{line}: identifier `{name}` is named after a roadmap phase; item names carry the \
+             role, the phase belongs in the doc comment",
+            rel(root, path)
+        ));
+    }
+}
+
 fn check_workspace_manifest(report: &mut Report, root_manifest: &Path) {
     if !root_manifest.is_file() {
         report.fail("root Cargo.toml is missing".to_string());
@@ -4153,6 +4185,55 @@ mod tests {
                 .contains("references unauthorized external crate `json`"),
             "stderr: {}",
             outcome.stderr
+        );
+    }
+
+    #[test]
+    fn milestone_identifier_regex_matches_leading_phase_only() {
+        for hit in [
+            "struct Phase23BackgroundRunner;",
+            "pub struct Phase3Bus;",
+            "enum P23CConfig {}",
+            "trait P21_ToolValidator {}",
+            "type Phase14Notice = u8;",
+            "fn Phase7Start() {}",
+            "static Phase9TABLE: u8 = 9;",
+        ] {
+            assert!(MILESTONE_IDENT_RE.is_match(hit), "{hit}");
+        }
+        for miss in [
+            "struct BackgroundRunner;",
+            "struct UnboundAttemptTaskRunner;",
+            "struct P2pSocket;",
+            "struct PascalCase;",
+            "struct RunnerPhase23;",
+            "struct Phase;",
+            "struct PhaseScope;",
+            "enum Phase { A, B }",
+            "const PHASE23: u8 = 23;",
+            "fn phase_run() {}",
+            "// struct Phase23InComment;",
+            "let s = \"struct Phase23InLiteral\";",
+        ] {
+            let code = strip_non_code(miss);
+            assert!(MILESTONE_IDENT_RE.captures(&code).is_none(), "{miss}");
+        }
+    }
+
+    #[test]
+    fn milestone_identifier_report_names_file_and_line() {
+        let root = Path::new("/repo");
+        let path = Path::new("/repo/src/lib.rs");
+        let mut report = Report::default();
+        let code = "\nstruct Phase23BackgroundRunner;\n".to_string();
+        check_milestone_identifiers(&mut report, root, path, &code);
+        assert_eq!(
+            report.violations,
+            vec![
+                "src/lib.rs:2: identifier `Phase23BackgroundRunner` is named after a roadmap phase; \
+                 item names carry the role, the phase belongs in the doc comment"
+                    .to_string()
+            ]
         );
     }
 }

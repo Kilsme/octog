@@ -20,6 +20,7 @@ exact output the checker must produce: exit code, stdout and stderr, compared by
 | Phase 22 scope cases `v57`–`v60` recorded on | 2026-12-20 (Immutable Process Supervisor, RFC 0269 §11; output of the real `octog-archcheck` binary) |
 | Phase 23 scope cases `v70`–`v71` recorded on | 2026-12-23 (Declarative Agents, RFC 0006 §1.3 / spec §15.2: `yaml_serde =0.10.7` is the only Phase 23 dependency; output of the real `octog-archcheck` binary) |
 | Supervisor R1 cases `v72`–`v73` recorded on | 2026-12-24 (RFC 0269 §4b YAML amendment: `yaml_serde` joins the Supervisor's R1 allow-list; output of the real `octog-archcheck` binary) |
+| Milestone-identifier cases `v74`–`v75` recorded on | 2026-12-28 (`Phase23BackgroundRunner` was renamed by #110; the gate now denies the pattern; output of the real `octog-archcheck` binary) |
 | `v30_phase_undefined` re-recorded on | 2026-12-23 (the allowed-phase list in its message now ends with `23`; same rule, same exit code; previously re-recorded 2026-12-20 for `22`) |
 | Root-package cases `v58`, `v61`–`v62` recorded on | 2026-12-20 (the product package moved to the repository root, RFC 0291; output of the real `octog-archcheck` binary) |
 | Dependency-table coverage cases `v32`–`v35` recorded on | 2026-12-14 (target, build and undeclared-phase tables) |
@@ -136,6 +137,8 @@ tests/fixtures/<case>/
 | `v71_phase23_yaml_serde_before_phase23_denied` | spec | Root manifest declares `phase = 22` and `octog-core` depends on `yaml_serde`: rejected as outside the Phase 22 allowlist, which pins that the dependency is authorised only from Phase 23 (RFC 0006 §3.2: `phase`, `PHASE_SCOPES` and fixtures land in the same PR) |
 | `v72_supervisor_yaml_serde_allowed` | spec | `phase = 23` with `crates/octog-supervisor` declaring the full R1 set plus `yaml_serde = "=0.10.7"`, the unified configuration parser: passes, which pins that the R1 allow-list gained exactly this crate (RFC 0269 §4b YAML amendment) |
 | `v73_supervisor_unlisted_dep_denied` | spec | The same Supervisor manifest additionally declares `toml = "0.8"`: denied under rule R1 (RFC 0269 §11), which pins that the allow-list stayed closed around the added parser |
+| `v74_phase_numbered_type_denied` | AGENTS.md | `crates/octog-core` declares `struct Phase23BackgroundRunner` and `fn P21CLaunch`: two findings with `file:line` and the identifier, which pins that a roadmap milestone is denied in `struct`/`enum`/`trait`/`type`/`fn`/`const`/`static` names in every product crate (the pattern #110 removed) |
+| `v75_milestone_suffix_and_tools_ignored` | AGENTS.md | `PhaseScope`, `RunnerPhase23`, `P2pSocket`, `enum Phase`, `PHASE23`, `phase_run`, a doc comment, a `//` comment, a string literal and a phase-free file under `tools/`: passes, which pins that only a leading milestone counts, masked text is not read, and `tools/` is not a product crate |
 
 ## Deltas from the oracle
 
@@ -303,6 +306,8 @@ Each check was disabled in turn and the corpus had to fail. Results, produced by
 | Fail to close the reverse adapter scope at `src/adapters/mod.rs` | `v69_adapter_scope_stops_at_mod_rs` (exit 1 → 0) |
 | Scan raw source for `HOME` environment arguments without masking comments | `f5_home_env_in_comment` (exit 0 → 1) |
 | Collapse multi-byte characters to one masked byte | `f6_home_env_after_unicode_comment` (exit 1 → 0 or panic) |
+| Drop the milestone-identifier check | `v74_phase_numbered_type_denied` (exit 1 → 0) |
+| Feed the milestone check raw text instead of the masked code | `v75_milestone_suffix_and_tools_ignored` (exit 0 → 1: the `//` comment is reported) |
 
 Unit tests in `src/lib.rs` carry the same controls at function level: literal forms,
 `super` chains, inline `mod` resolution, macro token trees, Unicode module names, brace-group
