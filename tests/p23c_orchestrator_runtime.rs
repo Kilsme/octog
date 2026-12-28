@@ -783,21 +783,28 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
     );
 }
 
-/// A confirmed stop authorizes `Cancelled`, but the dispatch row is fenced separately. When
-/// the dispatch can no longer be completed (its Operation left `Executing` first), the caller
-/// must not be told the cancellation fully succeeded while the Attempt stays open.
+/// A confirmed stop authorizes `Cancelled`, but the dispatch row is fenced separately. When the
+/// dispatch was already finished by another completion, the caller must not be told the
+/// cancellation fully succeeded, and the Task must stay in its previous, retryable state.
 #[tokio::test]
 async fn regression_fenced_out_dispatch_completion_is_reported() {
     use octog::contracts::errors::StorageError;
+    use octog::contracts::orchestration::SubTaskRepository;
+    use octog::contracts::ports::OperationOutcome;
 
     let h = harness(6).await;
     seed_siblings(&h).await;
     let child = TaskId::new("parent-a");
     reserve_executing_dispatch(&h).await;
 
-    // Reconciliation moved the Operation on before the cancel reached `complete_dispatch`.
-    sqlx::query("UPDATE operations SET status = 'Unknown' WHERE id = 'op-a'")
-        .execute(&h.pool)
+    // Another completion finished the dispatch before the cancel reached it.
+    SqliteSubTaskRepository::new(h.pool.clone())
+        .complete_dispatch(
+            &OperationId::new("op-a"),
+            1,
+            OperationOutcome::Succeeded,
+            1005,
+        )
         .await
         .unwrap();
     let before = h.tasks.get(&child).await.unwrap();
@@ -811,11 +818,41 @@ async fn regression_fenced_out_dispatch_completion_is_reported() {
         "{error:?}"
     );
     // A fenced-out dispatch completion rolls the Task transition back: the Task is unchanged
-    // and retryable, the Attempt stays open and the Operation keeps the state the fence saw.
+    // and the Operation keeps the state the fence saw.
     assert_eq!(h.tasks.get(&child).await.unwrap(), before);
     assert_eq!(
         persisted_cancel_state(&h).await,
-        (TaskStatus::Running, 1, "Unknown".to_string())
+        (TaskStatus::Running, 0, "Succeeded".to_string())
+    );
+}
+
+/// Startup reconciliation moves every in-flight dispatch to `Unknown` and suspends the child.
+/// Once the stop is confirmed, the operator's cancel must still be the way out: the dispatch
+/// closes with the Task under the same token instead of being fenced out forever.
+#[tokio::test]
+async fn regression_confirmed_cancel_closes_a_reconciled_unknown_dispatch() {
+    use octog::adapters::storage::sqlite::ledger::SqliteStartupReconciliation;
+    use octog::contracts::ports::StartupReconciliation;
+
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    reserve_executing_dispatch(&h).await;
+    let child = TaskId::new("parent-a");
+    SqliteStartupReconciliation::new(h.pool.clone())
+        .startup_reconciliation()
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::NeedsHumanCheck, 1, "Unknown".to_string())
+    );
+
+    let manager = h.orchestrator.task_manager();
+    let task = manager.cancel(&child, 1010).await.unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(
+        persisted_cancel_state(&h).await,
+        (TaskStatus::Cancelled, 0, "Cancelled".to_string())
     );
 }
 
@@ -901,8 +938,9 @@ async fn regression_confirmed_cancel_commits_task_dispatch_and_attempt_together(
     );
 }
 
-/// The Task transition writes its Outbox row after the dispatch has been completed inside
-/// the same transaction. A failure there must roll the dispatch and the Attempt back with it.
+/// The dispatch writes its `dispatch_finished` event after the Operation update and the Attempt
+/// close. A failure there, still inside the cancellation transaction, must roll the Task, the
+/// dispatch and the Attempt back together.
 #[tokio::test]
 async fn regression_failed_cancel_commit_leaves_task_dispatch_and_attempt_unchanged() {
     let h = harness(6).await;
@@ -910,13 +948,24 @@ async fn regression_failed_cancel_commit_leaves_task_dispatch_and_attempt_unchan
     reserve_executing_dispatch(&h).await;
     let before = h.tasks.get(&TaskId::new("parent-a")).await.unwrap();
     sqlx::query(
-        "CREATE TRIGGER reject_cancel BEFORE INSERT ON outbox
-         WHEN NEW.event_id LIKE 'task-cancelled-%'
-         BEGIN SELECT RAISE(ABORT, 'simulate outbox failure'); END",
+        "CREATE TRIGGER reject_cancel BEFORE INSERT ON task_events
+         WHEN NEW.kind = 'dispatch_finished'
+         BEGIN SELECT RAISE(ABORT, 'simulate dispatch_finished failure'); END",
     )
     .execute(&h.pool)
     .await
     .unwrap();
+    // The Task row, its event and its Outbox row were written before the failing event; the
+    // rollback must undo them as well.
+    let ledger_rows = |pool: sqlx::SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT COUNT(*) FROM task_events) + (SELECT COUNT(*) FROM outbox)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let rows_before = ledger_rows(h.pool.clone()).await;
 
     let manager = h.orchestrator.task_manager();
     assert!(
@@ -930,6 +979,7 @@ async fn regression_failed_cancel_commit_leaves_task_dispatch_and_attempt_unchan
         persisted_cancel_state(&h).await,
         (TaskStatus::Running, 1, "Executing".to_string())
     );
+    assert_eq!(ledger_rows(h.pool.clone()).await, rows_before);
     sqlx::query("DROP TRIGGER reject_cancel")
         .execute(&h.pool)
         .await

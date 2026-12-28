@@ -404,9 +404,12 @@ pub struct CommittedTaskTransition {
 /// The dispatch a cancellation must finish in the same transaction as the Task transition.
 ///
 /// Passing `Some` binds the cancellation to the dispatch's current fencing token and to its
-/// Operation still being `Executing`; either check failing rolls the whole cancellation back.
-/// A caller that holds a live dispatch must pass it: `None` is for a Task that was never
-/// dispatched, never a way to skip the fence.
+/// Operation being `Executing`, or `Unknown` and unreviewed (startup reconciliation moves every
+/// in-flight dispatch there; a confirmed stop may still close it). Either check failing rolls
+/// the whole cancellation back. `None` leaves the dispatch untouched: it is for a Task that
+/// was never dispatched, or for a cancellation that could not confirm the stop and must keep
+/// the `Executing` Operation as evidence. A caller that confirmed the stop of a live dispatch
+/// must pass it; `None` is never a way to skip the fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancellationDispatch {
     /// Operation that reserved the dispatch.

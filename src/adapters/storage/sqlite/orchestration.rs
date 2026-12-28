@@ -127,13 +127,17 @@ impl SqliteSubTaskRepository {
     /// Fenced dispatch completion inside a caller-owned transaction.
     ///
     /// Performs no commit or rollback: the caller decides. Returns `Rejected` without having
-    /// written anything when the token or the Operation state no longer match.
+    /// written anything when the token or the Operation state no longer match. An `Unknown`
+    /// Operation is accepted only when `accept_unknown` is set: startup reconciliation moves
+    /// every in-flight dispatch there, and a cancellation that has confirmed the stop is the
+    /// one path that may still close it. A reviewed `Unknown` is never rewritten.
     pub(super) async fn complete_dispatch_in(
         tx: &mut sqlx::SqliteConnection,
         operation_id: &OperationId,
         fencing_token: u64,
         outcome: OperationOutcome,
         timestamp_millis: u64,
+        accept_unknown: bool,
     ) -> Result<FencedWrite, StorageError> {
         let now = millis(timestamp_millis, "timestamp_millis")?;
         let token = i64::try_from(fencing_token).map_err(|_| StorageError::PreconditionFailed {
@@ -151,10 +155,17 @@ impl SqliteSubTaskRepository {
         if current != Some(token) {
             return Ok(FencedWrite::Rejected);
         }
-        let updated = sqlx::query(
-            "UPDATE operations SET status = ?, completed_at = ?
-             WHERE id = ? AND status = 'Executing'",
-        )
+        let updated = if accept_unknown {
+            sqlx::query(
+                "UPDATE operations SET status = ?, completed_at = ?
+                 WHERE id = ? AND status IN ('Executing', 'Unknown') AND review_status = 'Unreviewed'",
+            )
+        } else {
+            sqlx::query(
+                "UPDATE operations SET status = ?, completed_at = ?
+                 WHERE id = ? AND status = 'Executing'",
+            )
+        }
         .bind(outcome.as_str())
         .bind(now)
         .bind(operation_id.as_str())
@@ -697,6 +708,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             fencing_token,
             outcome,
             timestamp_millis,
+            false,
         )
         .await?;
         if completed != FencedWrite::Committed {

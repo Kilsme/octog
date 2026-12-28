@@ -366,6 +366,7 @@ impl SqliteTaskLedger {
                 dispatch.fencing_token,
                 OperationOutcome::Cancelled,
                 timestamp_millis as u64,
+                true,
             )
             .await?;
             if completed != crate::contracts::orchestration::FencedWrite::Committed {
