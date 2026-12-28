@@ -25,6 +25,7 @@ fn bundle(root: &Path, preset: &AcpPreset) -> (PathBuf, PathBuf) {
     let package = modules.join(name);
     let binary = name.rsplit('/').next().unwrap();
     fs::create_dir_all(package.join("dist")).unwrap();
+    fs::create_dir_all(package.join(".bin")).unwrap();
     fs::create_dir_all(modules.join("dependency/node_modules/transitive")).unwrap();
     fs::create_dir_all(modules.join("dependency/node_modules/.bin")).unwrap();
     fs::write(
@@ -36,6 +37,7 @@ fn bundle(root: &Path, preset: &AcpPreset) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     fs::write(package.join("dist/entry.js"), b"fixture entry").unwrap();
+    fs::write(package.join(".bin/loader.js"), b"fixture loader").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(
         package.join("dist/entry.js"),
@@ -61,8 +63,15 @@ fn both_pins_bind_entry_point_transitive_files_and_runtime() {
         let first = resolve();
         let dependency = "dependency/node_modules/transitive/index.js";
         assert!(first.manifest()["files"][dependency].is_string());
-        assert_eq!(first.manifest()["files"].as_object().unwrap().len(), 3);
+        let (name, _) = pin(preset).unwrap();
+        let loader = format!("{name}/.bin/loader.js");
+        assert!(first.manifest()["files"][&loader].is_string());
+        assert_eq!(first.manifest()["files"].as_object().unwrap().len(), 4);
         assert_eq!(first.digest(), canonical_sha256(first.manifest()));
+        assert_eq!(resolve().digest(), first.digest());
+        fs::write(modules.join(&loader), b"modified").unwrap();
+        assert_ne!(resolve().digest(), first.digest());
+        fs::write(modules.join(&loader), b"fixture loader").unwrap();
         assert_eq!(resolve().digest(), first.digest());
 
         fs::write(modules.join(dependency), b"modified").unwrap();
