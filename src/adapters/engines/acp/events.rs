@@ -19,12 +19,7 @@ pub(super) enum Mapped {
     Event(AgentEvent),
     /// A tool call whose name could not be normalized; the caller must audit-log and never
     /// authorize it.
-    InvalidToolName {
-        /// Engine-side call id, for correlation in the audit log.
-        call_id: String,
-        /// Why normalization failed.
-        reason: String,
-    },
+    InvalidToolName,
     /// An update with no `AgentEvent` counterpart, with the reason for the log.
     Ignored(&'static str),
 }
@@ -46,14 +41,13 @@ pub(super) fn map_update(update: &SessionUpdate) -> Mapped {
                 .as_ref()
                 .map(std::string::ToString::to_string);
             match normalize_tool_call(call.name.as_deref(), raw_input.as_deref()) {
-                Ok(tool) => Mapped::Event(AgentEvent::ToolStarted {
-                    call_id: call.tool_call_id.to_string(),
-                    normalized_name: tool.name,
-                }),
-                Err(error) => Mapped::InvalidToolName {
-                    call_id: call.tool_call_id.to_string(),
-                    reason: error.to_string(),
-                },
+                Ok(tool) if !tool.name.trim().is_empty() => {
+                    Mapped::Event(AgentEvent::ToolStarted {
+                        call_id: call.tool_call_id.to_string(),
+                        normalized_name: tool.name,
+                    })
+                }
+                _ => Mapped::InvalidToolName,
             }
         }
         SessionUpdate::ToolCallUpdate(update) => match update.fields.status {

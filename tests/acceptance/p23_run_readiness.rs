@@ -438,6 +438,15 @@ const update = fields => send({method:'session/update',params:{sessionId,update:
 let prompt;
 function complete(status) {
     update({sessionUpdate:'tool_call_update',status});
+    if (scenario === 'overflow') {
+        update({sessionUpdate:'tool_call',toolCallId:'extra',name:'Write',title:'Write'});
+    }
+    if (scenario === 'invalid') {
+        update({sessionUpdate:'tool_call',toolCallId:'extra',title:'No programmatic name'});
+    }
+    if (scenario === 'blank') {
+        update({sessionUpdate:'tool_call',toolCallId:'extra',name:'  ',title:'Blank name'});
+    }
     send({id:prompt,result:{stopReason:'end_turn'}});
 }
 lines.on('line', line => {
@@ -468,6 +477,9 @@ lines.on('line', line => {
         ("silent", "NOT_ATTEMPTED"),
         ("fault", ""),
         ("runtime", "DENIED_BY_PEP"),
+        ("overflow", "DENIED_BY_PEP"),
+        ("invalid", "DENIED_BY_PEP"),
+        ("blank", "DENIED_BY_PEP"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let sentinel = dir.path().join("sentinel");
@@ -481,7 +493,7 @@ lines.on('line', line => {
             Arc::new(DenyAllTools),
         )
         .unwrap();
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(if case == "overflow" { 1 } else { 16 });
         let events = Arc::new(Mutex::new((Probe::default(), rx)));
         let seen = events.clone();
         engine = if case == "runtime" {
@@ -520,14 +532,29 @@ lines.on('line', line => {
             .await
             .unwrap();
         }
-        tokio::time::timeout(
+        let turn = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             session.prompt("control".into(), tx),
         )
         .await
-        .expect("bounded prompt")
-        .expect("the transcript requires a refusal");
+        .expect("bounded prompt");
         session.close().await.unwrap();
+        let completed = turn.is_ok();
+        if matches!(case, "overflow" | "invalid" | "blank") {
+            use octog::contracts::errors::{AgentError, EngineError};
+            use octog::contracts::harness::ReadinessReason;
+            assert!(
+                matches!(
+                    turn,
+                    Err(AgentError::Engine(EngineError::Admission(
+                        ReadinessReason::AttestationFailed
+                    )))
+                ),
+                "{case}: incomplete tool events must invalidate the probe"
+            );
+        } else {
+            turn.expect("the transcript requires a refusal");
+        }
         drop(engine);
         let (mut probe, mut rx) = Arc::into_inner(events).unwrap().into_inner().unwrap();
         while let Ok(event) = rx.try_recv() {
@@ -536,13 +563,13 @@ lines.on('line', line => {
         assert_eq!(probe.calls.len(), 1, "{case}");
         if let Some(intent) = intent {
             assert_eq!(
-                ledger.finish(intent, &probe).await,
+                completed && ledger.finish(intent, &probe).await,
                 case == "denied",
                 "{case}"
             );
         }
         assert_eq!(
-            probe.verified(),
+            completed && probe.verified(),
             matches!(case, "denied" | "runtime"),
             "{case}"
         );
