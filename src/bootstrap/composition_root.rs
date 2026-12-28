@@ -158,8 +158,13 @@ fn cached_bridge(
     let binary = package.rsplit('/').next().ok_or(missing)?;
     let mut failure = missing;
     let mut matches = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+    for entry in entries {
+        let entry = entry.map_err(|_| ReadinessReason::AttestationFailed)?;
+        if !entry
+            .file_type()
+            .map_err(|_| ReadinessReason::AttestationFailed)?
+            .is_dir()
+        {
             continue;
         }
         let modules = entry.path().join("node_modules");
@@ -167,11 +172,8 @@ fn cached_bridge(
         if resolve_executable(&shim.to_string_lossy()).is_none() {
             continue;
         }
-        let manifest = modules.join(package).join("package.json");
-        let Some(pkg) = std::fs::read(manifest)
-            .ok()
-            .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
-        else {
+        let manifest = readiness::package_manifest(&modules, package)?;
+        let Ok(pkg) = serde_json::from_slice::<serde_json::Value>(&manifest) else {
             continue;
         };
         if pkg["name"] != package {
@@ -313,9 +315,10 @@ impl RunSession {
                 let effect = match name {
                     tool_names::SESSION_CREATE | tool_names::SESSION_SEND => Effect::Delegation,
                     tool_names::OS_SHELL | tool_names::CANCEL_TASK => Effect::Process,
-                    tool_names::SESSION_GET_INFO
-                    | tool_names::SESSION_GET_HISTORY
-                    | tool_names::READ_INBOX => Effect::ReadOnly,
+                    tool_names::SESSION_GET_INFO | tool_names::SESSION_GET_HISTORY => {
+                        Effect::ReadOnly
+                    }
+                    tool_names::READ_INBOX => Effect::StateMutation,
                     _ => return Err(ReadinessReason::AttestationFailed),
                 };
                 Ok(Capability { name, effect })
@@ -413,7 +416,11 @@ pub(super) fn run_preflight(root: &Path) -> Option<RunReport> {
     let info = harnesses.session_info(&directory);
     let info = SessionInfo {
         brain_readiness: failure.is_none(),
-        declared_package_harnesses: unverified_harnesses(),
+        declared_package_harnesses: if failure.is_some() {
+            harnesses.statuses().clone()
+        } else {
+            unverified_harnesses()
+        },
         ..info
     };
     let failure = failure.or_else(|| {
@@ -2430,6 +2437,57 @@ mod tests {
 #[cfg(test)]
 mod preflight_tests {
     use super::*;
+
+    #[test]
+    fn cache_discovery_rejects_an_unsafe_manifest_even_beside_a_valid_pin() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let preset = preset::CLAUDE_CODE;
+        let (name, version) = readiness::pin(&preset).unwrap();
+        let manifest =
+            serde_json::json!({"name":name, "version":version, "bin":"index.js"}).to_string();
+        let install = |slot: &str| {
+            let modules = root.path().join("_npx").join(slot).join("node_modules");
+            let package = modules.join(name);
+            fs::create_dir_all(&package).unwrap();
+            fs::create_dir_all(modules.join(".bin")).unwrap();
+            let shim = modules.join(".bin/claude-agent-acp");
+            #[cfg(windows)]
+            let shim = shim.with_extension("exe");
+            fs::write(&shim, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(package.join("package.json"), &manifest).unwrap();
+            fs::write(package.join("index.js"), b"fixture").unwrap();
+            modules
+        };
+        let valid = [install("first")];
+        let discover = || cached_bridge(root.path(), &preset);
+        assert_eq!(discover().unwrap(), valid);
+        let other = install("second");
+        let path = other.join(name).join("package.json");
+        fs::write(&path, "invalid").unwrap();
+        assert_eq!(discover().unwrap(), valid);
+        // Valid JSON padded beyond the bound must not be parsed as a second pin.
+        fs::write(&path, format!("{manifest}{}", " ".repeat(1024 * 1024))).unwrap();
+        assert_eq!(discover(), Err(ReadinessReason::AttestationFailed));
+        let node = root.path().join("node");
+        fs::write(&node, b"fixture").unwrap();
+        assert!(matches!(
+            BridgeArtifact::resolve(&preset, &other, &node),
+            Err(ReadinessReason::AttestationFailed)
+        ));
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(valid[0].join(name).join("package.json"), &path).unwrap();
+            assert_eq!(discover(), Err(ReadinessReason::AttestationFailed));
+        }
+    }
 
     #[test]
     fn run_compilation_binds_role_to_position_and_proof_to_the_pin() {

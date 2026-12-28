@@ -57,6 +57,41 @@ fn regular_metadata(path: &Path) -> Result<fs::Metadata, ReadinessReason> {
     }
 }
 
+/// Discovery inspects candidates before the recursive artifact walk. Apply
+/// the same link checks here, including the scope directory of scoped packages.
+pub(crate) fn package_manifest(modules: &Path, package: &str) -> Result<Vec<u8>, ReadinessReason> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    if !relative(package) || !regular_metadata(modules)?.is_dir() {
+        return Err(AttestationFailed);
+    }
+    let mut path = modules.to_owned();
+    for part in Path::new(package).components() {
+        path.push(part);
+        if !regular_metadata(&path)?.is_dir() {
+            return Err(AttestationFailed);
+        }
+    }
+    path.push("package.json");
+    let original = regular_metadata(&path)?;
+    if !original.is_file() || original.len() > MAX_BYTES {
+        return Err(AttestationFailed);
+    }
+    let mut file = File::open(path).map_err(|_| AttestationFailed)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AttestationFailed)?;
+    let after = file.metadata().map_err(|_| AttestationFailed)?;
+    if bytes.len() as u64 != original.len()
+        || after.len() != original.len()
+        || after.modified().ok() != original.modified().ok()
+    {
+        return Err(AttestationFailed);
+    }
+    Ok(bytes)
+}
+
 fn file_digest(path: &Path) -> Result<String, ReadinessReason> {
     let original = regular_metadata(path)?;
     if !original.is_file() {
@@ -104,6 +139,8 @@ impl BridgeArtifact {
             return Err(AttestationFailed);
         }
         let runtime = file_digest(node)?;
+        let manifest_name = format!("{package}/package.json");
+        let mut pkg = None;
         let mut files = BTreeMap::new();
         let mut pending = vec![modules.to_owned()];
         while let Some(dir) = pending.pop() {
@@ -119,14 +156,28 @@ impl BridgeArtifact {
                     .and_then(Path::to_str)
                     .ok_or(AttestationFailed)?;
                 let name = name.replace(std::path::MAIN_SEPARATOR, "/");
-                if !relative(&name) || files.insert(name, file_digest(&path)?).is_some() {
+                if !relative(&name) {
+                    return Err(AttestationFailed);
+                }
+                let digest = if name == manifest_name {
+                    // Derive the entry point from exactly the bytes we attest.
+                    let bytes = package_manifest(modules, package)?;
+                    pkg = Some(
+                        serde_json::from_slice::<Value>(&bytes).map_err(|_| AttestationFailed)?,
+                    );
+                    Sha256::digest(&bytes)
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect()
+                } else {
+                    file_digest(&path)?
+                };
+                if files.insert(name, digest).is_some() {
                     return Err(AttestationFailed);
                 }
             }
         }
-        let metadata =
-            fs::read(modules.join(package).join("package.json")).map_err(|_| AttestationFailed)?;
-        let pkg: Value = serde_json::from_slice(&metadata).map_err(|_| AttestationFailed)?;
+        let pkg = pkg.ok_or(AttestationFailed)?;
         if pkg["name"] != package || pkg["version"] != version {
             return Err(AttestationFailed);
         }
@@ -202,6 +253,8 @@ pub enum Source {
 pub enum Effect {
     /// No external side effect.
     ReadOnly,
+    /// Mutates durable orchestration state, such as consuming inbox entries.
+    StateMutation,
     /// May write files.
     Filesystem,
     /// May invoke or control a process.

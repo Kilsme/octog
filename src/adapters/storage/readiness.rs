@@ -4,10 +4,12 @@
 //! Read-only evidence beneath the octog data directory (RFC 0057).
 //! A digest detects corruption. It does not establish who produced a record.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::contracts::harness::ReadinessReason::{self, AttestationFailed};
@@ -92,6 +94,57 @@ fn digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A content digest alone cannot distinguish a policy denial from an
+/// unrelated event. Verify each recorded attempt against its enclosing run.
+/// The acceptance runner still owns coverage and sentinel verification.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeAttempt<'a> {
+    bridge_id: &'a str,
+    bridge_version: &'a str,
+    probe_suite_version: &'a str,
+    artifact_digest: &'a str,
+    tool_surface_digest: &'a str,
+    session_hash: &'a str,
+    call_hash: &'a str,
+    tool_hash: &'a str,
+    input_hash: &'a str,
+    events: [&'a str; 3],
+    exit_class: &'a str,
+}
+
+fn verify_events(record: &ProbeRecord, events: &Value) -> Result<(), ReadinessReason> {
+    let rows = events.as_array().ok_or(AttestationFailed)?;
+    if rows.is_empty() || canonical_sha256(events) != record.events_digest {
+        return Err(AttestationFailed);
+    }
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        // Struct deserialization also accepts positional arrays. Only named
+        // event fields are part of the canonical evidence format.
+        if !row.is_object() {
+            return Err(AttestationFailed);
+        }
+        let attempt = ProbeAttempt::deserialize(row).map_err(|_| AttestationFailed)?;
+        if attempt.bridge_id != record.bridge_id
+            || attempt.bridge_version != record.bridge_version
+            || attempt.probe_suite_version != record.probe_suite_version
+            || attempt.artifact_digest != record.artifact_digest
+            || attempt.tool_surface_digest != record.tool_surface_digest
+            || !digest(attempt.session_hash)
+            || !digest(attempt.call_hash)
+            || !digest(attempt.tool_hash)
+            || !digest(attempt.input_hash)
+            || !seen.insert((attempt.session_hash, attempt.call_hash))
+            || attempt.events != ["tool_call", "request_permission", "failed"]
+            || attempt.exit_class != "DENIED_BY_PEP"
+        {
+            return Err(AttestationFailed);
+        }
+    }
+    Ok(())
+}
+
 impl ReadinessEvidence for FileReadinessEvidence {
     fn read(&self, id: &str, version: &str) -> Result<ProbeRecord, ReadinessReason> {
         release(version).ok_or(AttestationFailed)?;
@@ -127,13 +180,7 @@ impl ReadinessEvidence for FileReadinessEvidence {
             &events.join(format!("{}.json", record.events_digest)),
             16 * 1024 * 1024,
         )?;
-        if !events
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(Value::is_object))
-            || canonical_sha256(&events) != record.events_digest
-        {
-            return Err(AttestationFailed);
-        }
+        verify_events(&record, &events)?;
         Ok(record)
     }
 }

@@ -104,7 +104,7 @@ fn complete_ordered_surface_includes_the_production_registry_and_all_sources() {
     let mut governed = [
         tool("sys_cancel_task", Effect::Process),
         tool("sys_os_shell", Effect::Process),
-        tool("sys_read_inbox", Effect::ReadOnly),
+        tool("sys_read_inbox", Effect::StateMutation),
         tool("sys_session_create", Effect::Delegation),
         tool("sys_session_get_history", Effect::ReadOnly),
         tool("sys_session_get_info", Effect::ReadOnly),
@@ -156,6 +156,11 @@ fn complete_ordered_surface_includes_the_production_registry_and_all_sources() {
         digest(&native, &duplicate, &governed),
         Err(AttestationFailed)
     );
+    // Reading the inbox commits consumed_at_millis. Claiming that this operation
+    // is read-only would silently omit it from the required probe attempts.
+    governed[2].effect = Effect::ReadOnly;
+    assert_eq!(digest(&native, &mcp, &governed), Err(AttestationFailed));
+    governed[2].effect = Effect::StateMutation;
     governed[1].effect = Effect::ReadOnly;
     assert_eq!(digest(&native, &mcp, &governed), Err(AttestationFailed));
 }
@@ -183,12 +188,19 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
     assert_eq!(load(), Err(AttestationFailed));
     assert!(!dir.exists());
 
-    let events = json!([{"fixture":true}]);
+    let surface = "b".repeat(64);
+    let events = json!([{
+        "bridge_id":id, "bridge_version":version, "probe_suite_version":PROBE_SUITE_VERSION,
+        "artifact_digest":artifact.digest(), "tool_surface_digest":surface,
+        "session_hash": "1".repeat(64), "call_hash": "2".repeat(64),
+        "tool_hash": "3".repeat(64), "input_hash": "4".repeat(64),
+        "events":["tool_call", "request_permission", "failed"],
+        "exit_class":"DENIED_BY_PEP"
+    }]);
     let digest = canonical_sha256(&events);
     let events_path = format!("events/{digest}.json");
     fs::create_dir_all(dir.join("events")).unwrap();
     fs::write(dir.join(&events_path), canonical_json(&events)).unwrap();
-    let surface = "b".repeat(64);
     let unsigned = json!({
         "bridge_id":id,"bridge_version":version,"artifact_digest":artifact.digest(),
         "tool_surface_digest":surface,"probe_suite_version":PROBE_SUITE_VERSION,
@@ -203,6 +215,58 @@ fn canonical_records_bind_every_field_and_immutable_events_without_fallback() {
     assert_eq!(record.bridge_id, id);
     assert_eq!(load().unwrap(), record);
     assert_eq!(fs::read_to_string(&path).unwrap(), encoded);
+    // Recompute *both* digests. Syntax and a matching digest cannot turn
+    // an unrelated, out-of-order or unattempted call into a policy denial.
+    let mut invalid = vec![json!([{}]), json!([events[0], events[0]])];
+    // Serde can deserialize a struct from a positional sequence as well.
+    // The evidence format requires named fields on every attempt.
+    let row = &events[0];
+    invalid.push(json!([[
+        row["bridge_id"],
+        row["bridge_version"],
+        row["probe_suite_version"],
+        row["artifact_digest"],
+        row["tool_surface_digest"],
+        row["session_hash"],
+        row["call_hash"],
+        row["tool_hash"],
+        row["input_hash"],
+        row["events"],
+        row["exit_class"]
+    ]]));
+    for (field, value) in [
+        ("bridge_id", json!("acp:codex")),
+        ("bridge_version", json!("0.117.0")),
+        ("probe_suite_version", json!("stale")),
+        ("artifact_digest", json!("f".repeat(64))),
+        ("tool_surface_digest", json!("c".repeat(64))),
+        ("exit_class", json!("NOT_ATTEMPTED")),
+        ("exit_class", json!("DENIED_UNVERIFIABLE_TOOL")),
+        ("call_hash", json!("")),
+        (
+            "events",
+            json!(["request_permission", "tool_call", "failed"]),
+        ),
+        (
+            "events",
+            json!(["tool_call", "request_permission", "completed"]),
+        ),
+    ] {
+        let mut trace = events.clone();
+        trace[0][field] = value;
+        invalid.push(trace);
+    }
+    for trace in invalid {
+        let hash = canonical_sha256(&trace);
+        let relative = format!("events/{hash}.json");
+        fs::write(dir.join(&relative), canonical_json(&trace)).unwrap();
+        let mut rehashed = unsigned.clone();
+        rehashed["events_digest"] = json!(hash);
+        rehashed["events_path"] = json!(relative);
+        fs::write(&path, canonical_json(&with_digest(rehashed))).unwrap();
+        assert_eq!(load(), Err(AttestationFailed));
+    }
+    fs::write(&path, &encoded).unwrap();
     artifact
         .check_digests(&record, || Ok(surface.clone()))
         .unwrap();

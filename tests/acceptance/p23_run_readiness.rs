@@ -118,12 +118,20 @@ fn cached_brain_refuses_unverified_evidence_before_launch() {
         .join("readiness/brain-probe")
         .join(bridge_component(preset::CLAUDE_CODE.engine_id).unwrap());
     fs::create_dir_all(bridge.join("events")).unwrap();
-    let events = json!([{"fixture":"untrusted"}]);
+    let node = root.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let artifact = BridgeArtifact::resolve(&preset::CLAUDE_CODE, &modules, &node).unwrap();
+    let events = json!([{
+        "bridge_id": preset::CLAUDE_CODE.engine_id, "bridge_version": "0.117.1",
+        "probe_suite_version": PROBE_SUITE_VERSION,
+        "artifact_digest": artifact.digest(), "tool_surface_digest": "b".repeat(64),
+        "session_hash": "1".repeat(64), "call_hash": "2".repeat(64),
+        "tool_hash": "3".repeat(64), "input_hash": "4".repeat(64),
+        "events": ["tool_call", "request_permission", "failed"],
+        "exit_class": "DENIED_BY_PEP"
+    }]);
     let events_digest = canonical_sha256(&events);
     let events_path = format!("events/{events_digest}.json");
     fs::write(bridge.join(&events_path), canonical_json(&events)).unwrap();
-    let node = root.join(if cfg!(windows) { "node.exe" } else { "node" });
-    let artifact = BridgeArtifact::resolve(&preset::CLAUDE_CODE, &modules, &node).unwrap();
     let unsigned = json!({
         "bridge_id": preset::CLAUDE_CODE.engine_id,
         "bridge_version": "0.117.1",
@@ -153,6 +161,17 @@ fn cached_brain_refuses_unverified_evidence_before_launch() {
     ] {
         let mut fixture = unsigned.clone();
         fixture[field] = value;
+        if matches!(field, "artifact_digest" | "tool_surface_digest") {
+            // Keep the trace internally consistent so admission reaches the
+            // independent comparison with the actual launch environment.
+            let mut trace = events.clone();
+            trace[0][field] = fixture[field].clone();
+            let hash = canonical_sha256(&trace);
+            let path = format!("events/{hash}.json");
+            fs::write(bridge.join(&path), canonical_json(&trace)).unwrap();
+            fixture["events_digest"] = json!(hash);
+            fixture["events_path"] = json!(path);
+        }
         if field != "evidence_digest" {
             fixture["evidence_digest"] = json!(canonical_sha256(&fixture));
         }

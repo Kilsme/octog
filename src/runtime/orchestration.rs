@@ -1361,7 +1361,7 @@ impl ToolExecutor for SystemToolRouter {
 /// Registers the seven `sys_*` tools (RFC §1.5) in an internal tool registry.
 ///
 /// Every tool is Task-Track-only: the Interactive Track is read-only and no `sys_*` tool
-/// is a chat tool. The three read-only tools carry `SideEffect::None`; the rest may mutate
+/// is a chat tool. The two read-only tools carry `SideEffect::None`; the rest may mutate
 /// state and therefore require a named policy before they run.
 pub fn register_sys_tools(registry: &mut crate::kernel::tool_registry::InternalToolRegistry) {
     use crate::contracts::permissions::PermissionLevel;
@@ -1392,7 +1392,7 @@ pub fn register_sys_tools(registry: &mut crate::kernel::tool_registry::InternalT
         (
             tool_names::READ_INBOX,
             "Read and consume the caller's unread orchestration inbox.",
-            read_only,
+            potential,
         ),
         (
             tool_names::SESSION_GET_INFO,
