@@ -863,7 +863,8 @@ where
         // The dispatch ends with the Task, under its fencing token; the child Attempt is
         // closed in the same transaction so a later dispatch of the child is not Busy.
         if let Some(dispatch) = &dispatch {
-            self.subtasks
+            let completed = self
+                .subtasks
                 .complete_dispatch(
                     &dispatch.operation_id,
                     dispatch.fencing_token,
@@ -871,6 +872,14 @@ where
                     now,
                 )
                 .await?;
+            if completed != crate::contracts::orchestration::FencedWrite::Committed {
+                return Err(StorageError::Conflict {
+                    resource: format!(
+                        "dispatch {} of cancelled task {} was fenced out",
+                        dispatch.operation_id, task_id
+                    ),
+                });
+            }
         }
         // Only a confirmed stop authorizes reclaiming the worktree (RFC §2.6 item 1). A
         // worktree that cannot be removed (uncommitted changes) is kept, never forced: its

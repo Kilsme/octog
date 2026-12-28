@@ -782,3 +782,71 @@ async fn review_parent_cancel_finishes_after_a_sibling_wakes_it_during_stop() {
         1
     );
 }
+
+/// A confirmed stop authorizes `Cancelled`, but the dispatch row is fenced separately. When
+/// the dispatch can no longer be completed (its Operation left `Executing` first), the caller
+/// must not be told the cancellation fully succeeded while the Attempt stays open.
+#[tokio::test]
+async fn regression_fenced_out_dispatch_completion_is_reported() {
+    use octog::contracts::errors::StorageError;
+    use octog::contracts::models::OperationId;
+    use octog::contracts::orchestration::{
+        DispatchRecord, FencedWrite, ProcessEvidence, SubTaskRepository,
+    };
+
+    let h = harness(6).await;
+    seed_siblings(&h).await;
+    let parent = TaskId::new("parent");
+    let child = TaskId::new("parent-a");
+    let operation = OperationId::new("op-a");
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    let dispatch = DispatchRecord {
+        operation_id: operation.clone(),
+        parent_task_id: parent.clone(),
+        parent_attempt_id: AttemptId::new("first"),
+        child_task_id: child.clone(),
+        session_id: "session-a".into(),
+        engine_id: "acp:claude".into(),
+        fencing_token: 1,
+        seq: 0,
+    };
+    repo.reserve_dispatch(
+        dispatch.clone(),
+        "session-a".into(),
+        "acp:claude".into(),
+        6,
+        1001,
+    )
+    .await
+    .unwrap();
+    let recorded = repo
+        .record_worker_evidence(
+            &operation,
+            1,
+            ProcessEvidence {
+                operation_id: operation.clone(),
+                pid: 42,
+                process_start: "start-a".into(),
+                tree_snapshot: "[]".into(),
+                recorded_at_millis: 1002,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded, FencedWrite::Committed);
+
+    // Reconciliation moved the Operation on before the cancel reached `complete_dispatch`.
+    sqlx::query("UPDATE operations SET status = 'Unknown' WHERE id = 'op-a'")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let manager = h.orchestrator.task_manager();
+    let error = manager.cancel(&child, 1010).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            octog::contracts::errors::TaskError::Storage(StorageError::Conflict { .. })
+        ),
+        "{error:?}"
+    );
+}
