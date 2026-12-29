@@ -21,8 +21,8 @@ use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AuthorizationDecision, AuthorizationOutcome, AuthorizationRefusal, CreateChildOutcome,
     CreateChildRefusal, CreateChildRequest, DeliveryOutcome, DispatchRecord, DispatchRefusal,
-    DispatchReservation, FencedWrite, InboxDelivery, InboxEntry, InboxKind, ParentWait,
-    ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose,
+    DispatchRequest, DispatchReservation, FencedWrite, InboxDelivery, InboxEntry, InboxKind,
+    ParentWait, ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose,
     ReviewRefusal, ReviewResult, ReviewSnapshot, ReviewSnapshotRepository, StandingAuthorization,
     StandingAuthorizationStore, StopVerdict, StopVerdictReason, SubTaskLineage, SubTaskRepository,
     TimeoutOutcome, WakeOutcome, WorktreeBaseline, WorktreeBaselineRepository, WorktreeRecord,
@@ -464,12 +464,17 @@ impl SubTaskRepository for SqliteSubTaskRepository {
 
     async fn reserve_dispatch(
         &self,
-        dispatch: DispatchRecord,
-        session_id: String,
-        engine_id: String,
-        quota_limit: u32,
-        timestamp_millis: u64,
+        request: DispatchRequest,
     ) -> Result<DispatchReservation, DispatchRefusal> {
+        let DispatchRequest {
+            parent_task_id,
+            parent_attempt_id,
+            child_task_id,
+            session_id,
+            engine_id,
+            quota_limit,
+            timestamp_millis,
+        } = request;
         let mut tx = begin_immediate(&self.pool)
             .await
             .map_err(DispatchRefusal::Storage)?;
@@ -478,7 +483,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         let parent_running = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND status = 'running')",
         )
-        .bind(dispatch.parent_task_id.as_str())
+        .bind(parent_task_id.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
@@ -495,7 +500,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         let live_attempt = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(SELECT 1 FROM attempts WHERE task_id = ? AND ended_at IS NULL)",
         )
-        .bind(dispatch.child_task_id.as_str())
+        .bind(child_task_id.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
@@ -504,38 +509,31 @@ impl SubTaskRepository for SqliteSubTaskRepository {
                 .await
                 .map_err(unavailable)
                 .map_err(DispatchRefusal::Storage)?;
-            return Err(DispatchRefusal::Busy {
-                child_task_id: dispatch.child_task_id,
-            });
+            return Err(DispatchRefusal::Busy { child_task_id });
         }
 
-        let fencing_token = i64::try_from(dispatch.fencing_token).map_err(|_| {
-            DispatchRefusal::Storage(StorageError::PreconditionFailed {
-                reason: "fencing token exceeds the SQLite integer range".to_string(),
-            })
-        })?;
-        // A clock rollback must not start a worker whose evidence would be
-        // rejected as stale. Check before opening the attempt or issuing work.
-        let stale = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM dispatches WHERE child_task_id = ? AND fencing_token >= ?)",
+        // BEGIN IMMEDIATE serializes issuers, including after a restart or a clock rollback.
+        // Increment in Rust because SQLite promotes overflowing integer arithmetic to REAL.
+        let previous = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(fencing_token), 0) FROM dispatches WHERE child_task_id = ?",
         )
-        .bind(dispatch.child_task_id.as_str())
-        .bind(fencing_token)
+        .bind(child_task_id.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_row)?;
-        if stale {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::Conflict {
-                resource: format!("dispatch for task {}", dispatch.child_task_id),
-            }
-            .into());
-        }
+        let fencing_token = previous
+            .checked_add(1)
+            .filter(|&token| token > 0)
+            .ok_or_else(|| StorageError::PreconditionFailed {
+                reason: "cannot advance the child dispatch fence".to_string(),
+            })?;
+        // The 'f' distinguishes fence-based IDs from legacy numeric clock suffixes.
+        let operation_id = OperationId::new(format!("dispatch-{child_task_id}-f{fencing_token}"));
 
         // The child Attempt opens in the same transaction as its dispatch: the two-plane rule
         // above keys on an open Attempt, so a second dispatch of the same child is Busy from
         // here on, and a crash before the worker starts leaves a visible open Attempt.
-        let attempt_id = format!("attempt-{}", dispatch.operation_id.as_str());
+        let attempt_id = format!("attempt-{}", operation_id.as_str());
         sqlx::query(
             "INSERT INTO sessions (id, created_at) VALUES (?, ?)
              ON CONFLICT(id) DO NOTHING",
@@ -550,7 +548,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
              VALUES (?, ?, ?, 'dispatch', ?)",
         )
         .bind(&attempt_id)
-        .bind(dispatch.child_task_id.as_str())
+        .bind(child_task_id.as_str())
         .bind(&session_id)
         .bind(now)
         .execute(&mut *tx)
@@ -560,7 +558,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             "UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
         )
         .bind(now)
-        .bind(dispatch.child_task_id.as_str())
+        .bind(child_task_id.as_str())
         .execute(&mut *tx)
         .await
         .map_err(|error| DispatchRefusal::Storage(map_row(error)))?;
@@ -569,16 +567,14 @@ impl SubTaskRepository for SqliteSubTaskRepository {
                 .await
                 .map_err(unavailable)
                 .map_err(DispatchRefusal::Storage)?;
-            return Err(DispatchRefusal::Busy {
-                child_task_id: dispatch.child_task_id,
-            });
+            return Err(DispatchRefusal::Busy { child_task_id });
         }
 
         let used = sqlx::query_scalar::<_, i64>(
             "SELECT used FROM dispatch_quota WHERE parent_task_id = ? AND parent_attempt_id = ?",
         )
-        .bind(dispatch.parent_task_id.as_str())
-        .bind(dispatch.parent_attempt_id.as_str())
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| DispatchRefusal::Storage(map_row(error)))?
@@ -589,10 +585,10 @@ impl SubTaskRepository for SqliteSubTaskRepository {
              (id, task_id, attempt_id, status, args_hash, tool_name, session_id, claimed_at, created_at)
              VALUES (?, ?, ?, 'Executing', ?, 'sys_session_send', ?, ?, ?)",
         )
-        .bind(dispatch.operation_id.as_str())
-        .bind(dispatch.parent_task_id.as_str())
-        .bind(dispatch.parent_attempt_id.as_str())
-        .bind(dispatch.child_task_id.as_str())
+        .bind(operation_id.as_str())
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .bind(child_task_id.as_str())
         .bind(&session_id)
         .bind(now)
         .bind(now)
@@ -606,12 +602,12 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             return Err(DispatchRefusal::Storage(map_row(error)));
         }
 
-        let seq = next_seq(&mut tx, &dispatch.parent_task_id)
+        let seq = next_seq(&mut tx, &parent_task_id)
             .await
             .map_err(DispatchRefusal::Storage)?;
         write_event(
             &mut tx,
-            &dispatch.child_task_id,
+            &child_task_id,
             "task.running",
             r#"{"reason":"dispatch"}"#,
             now,
@@ -624,10 +620,10 @@ impl SubTaskRepository for SqliteSubTaskRepository {
               engine_id, fencing_token, seq, created_at_millis)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(dispatch.operation_id.as_str())
-        .bind(dispatch.parent_task_id.as_str())
-        .bind(dispatch.parent_attempt_id.as_str())
-        .bind(dispatch.child_task_id.as_str())
+        .bind(operation_id.as_str())
+        .bind(parent_task_id.as_str())
+        .bind(parent_attempt_id.as_str())
+        .bind(child_task_id.as_str())
         .bind(&session_id)
         .bind(&engine_id)
         .bind(fencing_token)
@@ -643,17 +639,17 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             return Err(DispatchRefusal::Storage(map_row(error)));
         }
         let payload = serde_json::json!({
-            "operation_id": dispatch.operation_id.as_str(),
-            "child_task_id": dispatch.child_task_id.as_str(),
+            "operation_id": operation_id.as_str(),
+            "child_task_id": child_task_id.as_str(),
             "session_id": session_id,
             "engine_id": engine_id,
-            "fencing_token": dispatch.fencing_token,
+            "fencing_token": fencing_token,
             "seq": seq,
         })
         .to_string();
         write_event(
             &mut tx,
-            &dispatch.parent_task_id,
+            &parent_task_id,
             "dispatch_executing",
             &payload,
             now,
@@ -662,10 +658,7 @@ impl SubTaskRepository for SqliteSubTaskRepository {
         .map_err(DispatchRefusal::Storage)?;
         write_outbox(
             &mut tx,
-            Some(&format!(
-                "dispatch-executing-{}",
-                dispatch.operation_id.as_str()
-            )),
+            Some(&format!("dispatch-executing-{}", operation_id.as_str())),
             Some("task.orchestration"),
             &payload,
             now,
@@ -678,7 +671,16 @@ impl SubTaskRepository for SqliteSubTaskRepository {
             .map_err(DispatchRefusal::Storage)?;
 
         Ok(DispatchReservation {
-            dispatch: DispatchRecord { seq, ..dispatch },
+            dispatch: DispatchRecord {
+                operation_id,
+                parent_task_id,
+                parent_attempt_id,
+                child_task_id,
+                session_id,
+                engine_id,
+                fencing_token: fencing_token as u64,
+                seq,
+            },
             quota_used: u32::try_from(used).unwrap_or(u32::MAX),
             quota_limit,
         })

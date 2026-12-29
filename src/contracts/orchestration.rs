@@ -101,6 +101,25 @@ pub struct CreateChildRequest {
     pub timestamp_millis: u64,
 }
 
+/// Inputs to a dispatch. Only the repository can issue its identity and fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRequest {
+    /// Parent Task and owner of the operation.
+    pub parent_task_id: TaskId,
+    /// Parent Attempt that owns the dispatch.
+    pub parent_attempt_id: AttemptId,
+    /// Child Task to reserve.
+    pub child_task_id: TaskId,
+    /// Session the child runs in.
+    pub session_id: String,
+    /// Engine the child runs on.
+    pub engine_id: String,
+    /// Dispatch limit of the parent Attempt.
+    pub quota_limit: u32,
+    /// Observation time only. It does not order dispatches.
+    pub timestamp_millis: u64,
+}
+
 /// Dispatch record committed before the worker starts (RFC §2.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchRecord {
@@ -116,7 +135,7 @@ pub struct DispatchRecord {
     pub session_id: String,
     /// Engine the child runs on.
     pub engine_id: String,
-    /// Strictly increasing per child; data-plane writes must present a token `>=` this one.
+    /// Strictly increasing per child. Data-plane writes must match the current token.
     pub fencing_token: u64,
     /// Per-parent causal sequence of this dispatch.
     pub seq: u64,
@@ -208,14 +227,11 @@ pub trait SubTaskRepository: Send + Sync {
 
     /// Reserves a dispatch: `operations(Executing)` + the dispatch mapping + the per-parent
     /// sequence commit in one `BEGIN IMMEDIATE` transaction, before the worker starts.
-    /// Reject a token that does not advance the child's last fence before issuing work.
+    /// Allocate the next per-child fence and operation ID in that transaction.
+    /// A live Attempt or an exhausted fence must prevent a new launch.
     async fn reserve_dispatch(
         &self,
-        dispatch: DispatchRecord,
-        session_id: String,
-        engine_id: String,
-        quota_limit: u32,
-        timestamp_millis: u64,
+        request: DispatchRequest,
     ) -> Result<DispatchReservation, DispatchRefusal>;
 
     /// The newest dispatch of one child Task, or `None` when it was never dispatched.

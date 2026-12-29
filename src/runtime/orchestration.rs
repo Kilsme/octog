@@ -18,11 +18,10 @@ use async_trait::async_trait;
 
 use crate::contracts::errors::{StorageError, ToolError};
 use crate::contracts::harness::{ReadinessReason, ReadinessStatus};
-use crate::contracts::models::OperationId;
 use crate::contracts::models::{AttemptId, TaskId, TaskStatus};
 use crate::contracts::orchestration::{
     AgentInbox, AgentResolver, AuthorizationDecision, ChildWorktrees, CreateChildOutcome,
-    CreateChildRefusal, CreateChildRequest, DispatchRecord, DispatchRefusal, DriftVerdict,
+    CreateChildRefusal, CreateChildRequest, DispatchRefusal, DispatchRequest, DriftVerdict,
     InboxDelivery, InboxKind, LaunchedWorker, ParentWait, ParentWaitRepository, ProcessEvidence,
     ProcessStopEvidence, Purpose, StandingAuthorization, StandingAuthorizationStore, StopVerdict,
     SubTaskLineage, SubTaskRepository, WorkerLauncher, WorktreeBaseline,
@@ -1028,26 +1027,17 @@ where
                 agent: agent.executor.config.harness.clone(),
             },
         )?;
-        let session_id = format!("child-{child_task_id}");
-        let operation_id = OperationId::new(format!("dispatch-{child_task_id}-{}", (self.clock)()));
         let reservation = self
             .subtasks
-            .reserve_dispatch(
-                DispatchRecord {
-                    operation_id: operation_id.clone(),
-                    parent_task_id: lineage.parent_task_id.clone(),
-                    parent_attempt_id: lineage.parent_attempt_id.clone(),
-                    child_task_id: child_task_id.clone(),
-                    session_id: session_id.clone(),
-                    engine_id: agent.executor.config.harness.clone(),
-                    fencing_token: (self.clock)(),
-                    seq: 0,
-                },
-                session_id,
-                agent.executor.config.harness.clone(),
-                self.quota_limit,
-                (self.clock)(),
-            )
+            .reserve_dispatch(DispatchRequest {
+                parent_task_id: lineage.parent_task_id,
+                parent_attempt_id: lineage.parent_attempt_id,
+                child_task_id: child_task_id.clone(),
+                session_id: format!("child-{child_task_id}"),
+                engine_id: agent.executor.config.harness,
+                quota_limit: self.quota_limit,
+                timestamp_millis: (self.clock)(),
+            })
             .await
             .map_err(|refusal| match refusal {
                 DispatchRefusal::Storage(error) => ToolRefusal::Storage(error),
@@ -1083,10 +1073,10 @@ where
         let committed = self
             .subtasks
             .record_worker_evidence(
-                &operation_id,
+                &dispatch.operation_id,
                 dispatch.fencing_token,
                 ProcessEvidence {
-                    operation_id: operation_id.clone(),
+                    operation_id: dispatch.operation_id.clone(),
                     pid: worker.pid,
                     process_start: worker.process_start.clone(),
                     tree_snapshot: serde_json::json!([]).to_string(),

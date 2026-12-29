@@ -21,7 +21,8 @@ use octog::contracts::agent_spec::{
 use octog::contracts::errors::{StorageError, TaskError};
 use octog::contracts::models::{AttemptId, OperationId, SessionId, TaskId, TaskStatus, Track};
 use octog::contracts::orchestration::{
-    AgentResolver, ChildWorktrees, FencedWrite, Purpose, StandingAuthorization, SubTaskRepository,
+    AgentResolver, ChildWorktrees, FencedWrite, LaunchCommand, LaunchedWorker, Purpose,
+    StandingAuthorization, SubTaskRepository, WorkerLauncher,
 };
 use octog::contracts::ports::{
     CreateTaskRequest, OperationOutcome, TaskRepository, ToolCallRequest, ToolExecutor,
@@ -121,6 +122,14 @@ async fn harness(quota: u32) -> Harness {
 }
 
 async fn harness_with_probe(quota: u32, probe: ProcessProbe) -> Harness {
+    build_harness(quota, probe, None).await
+}
+
+async fn build_harness(
+    quota: u32,
+    probe: ProcessProbe,
+    launcher: Option<Arc<dyn WorkerLauncher>>,
+) -> Harness {
     let temp = tempfile::TempDir::new().expect("temp dir");
     let pool = open(&temp.path().join("octog.db")).await.expect("pool");
     migration_delta_after_second_run(&pool)
@@ -143,8 +152,11 @@ async fn harness_with_probe(quota: u32, probe: ProcessProbe) -> Harness {
                 agents,
                 stops: Arc::new(SqliteProcessStopEvidence::new(pool.clone(), probe)),
                 auth: Arc::new(SqliteStandingAuthorizationStore::new(pool.clone())),
-                worktrees: Some(worktree.clone()),
-                launcher: None,
+                // Only the cancellation tests need a pre-existing worktree.
+                worktrees: launcher
+                    .is_none()
+                    .then(|| worktree.clone() as Arc<dyn ChildWorktrees>),
+                launcher,
                 baselines: None,
             },
             clock,
@@ -742,33 +754,29 @@ async fn running_parent_with_worker(stays_alive: bool) -> (Harness, Arc<Notify>,
     };
     let h = harness_with_probe(6, probe).await;
     seed_siblings(&h).await;
-    reserve_worker(&h, "op-a", 1, 42, 1001).await;
+    reserve_worker(&h, 1, 42, 1001).await;
     (h, probing, stopped)
 }
 
-async fn reserve_worker(h: &Harness, id: &str, token: u64, pid: u32, now: u64) {
-    use octog::contracts::orchestration::{DispatchRecord, ProcessEvidence};
+async fn reserve_worker(h: &Harness, expected_fence: u64, pid: u32, now: u64) -> OperationId {
+    use octog::contracts::orchestration::{DispatchRequest, ProcessEvidence};
 
-    let operation = OperationId::new(id);
     let repo = SqliteSubTaskRepository::new(h.pool.clone());
-    repo.reserve_dispatch(
-        DispatchRecord {
-            operation_id: operation.clone(),
+    let reservation = repo
+        .reserve_dispatch(DispatchRequest {
             parent_task_id: TaskId::new("parent"),
             parent_attempt_id: AttemptId::new("first"),
             child_task_id: TaskId::new("parent-a"),
             session_id: "session-a".into(),
             engine_id: "acp:claude".into(),
-            fencing_token: token,
-            seq: 0,
-        },
-        "session-a".into(),
-        "acp:claude".into(),
-        6,
-        now,
-    )
-    .await
-    .unwrap();
+            quota_limit: 6,
+            timestamp_millis: now,
+        })
+        .await
+        .unwrap();
+    let token = reservation.dispatch.fencing_token;
+    assert_eq!(token, expected_fence);
+    let operation = reservation.dispatch.operation_id;
     let recorded = repo
         .record_worker_evidence(
             &operation,
@@ -784,6 +792,18 @@ async fn reserve_worker(h: &Harness, id: &str, token: u64, pid: u32, now: u64) {
         .await
         .unwrap();
     assert_eq!(recorded, FencedWrite::Committed);
+    operation
+}
+
+// Keep checking the original dispatch even after the replacement has been reserved.
+async fn initial_operation(h: &Harness) -> OperationId {
+    let id: String = sqlx::query_scalar(
+        "SELECT operation_id FROM dispatches WHERE child_task_id='parent-a' ORDER BY seq LIMIT 1",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    OperationId::new(id)
 }
 
 async fn parked_parent_with_worker(stays_alive: bool) -> (Harness, Arc<Notify>, Arc<Notify>) {
@@ -866,8 +886,9 @@ async fn dispatch_state(h: &Harness) -> (String, bool, i64) {
     sqlx::query_as(
         "SELECT o.status, a.ended_at IS NOT NULL,
             (SELECT COUNT(*) FROM task_events WHERE task_id='parent' AND kind='dispatch_finished')
-         FROM operations o JOIN attempts a ON a.id='attempt-' || o.id WHERE o.id='op-a'",
+         FROM operations o JOIN attempts a ON a.id='attempt-' || o.id WHERE o.id=?",
     )
+    .bind(initial_operation(h).await.as_str())
     .fetch_one(&h.pool)
     .await
     .unwrap()
@@ -880,7 +901,8 @@ async fn rejected_dispatch_after_fence_change_preserves_child_and_allows_retry()
     let manager = h.orchestrator.task_manager();
     let rebind = async {
         probing.notified().await;
-        sqlx::query("UPDATE dispatches SET fencing_token = 2 WHERE operation_id = 'op-a'")
+        sqlx::query("UPDATE dispatches SET fencing_token = 2 WHERE operation_id = ?")
+            .bind(initial_operation(&h).await.as_str())
             .execute(&h.pool)
             .await
             .unwrap();
@@ -923,7 +945,7 @@ async fn rejected_dispatch_after_completion_does_not_report_tool_success() {
         let repo = SqliteSubTaskRepository::new(h.pool.clone());
         let write = repo
             .complete_dispatch(
-                &OperationId::new("op-a"),
+                &initial_operation(&h).await,
                 1,
                 OperationOutcome::Succeeded,
                 1009,
@@ -1058,7 +1080,7 @@ async fn cancel_after_manual_closure_preserves_the_unknown_operation() {
     SqliteOperationReviewRepository::new(h.pool.clone())
         .submit(OperationReviewRequest {
             review_id: OperationReviewId::new("review-a"),
-            operation_id: OperationId::new("op-a"),
+            operation_id: initial_operation(&h).await,
             task_id: TaskId::new("parent"),
             reviewer: "operator".into(),
             reviewed_at_millis: 1012,
@@ -1074,7 +1096,8 @@ async fn cancel_after_manual_closure_preserves_the_unknown_operation() {
     assert_eq!(result.status, TaskStatus::Cancelled);
     assert_eq!(status(&h, "parent").await, TaskStatus::Cancelled);
     assert_eq!(dispatch_state(&h).await, ("Unknown".into(), true, 0));
-    let review: String = sqlx::query_scalar("SELECT review_status FROM operations WHERE id='op-a'")
+    let review: String = sqlx::query_scalar("SELECT review_status FROM operations WHERE id=?")
+        .bind(initial_operation(&h).await.as_str())
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -1093,6 +1116,10 @@ async fn cancel_timeout_cannot_suspend_a_newer_dispatch() {
 }
 
 async fn requeue_worker(h: &Harness) {
+    requeue_worker_at(h, 1011).await;
+}
+
+async fn requeue_worker_at(h: &Harness, now: u64) {
     use octog::contracts::ports::TaskTransition;
 
     let child = TaskId::new("parent-a");
@@ -1110,7 +1137,7 @@ async fn requeue_worker(h: &Harness) {
                 event_payload: "{}".into(),
                 outbox_event_id: format!("test-transition-{to}"),
                 outbox_topic: "task.lifecycle".into(),
-                timestamp_millis: 1011,
+                timestamp_millis: now,
             })
             .await
             .unwrap();
@@ -1118,51 +1145,180 @@ async fn requeue_worker(h: &Harness) {
     }
 }
 
-#[tokio::test]
-async fn dispatch_must_reject_regressing_or_reused_fences_before_spawning() {
-    use octog::contracts::orchestration::DispatchRefusal;
+struct TestLauncher;
 
-    let (h, _, _) = running_parent_with_worker(false).await;
+#[async_trait::async_trait]
+impl WorkerLauncher for TestLauncher {
+    fn command_of(&self, harness_id: &str) -> Option<LaunchCommand> {
+        Some(LaunchCommand {
+            executable: harness_id.to_owned(),
+            arguments: vec![],
+            env_allowlist: vec![],
+            vendor: None,
+        })
+    }
+
+    async fn launch(&self, _: &LaunchCommand, _: &str) -> Result<LaunchedWorker, StorageError> {
+        Ok(LaunchedWorker {
+            pid: 42,
+            process_start: "start-a".into(),
+        })
+    }
+
+    async fn terminate(&self, _: &LaunchedWorker) -> Result<(), StorageError> {
+        unreachable!("the test completes the dispatch through the repository")
+    }
+}
+
+async fn launch_harness() -> Harness {
+    let h = build_harness(
+        6,
+        Arc::new(|_, _| Box::pin(async { Ok(false) })),
+        Some(Arc::new(TestLauncher)),
+    )
+    .await;
+    seed_siblings(&h).await;
+    h
+}
+
+#[tokio::test]
+async fn same_millisecond_redispatch_issues_a_fresh_fence_and_operation() {
+    use octog::contracts::orchestration::ProcessEvidence;
+
+    // The injected clock stays at 1000 throughout both launches.
+    let h = launch_harness().await;
     let child = TaskId::new("parent-a");
     let repo = SqliteSubTaskRepository::new(h.pool.clone());
-    let mut next = repo.latest_dispatch(&child).await.unwrap().unwrap();
+    h.orchestrator.spawn_worker(&child, None).await.unwrap();
+    let first = repo.latest_dispatch(&child).await.unwrap().unwrap();
     assert_eq!(
-        repo.complete_dispatch(&next.operation_id, 1, OperationOutcome::Succeeded, 1010)
+        repo.complete_dispatch(
+            &first.operation_id,
+            first.fencing_token,
+            OperationOutcome::Succeeded,
+            1000
+        )
+        .await
+        .unwrap(),
+        FencedWrite::Committed
+    );
+    requeue_worker_at(&h, 1000).await;
+    h.orchestrator.spawn_worker(&child, None).await.unwrap();
+    let second = repo.latest_dispatch(&child).await.unwrap().unwrap();
+    assert_ne!(first.operation_id, second.operation_id);
+    assert_eq!(second.fencing_token, first.fencing_token + 1);
+    // Even a later observation cannot overwrite the new worker with an old fence.
+    let stale = ProcessEvidence {
+        operation_id: second.operation_id.clone(),
+        pid: 99,
+        process_start: "stale".into(),
+        tree_snapshot: "[]".into(),
+        recorded_at_millis: 1001,
+    };
+    assert_eq!(
+        repo.record_worker_evidence(&second.operation_id, first.fencing_token, stale)
+            .await
+            .unwrap(),
+        FencedWrite::Rejected
+    );
+    let evidence: String = sqlx::query_scalar(
+        "SELECT operation_id FROM child_processes WHERE child_task_id = 'parent-a'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(evidence, second.operation_id.as_str());
+    assert_eq!(
+        repo.complete_dispatch(
+            &second.operation_id,
+            first.fencing_token,
+            OperationOutcome::Failed,
+            1000
+        )
+        .await
+        .unwrap(),
+        FencedWrite::Rejected
+    );
+    assert_eq!(
+        repo.complete_dispatch(
+            &second.operation_id,
+            second.fencing_token,
+            OperationOutcome::Succeeded,
+            1000
+        )
+        .await
+        .unwrap(),
+        FencedWrite::Committed
+    );
+}
+
+#[tokio::test]
+async fn redispatch_advances_a_legacy_fence_even_if_the_clock_moves_backwards() {
+    let (h, _, _) = running_parent_with_worker(false).await;
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    let first = initial_operation(&h).await;
+    assert_eq!(
+        repo.complete_dispatch(&first, 1, OperationOutcome::Succeeded, 1010)
             .await
             .unwrap(),
         FencedWrite::Committed
     );
     requeue_worker(&h).await;
-    next.operation_id = OperationId::new("stale");
-    for token in [0, 1] {
-        next.fencing_token = token;
-        let result = repo
-            .reserve_dispatch(
-                next.clone(),
-                next.session_id.clone(),
-                next.engine_id.clone(),
-                6,
-                1012,
-            )
-            .await;
-        assert!(
-            matches!(
-                result,
-                Err(DispatchRefusal::Storage(StorageError::Conflict { .. }))
-            ),
-            "{result:?}"
-        );
-        assert_eq!(status(&h, "parent-a").await, TaskStatus::Queued);
-    }
-    reserve_worker(&h, "op-b", 2, 43, 1013).await;
+    // Historical dispatches used the worker's wall clock as their fence.
+    sqlx::query("UPDATE dispatches SET fencing_token = 1700000000000 WHERE operation_id = ?")
+        .bind(first.as_str())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let second = reserve_worker(&h, 1_700_000_000_001, 43, 900).await;
     assert_eq!(
-        repo.latest_dispatch(&child)
+        repo.complete_dispatch(&second, 1_700_000_000_000, OperationOutcome::Failed, 901)
             .await
-            .unwrap()
-            .unwrap()
-            .fencing_token,
-        2
+            .unwrap(),
+        FencedWrite::Rejected
     );
+}
+
+#[tokio::test]
+async fn exhausted_dispatch_fence_keeps_the_child_queued_without_a_new_attempt() {
+    use octog::runtime::orchestration::ToolRefusal;
+
+    let h = launch_harness().await;
+    let child = TaskId::new("parent-a");
+    let repo = SqliteSubTaskRepository::new(h.pool.clone());
+    let first = reserve_worker(&h, 1, 42, 1000).await;
+    assert_eq!(
+        repo.complete_dispatch(&first, 1, OperationOutcome::Succeeded, 1000)
+            .await
+            .unwrap(),
+        FencedWrite::Committed
+    );
+    requeue_worker_at(&h, 1000).await;
+    sqlx::query("UPDATE dispatches SET fencing_token = ? WHERE operation_id = ?")
+        .bind(i64::MAX)
+        .bind(first.as_str())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let result = h.orchestrator.spawn_worker(&child, None).await;
+    assert!(
+        matches!(
+            result,
+            Err(ToolRefusal::Storage(
+                StorageError::PreconditionFailed { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(status(&h, "parent-a").await, TaskStatus::Queued);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM attempts WHERE task_id='parent-a'),
+                (SELECT COUNT(*) FROM dispatches WHERE child_task_id='parent-a')",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
 }
 
 #[tokio::test]
@@ -1177,7 +1333,7 @@ async fn cancel_timeout_after_redispatch_has_its_own_notice() {
     seed_siblings(&h).await;
     let child = TaskId::new("parent-a");
     let manager = h.orchestrator.task_manager();
-    reserve_worker(&h, "op-a", 1, 42, 1001).await;
+    reserve_worker(&h, 1, 42, 1001).await;
     assert_eq!(
         manager.cancel(&child, 1010).await.unwrap().status,
         TaskStatus::NeedsHumanCheck
@@ -1185,13 +1341,18 @@ async fn cancel_timeout_after_redispatch_has_its_own_notice() {
     // The old worker subsequently finishes. A human resumes the child.
     assert_eq!(
         SqliteSubTaskRepository::new(h.pool.clone())
-            .complete_dispatch(&OperationId::new("op-a"), 1, OperationOutcome::Failed, 1011)
+            .complete_dispatch(
+                &initial_operation(&h).await,
+                1,
+                OperationOutcome::Failed,
+                1011
+            )
             .await
             .unwrap(),
         FencedWrite::Committed
     );
     requeue_worker(&h).await;
-    reserve_worker(&h, "op-b", 2, 43, 1012).await;
+    reserve_worker(&h, 2, 43, 1012).await;
     assert_eq!(
         manager.cancel(&child, 1014).await.unwrap().status,
         TaskStatus::NeedsHumanCheck
@@ -1213,7 +1374,7 @@ async fn assert_replaced_dispatch_is_untouched(stays_alive: bool) {
     let repo = SqliteSubTaskRepository::new(h.pool.clone());
     assert_eq!(
         repo.complete_dispatch(
-            &OperationId::new("op-a"),
+            &initial_operation(&h).await,
             1,
             OperationOutcome::Succeeded,
             1009
@@ -1227,7 +1388,7 @@ async fn assert_replaced_dispatch_is_untouched(stays_alive: bool) {
     let replace = async {
         probing.notified().await;
         requeue_worker(&h).await;
-        reserve_worker(&h, "op-b", 2, 43, 1012).await;
+        reserve_worker(&h, 2, 43, 1012).await;
         stopped.notify_one();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -1246,7 +1407,7 @@ async fn assert_replaced_dispatch_is_untouched(stays_alive: bool) {
     assert_eq!(dispatch_state(&h).await, ("Succeeded".into(), true, 1));
     let open: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM operations o JOIN attempts a ON a.id='attempt-' || o.id
-         WHERE o.id='op-b' AND o.status='Executing' AND a.ended_at IS NULL)",
+         JOIN dispatches d ON o.id=d.operation_id WHERE d.child_task_id='parent-a' AND d.fencing_token=2 AND o.status='Executing' AND a.ended_at IS NULL)",
     )
     .fetch_one(&h.pool)
     .await
@@ -1273,7 +1434,7 @@ async fn assert_refreshed_tree_is_untouched(stays_alive: bool) {
     let manager = h.orchestrator.task_manager();
     let refresh = async {
         probing.notified().await;
-        let op = OperationId::new("op-a");
+        let op = initial_operation(&h).await;
         let update = SqliteSubTaskRepository::new(h.pool.clone())
             .record_worker_evidence(
                 &op,
@@ -1312,9 +1473,14 @@ async fn cancel_after_completion_cannot_use_old_evidence_for_another_open_attemp
     let (h, _, stopped) = parked_parent_with_worker(false).await;
     let repo = SqliteSubTaskRepository::new(h.pool.clone());
     assert_eq!(
-        repo.complete_dispatch(&OperationId::new("op-a"), 1, OperationOutcome::Failed, 1009)
-            .await
-            .unwrap(),
+        repo.complete_dispatch(
+            &initial_operation(&h).await,
+            1,
+            OperationOutcome::Failed,
+            1009
+        )
+        .await
+        .unwrap(),
         FencedWrite::Committed
     );
     sqlx::query(
@@ -1397,17 +1563,18 @@ async fn cancel_stop_checks_the_original_descendant_even_if_the_snapshot_changes
     };
     let h = harness_with_probe(6, probe).await;
     seed_siblings(&h).await;
-    reserve_worker(&h, "op-a", 1, 42, 1001).await;
+    reserve_worker(&h, 1, 42, 1001).await;
     let manager = h.orchestrator.task_manager();
     let child = TaskId::new("parent-a");
     // Inject out-of-order storage snapshots independently of the evidence writer's fence.
     async fn set_tree(h: &Harness, tree: &'static str, at: i64) {
         let changed = sqlx::query(
             "UPDATE child_processes SET tree_snapshot=?, recorded_at_millis=?
-             WHERE child_task_id='parent-a' AND operation_id='op-a'",
+             WHERE child_task_id='parent-a' AND operation_id=?",
         )
         .bind(tree)
         .bind(at)
+        .bind(initial_operation(h).await.as_str())
         .execute(&h.pool)
         .await
         .unwrap();
@@ -1451,7 +1618,7 @@ async fn regression_fenced_out_dispatch_completion_is_reported() {
     // Another completion finished the dispatch before the cancel reached it.
     SqliteSubTaskRepository::new(h.pool.clone())
         .complete_dispatch(
-            &OperationId::new("op-a"),
+            &initial_operation(&h).await,
             1,
             OperationOutcome::Succeeded,
             1005,
@@ -1510,8 +1677,7 @@ async fn regression_confirmed_cancel_closes_a_reconciled_unknown_dispatch() {
 /// Reserves a dispatch for `parent-a` and records a stopped worker, the state a confirmed
 /// cancel starts from.
 async fn reserve_executing_dispatch(h: &Harness) -> OperationId {
-    reserve_worker(h, "op-a", 1, 42, 1001).await;
-    OperationId::new("op-a")
+    reserve_worker(h, 1, 42, 1001).await
 }
 
 async fn persisted_cancel_state(h: &Harness) -> (TaskStatus, i64, String) {
@@ -1521,7 +1687,8 @@ async fn persisted_cancel_state(h: &Harness) -> (TaskStatus, i64, String) {
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    let operation: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = 'op-a'")
+    let operation: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = ?")
+        .bind(initial_operation(h).await.as_str())
         .fetch_one(&h.pool)
         .await
         .unwrap();

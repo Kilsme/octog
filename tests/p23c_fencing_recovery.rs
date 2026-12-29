@@ -18,7 +18,7 @@ use octog::adapters::worktree::git::{GitChildWorktrees, GitWorktreeAdapter};
 use octog::contracts::errors::StorageError;
 use octog::contracts::models::{ApprovalId, AttemptId, OperationId, TaskId};
 use octog::contracts::orchestration::{
-    ChildWorktrees, CreateChildRequest, DispatchRecord, FencedWrite, ParentWait,
+    ChildWorktrees, CreateChildRequest, DispatchRequest, FencedWrite, ParentWait,
     ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict,
     SubTaskLineage, SubTaskRepository,
 };
@@ -65,7 +65,7 @@ async fn seed_attempt(pool: &sqlx::SqlitePool, task: &str, attempt: &str, ended:
 }
 
 /// One dispatched child, ready for fenced writes.
-async fn dispatched(pool: &sqlx::SqlitePool, token: u64) -> (SqliteSubTaskRepository, OperationId) {
+async fn dispatched(pool: &sqlx::SqlitePool) -> (SqliteSubTaskRepository, OperationId) {
     let repo = SqliteSubTaskRepository::new(pool.clone());
     seed(pool, "parent", "running").await;
     seed_attempt(pool, "parent", "p-att", false).await;
@@ -87,26 +87,20 @@ async fn dispatched(pool: &sqlx::SqlitePool, token: u64) -> (SqliteSubTaskReposi
     .await
     .expect("create");
     seed_attempt(pool, "child", "c-att", true).await;
-    let operation = OperationId::new(format!("op-{token}"));
-    repo.reserve_dispatch(
-        DispatchRecord {
-            operation_id: operation.clone(),
+    let reservation = repo
+        .reserve_dispatch(DispatchRequest {
             parent_task_id: TaskId::new("parent"),
             parent_attempt_id: AttemptId::new("p-att"),
             child_task_id: TaskId::new("child"),
             session_id: "session-c-att".to_string(),
             engine_id: "acp:pi".to_string(),
-            fencing_token: token,
-            seq: 0,
-        },
-        "session-c-att".to_string(),
-        "acp:pi".to_string(),
-        6,
-        2,
-    )
-    .await
-    .expect("reserve");
-    (repo, operation)
+            quota_limit: 6,
+            timestamp_millis: 2,
+        })
+        .await
+        .expect("reserve");
+    assert_eq!(reservation.dispatch.fencing_token, 1);
+    (repo, reservation.dispatch.operation_id)
 }
 
 async fn op_status(pool: &sqlx::SqlitePool, id: &str) -> String {
@@ -120,7 +114,7 @@ async fn op_status(pool: &sqlx::SqlitePool, id: &str) -> String {
 #[tokio::test]
 async fn worktree_collision_after_reservation_is_reconciled_without_replay() {
     let (pool, dir) = pool().await;
-    let (repo, op) = dispatched(&pool, 1).await;
+    let (repo, op) = dispatched(&pool).await;
     let root = dir.path().join("worktrees");
     // Pin the directory mapping for the reserved slot. No allocation record owns it.
     let occupied =
@@ -167,7 +161,7 @@ async fn worktree_collision_after_reservation_is_reconciled_without_replay() {
 #[tokio::test]
 async fn c08_stale_fencing_token_is_rejected() {
     let (pool, _t) = pool().await;
-    let (repo, op) = dispatched(&pool, 1).await;
+    let (repo, op) = dispatched(&pool).await;
     let stale = repo
         .complete_dispatch(&op, 0, OperationOutcome::Succeeded, 3)
         .await
@@ -196,7 +190,7 @@ async fn c08_stale_fencing_token_is_rejected() {
 #[tokio::test]
 async fn c08_evidence_write_is_fenced() {
     let (pool, _t) = pool().await;
-    let (repo, op) = dispatched(&pool, 7).await;
+    let (repo, op) = dispatched(&pool).await;
     let evidence = || ProcessEvidence {
         operation_id: op.clone(),
         pid: 4242,
@@ -205,7 +199,7 @@ async fn c08_evidence_write_is_fenced() {
         recorded_at_millis: 10,
     };
     assert_eq!(
-        repo.record_worker_evidence(&op, 6, evidence())
+        repo.record_worker_evidence(&op, 0, evidence())
             .await
             .unwrap(),
         FencedWrite::Rejected
@@ -216,7 +210,7 @@ async fn c08_evidence_write_is_fenced() {
         .unwrap();
     assert_eq!(rows, 0, "a stale token must not record evidence");
     assert_eq!(
-        repo.record_worker_evidence(&op, 7, evidence())
+        repo.record_worker_evidence(&op, 1, evidence())
             .await
             .unwrap(),
         FencedWrite::Committed
@@ -232,7 +226,7 @@ async fn c08_evidence_write_is_fenced() {
     assert_eq!(
         repo.record_worker_evidence(
             &op,
-            7,
+            1,
             ProcessEvidence {
                 pid: 9,
                 ..evidence()
@@ -417,7 +411,7 @@ async fn c07_restart_notifies_both_parents_when_the_child_has_parked() {
 /// The dispatch is still Executing and the child has queued its own child.
 async fn assert_nested_recovery(park_child: bool) {
     let (pool, _t) = pool().await;
-    let (repo, op) = dispatched(&pool, 3).await;
+    let (repo, op) = dispatched(&pool).await;
     let child = TaskId::new("child");
     let attempt = child_attempt(&pool).await;
     repo.create_child(CreateChildRequest {
@@ -508,7 +502,7 @@ fn child_approval(id: &str, attempt_id: AttemptId) -> ApprovalRecord {
 #[tokio::test]
 async fn c07_open_approval_cannot_resume_an_uncertain_dispatch() {
     let (pool, _t) = pool().await;
-    let (_, op) = dispatched(&pool, 1).await;
+    let (_, op) = dispatched(&pool).await;
     let approvals = SqliteApprovalRepository::new(pool.clone());
     // Another open request cannot make the interrupted attempt safe to resume.
     approvals
@@ -542,7 +536,7 @@ async fn c07_open_approval_cannot_resume_an_uncertain_dispatch() {
 #[tokio::test]
 async fn c07_a_past_dispatch_does_not_cut_short_another_attempts_approval() {
     let (pool, _t) = pool().await;
-    let (repo, op) = dispatched(&pool, 1).await;
+    let (repo, op) = dispatched(&pool).await;
     assert_eq!(
         repo.complete_dispatch(&op, 1, OperationOutcome::Unknown, 3)
             .await
@@ -573,7 +567,7 @@ async fn c07_a_past_dispatch_does_not_cut_short_another_attempts_approval() {
 #[tokio::test]
 async fn worker_evidence_rejects_older_or_conflicting_snapshots_and_allows_exact_retries() {
     let (pool, _temp) = pool().await;
-    let (repo, op) = dispatched(&pool, 1).await;
+    let (repo, op) = dispatched(&pool).await;
     let snapshot = |tree: &str, recorded_at_millis| ProcessEvidence {
         operation_id: op.clone(),
         pid: 42,

@@ -14,7 +14,7 @@ use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
 use octog::contracts::orchestration::{
     AgentInbox, CreateChildOutcome, CreateChildRefusal, CreateChildRequest, DeliveryOutcome,
-    DispatchRecord, DispatchRefusal, FencedWrite, InboxDelivery, InboxKind, ParentWait,
+    DispatchRefusal, DispatchRequest, FencedWrite, InboxDelivery, InboxKind, ParentWait,
     ParentWaitRepository, ParkOutcome, ProcessEvidence, ProcessStopEvidence, Purpose, StopVerdict,
     StopVerdictReason, SubTaskLineage, SubTaskRepository, TimeoutOutcome, WakeOutcome,
 };
@@ -776,33 +776,28 @@ async fn c02_dispatch_commits_executing_and_mapping_before_start() {
     seed_task(&pool, "child", "queued").await;
     seed_attempt(&pool, "child", "child-att", true).await;
     let reservation = repo
-        .reserve_dispatch(
-            DispatchRecord {
-                operation_id: OperationId::new("op-1"),
-                parent_task_id: TaskId::new("parent"),
-                parent_attempt_id: AttemptId::new("att"),
-                child_task_id: TaskId::new("child"),
-                session_id: "session-child-att".to_string(),
-                engine_id: "acp:pi".to_string(),
-                fencing_token: 1,
-                seq: 0,
-            },
-            "session-child-att".to_string(),
-            "acp:pi".to_string(),
-            6,
-            1,
-        )
+        .reserve_dispatch(DispatchRequest {
+            parent_task_id: TaskId::new("parent"),
+            parent_attempt_id: AttemptId::new("att"),
+            child_task_id: TaskId::new("child"),
+            session_id: "session-child-att".to_string(),
+            engine_id: "acp:pi".to_string(),
+            quota_limit: 6,
+            timestamp_millis: 1,
+        })
         .await
         .expect("reserve dispatch");
     assert_eq!(reservation.dispatch.seq, 1);
-    let operation_status: String =
-        sqlx::query_scalar("SELECT status FROM operations WHERE id = 'op-1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    assert_eq!(reservation.dispatch.fencing_token, 1);
+    let operation = &reservation.dispatch.operation_id;
+    let operation_status: String = sqlx::query_scalar("SELECT status FROM operations WHERE id = ?")
+        .bind(operation.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(operation_status, "Executing");
     let mapped = repo
-        .dispatch_by_operation(&OperationId::new("op-1"))
+        .dispatch_by_operation(operation)
         .await
         .unwrap()
         .expect("mapping row");
@@ -820,22 +815,15 @@ async fn c08_live_previous_attempt_is_busy() {
     seed_task(&pool, "child", "running").await;
     seed_attempt(&pool, "child", "child-att", false).await;
     let refused = repo
-        .reserve_dispatch(
-            DispatchRecord {
-                operation_id: OperationId::new("op-busy"),
-                parent_task_id: TaskId::new("parent"),
-                parent_attempt_id: AttemptId::new("att"),
-                child_task_id: TaskId::new("child"),
-                session_id: "s".to_string(),
-                engine_id: "acp:pi".to_string(),
-                fencing_token: 1,
-                seq: 0,
-            },
-            "s".to_string(),
-            "acp:pi".to_string(),
-            6,
-            1,
-        )
+        .reserve_dispatch(DispatchRequest {
+            parent_task_id: TaskId::new("parent"),
+            parent_attempt_id: AttemptId::new("att"),
+            child_task_id: TaskId::new("child"),
+            session_id: "s".to_string(),
+            engine_id: "acp:pi".to_string(),
+            quota_limit: 6,
+            timestamp_millis: 1,
+        })
         .await;
     assert!(
         matches!(refused, Err(DispatchRefusal::Busy { .. })),
